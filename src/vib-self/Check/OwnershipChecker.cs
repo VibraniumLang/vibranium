@@ -1857,8 +1857,9 @@ public static class OwnershipChecker
                     }
                     else
                     {
-                        ComputeLoansForPlaceBorrow(inst.B, isMut, in curLoans, in mir, ref rhsLoans, reserveTwoPhase, (inst.Flags & 4) != 0,
-                            isMut && IsDerefOfTempRef(inst.B, in fn, in mir));
+                        // P0-1: the snapshot of an assignment target behind an active ref temp keeps its loans active.
+                        bool reserveLoans = reserveTwoPhase && !((inst.Flags & 4) != 0 && IsDerefOfActiveRefTemp(inst.B, in fn, in mir));
+                        ComputeLoansForPlaceBorrow(inst.B, isMut, in curLoans, in mir, ref rhsLoans, reserveLoans, (inst.Flags & 4) != 0);
                     }
                     if ((destFlags & MirLocalFlags.IsTemp) != 0)
                         CollectRefAccessPath(inst.B, in fn, in mir, in curLoans, ref rhsLoans);
@@ -2645,20 +2646,7 @@ public static class OwnershipChecker
         in MirModuleArena mir,
         ref Vec<Loan> outLoans,
         bool isReserved,
-        bool isAssignmentTargetSnapshot) =>
-        ComputeLoansForPlaceBorrow(placeId, isMut, in curLoans, in mir, ref outLoans, isReserved, isAssignmentTargetSnapshot, false);
-
-    // `keepInheritedMut`: a mutable borrow keeps each inherited loan's own exclusivity instead of making it exclusive
-    // (Roslyn ComputeLoansForPlaceBorrow keeps `inherited.IsExclusive`); the borrow's own loan on the place stays exclusive.
-    private static void ComputeLoansForPlaceBorrow(
-        int placeId,
-        bool isMut,
-        in Vec<CarrierLoan> curLoans,
-        in MirModuleArena mir,
-        ref Vec<Loan> outLoans,
-        bool isReserved,
-        bool isAssignmentTargetSnapshot,
-        bool keepInheritedMut)
+        bool isAssignmentTargetSnapshot)
     {
         MirPlace pl = mir.Places[placeId];
         int f0 = -1;
@@ -2688,7 +2676,10 @@ public static class OwnershipChecker
                 int nf1 = baseLoan.Field1;
                 if (nf0 < 0 && f0 >= 0) { nf0 = f0; nf1 = f1; }
                 else if (nf0 >= 0 && nf1 < 0 && f0 >= 0) { nf1 = f0; }
-                int outMut = isMut ? (keepInheritedMut ? baseLoan.IsMut : 1) : 0;
+                // Each inherited loan keeps its own exclusivity under a mutable borrow, and a shared borrow makes every loan
+                // shared (Roslyn ComputeLoansForPlaceBorrow, BorrowAndMoveAnalyzer.cs:3247, `inherited.IsExclusive`). The
+                // borrow's own loan on the place, added below, is the exclusive one; a shared `in` argument's loan stays shared.
+                int outMut = isMut ? baseLoan.IsMut : 0;
                 AddLoanUnique(new Loan(LoanKinds.Place, baseLoan.RootLocalId, nf0, nf1, outMut, resBit), ref outLoans);
             }
             else
@@ -2965,15 +2956,16 @@ public static class OwnershipChecker
         return root;
     }
 
-    // A place that dereferences a compiler temp reference (a call result, a reservation or an element reference). The temp
-    // already carries the exclusivity its producer chose for each loan, so a mutable re-borrow of it must not raise it
-    // (N129: an `in` argument's loan stays shared in `ref T r = ref F(ref a, in b)`).
-    private static bool IsDerefOfTempRef(int placeId, in MirFunc fn, in MirModuleArena mir)
+    // A place that dereferences a compiler temp reference which is not itself a recorded two-phase reservation: the result
+    // of a ref-returning call, indexer or property, or of UnwrapMut(). Its loans are already active and exclusive, and
+    // ResolveReservedPath stops at it, so an assignment-target snapshot of it must not turn them into reserved loans (that
+    // would let the right-hand side re-point a shared ancestor into the receiver's payload unseen).
+    private static bool IsDerefOfActiveRefTemp(int placeId, in MirFunc fn, in MirModuleArena mir)
     {
         MirPlace pl = mir.Places[placeId];
         if (pl.ProjCount == 0 || mir.Projs[pl.ProjStart].Kind != MirProjKinds.Deref) return false;
-        int flags = mir.Locals[fn.LocalStart + pl.LocalId].Flags;
-        return (flags & MirLocalFlags.IsTemp) != 0 && (flags & MirLocalFlags.IsRefLocal) != 0;
+        MirLocal root = mir.Locals[fn.LocalStart + pl.LocalId];
+        return (root.Flags & MirLocalFlags.IsTemp) != 0 && (root.Flags & MirLocalFlags.IsRefLocal) != 0 && root.ReservedPlace < 0;
     }
 
     private static bool IsTempCarrier(int local, in MirFunc fn, in MirModuleArena mir) =>
@@ -3302,7 +3294,6 @@ public static class OwnershipChecker
                 }
             }
         }
-        _ = fn;
     }
 
     private static bool HasRejectedSharedMutationAddress(int placeId, in MirFunc fn, in MirModuleArena mir, in Vec<CarrierLoan> curLoans)
@@ -3491,7 +3482,6 @@ public static class OwnershipChecker
                 }
             }
         }
-        _ = fn;
     }
 
     private static void CheckScopeExitConflicts(

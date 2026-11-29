@@ -86,3 +86,98 @@ public sealed class Round12SelfRefCycleControlTests
         SelfRefCycleParity.AssertSelfIds("e47-cursor-ref-arg", E47, "VIB000,VIB003");
     }
 }
+
+// A store whose target is reached through a ref temp that is not a two-phase reservation (the result of a ref-returning method,
+// indexer or property, or of UnwrapMut()) while its right-hand side re-points a shared ancestor into the receiver's payload.
+// The target's call or UnwrapMut temp holds active exclusive loans, which the target snapshot must not turn into reserved ones.
+public sealed class Round12SelfRefCycleTargetTests
+{
+    // A: control flow after the target makes Stage-0 capture the call itself, so Stage-0 and the Analyzer reject, by reading.
+    private const string WitnessA = """
+        using System.Diagnostics.CodeAnalysis;
+        Run();
+        static void Run()
+        {
+            var p0 = new Pair(None, 0);
+            var p = new Pair(Some(new Box(new Pair(None, 2))), 1);
+            ref readonly Pair ro = ref p0;
+            ref Pair r2 = ref ChooseP(ref p, in ro);
+            r2.XRef(1) = (r2.X.AsRef() is Some<Box>(var bx) && (ro = ref bx.P).V == 2) ? None : None;
+            WriteLine(ro.V);
+            WriteLine(p.V);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Pair ChooseP(ref Pair s, in Pair r) => ref s;
+        public struct Pair(Option<Box> x, int v)
+        {
+            public Option<Box> X = x;
+            public int V = v;
+            [Mut] [UnscopedRef] public ref Option<Box> XRef(int d) => ref X;
+        }
+        public sealed class Box(Pair p) { public Pair P = p; }
+        """;
+
+    // B: a field of UnwrapMut(). Stage-0 snapshots the field place with a two-phase BindRef, so it appears to accept (N141).
+    private const string WitnessB = """
+        Run();
+        static void Run()
+        {
+            Option<Node> a = None;
+            Option<Node> b = Some(new Node(1, Some(new Node(2, Some(new Node(3, None))))));
+            ref readonly Option<Node> ro = ref a;
+            ref Option<Node> r2 = ref Choose(ref b, in ro);
+            r2.UnwrapMut().Next = (r2.AsRef() is Some<Node>(var k) && k.Next.AsRef() is Some<Node>(var k2) && (ro = ref k2.Next).IsSome) ? None : None;
+            WriteLine(ro.IsSome);
+            WriteLine(b.IsSome);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
+        public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+        """;
+
+    // C: a ref-returning static call as the target, no control flow. Stage-0 appears to accept (N141).
+    private const string WitnessC = """
+        Run();
+        static void Run()
+        {
+            int a = 0;
+            Vec<int> v = [10, 20, 30];
+            ref readonly int ro = ref a;
+            ref Vec<int> r2 = ref ChooseV(ref v, in ro);
+            Same(ref r2) = Mk((ro = ref r2[0]) + 1);
+            WriteLine(ro);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
+        static ref Vec<int> Same(ref Vec<int> s) => ref s;
+        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        """;
+
+    [Fact]
+    public async Task RefMethodTargetWithConditionalRhsRepoint_RejectsExactlyVib003()
+    {
+        var result = await Round12RuleWitness.CheckAllAsync(WitnessA);
+        string[] expected = ["VIB003"];
+        Assert.True(result.Stage0.SequenceEqual(expected), $"Stage-0 reported [{string.Join(",", result.Stage0)}], expected [VIB003]");
+        Assert.True(result.Analyzer.SequenceEqual(expected), $"Analyzer reported [{string.Join(",", result.Analyzer)}], expected [VIB003]");
+        Assert.True(result.Self.SequenceEqual(expected), $"vib-self reported [{string.Join(",", result.Self)}], expected [VIB003]\n{result.SelfOutput}");
+    }
+
+    [Fact]
+    public Task UnwrapMutTargetWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("b-unwrapmut-rhs-repoint", WitnessB);
+
+    [Fact]
+    public Task RefCallTargetWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("c-refcall-rhs-repoint", WitnessC);
+
+    // The shape is C#-valid. Only vib-self is pinned: Stage-0 and the Analyzer must agree with each other, and their verdict is
+    // part of the failure message (N141 tracks the Roslyn side where it differs).
+    private static async Task AssertSelfRejectsAsync(string shape, string source)
+    {
+        var result = await Round12RuleWitness.CheckAllAsync(source);
+        Assert.True(result.Stage0.SequenceEqual(result.Analyzer),
+            $"{shape}: Stage-0 [{string.Join(",", result.Stage0)}] and the Analyzer [{string.Join(",", result.Analyzer)}] disagree");
+        string[] expected = ["VIB003"];
+        Assert.True(result.Self.SequenceEqual(expected),
+            $"{shape}: vib-self reported [{string.Join(",", result.Self)}], expected [VIB003] (Stage-0 reported [{string.Join(",", result.Stage0)}])\n{result.SelfOutput}");
+    }
+}

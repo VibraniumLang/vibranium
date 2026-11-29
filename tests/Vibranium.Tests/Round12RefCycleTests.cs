@@ -4957,6 +4957,55 @@ public sealed class Round12RefCycleTests
                 public int this[int i] { [Mut] get { Gets += 1; return _v + i; } set { _v = value; } }
             }
             """, "7\n4\n"];
+        // An inherited loan keeps its own exclusivity through every mutable re-borrow (Roslyn ComputeLoansForPlaceBorrow): the shared
+        // loan an `in` argument gives the returned ref stays shared one mutable hop later, so reading `ro` while it is live is sound.
+        yield return ["mh01-ref-local-hop-shared-read-before-write", """
+            Option<Node> a = None;
+            Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
+            ref readonly Option<Node> ro = ref a;
+            ref Option<Node> r2 = ref Choose(ref b, in ro);
+            ref Option<Node> r3 = ref r2;
+            if (r3.AsRef() is Some<Node>(var k)) ro = ref k.Next;
+            WriteLine(ro.IsSome);
+            r3 = None;
+            WriteLine(b.IsSome);
+            [return: LifetimeOf("s", "r")]
+            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "True\nFalse\n"];
+        yield return ["mh02-asmut-binding-shared-read", """
+            Option<Node> a = None;
+            Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
+            ref readonly Option<Node> ro = ref a;
+            ref Option<Node> r2 = ref Choose(ref b, in ro);
+            if (r2.AsMut() is Some<Node>(var k))
+            {
+                ro = ref k.Next;
+                WriteLine(ro.IsSome);
+                k.V = 7;
+            }
+            WriteLine(b.IsSome);
+            [return: LifetimeOf("s", "r")]
+            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "True\nTrue\n"];
+        yield return ["mh03-span-element-ref-shared-read", """
+            Vec<int> v = [10, 20];
+            Run(v.AsSpan());
+            static void Run(Span<int> s)
+            {
+                int a = 7;
+                ref readonly int ro = ref a;
+                Span<int> s2 = ChooseS(s, in ro);
+                ref int e = ref s2[0];
+                ro = ref e;
+                WriteLine(ro);
+                e = 5;
+                WriteLine(s2[0]);
+            }
+            [return: LifetimeOf("s", "r")]
+            static Span<int> ChooseS(Span<int> s, in int r) => s;
+            """, "10\n5\n"];
     }
 
     [Theory]
