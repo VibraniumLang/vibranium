@@ -1749,6 +1749,13 @@ internal sealed class FunctionEmitter(ModuleEmitter mod, MirFunction fn)
             EmitInst($"{retVal} = call {retLlvm} {fnSym}({joinedArgs})");
             if (call.Dest is not null)
             {
+                // N138: in `x = F(out x)` the callee has already written x, so x's drop flag must be set before the
+                // overwrite-drop of the result store tests it (it is false when x was uninitialised or moved-from).
+                if (_locals.TryGetValue(call.Dest.LocalId, out LocalSlotInfo? destLocal) &&
+                    postCallOutOrRefLocals.Contains(destLocal))
+                {
+                    EmitInst($"store i1 true, ptr {destLocal.DropFlagName}");
+                }
                 StoreIntoPlaceWithOverwriteDrop(call.Dest, retVal);
             }
             else

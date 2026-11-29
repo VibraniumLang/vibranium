@@ -527,6 +527,7 @@ public static class BorrowAndMoveAnalyzer
         private readonly bool[] _isSharedPatternBinding;
         private readonly bool[] _isLinearOwnedLocal;
         private readonly int[] _compilerRefRootLocal;
+        private readonly HashSet<int> _bindingSlotRefTemps = new();
         private readonly Dictionary<int, MirPlace> _initializationSnapshots = new();
         private readonly Dictionary<int, MirPlace> _twoPhaseReservations = new();
         private readonly Dictionary<string, IReadOnlyList<string>> _structFieldLeaves = new(StringComparer.Ordinal);
@@ -853,6 +854,24 @@ public static class BorrowAndMoveAnalyzer
                             ClassifyMatchBinding(mr.Scrutinee, mr.OkBindingLocalId, ref changed);
                             ClassifyMatchBinding(mr.Scrutinee, mr.ErrBindingLocalId, ref changed);
                             break;
+                    }
+                }
+            }
+
+            // N139: a compiler ref temp bound to a borrowed non-Copy pattern binding (a `__ref` argument reservation, a
+            // `__cap_rsv` capture, or one bound through another) names that binding's own slot.
+            for (bool grew = true; grew;)
+            {
+                grew = false;
+                foreach (int bid in _reachableBlocks)
+                {
+                    foreach (var statement in _blocksById[bid].Statements)
+                    {
+                        if (statement is MirStatement.BindRef bind && _fn.Locals[bind.RefLocalId].IsCompilerTemp &&
+                            NamesBorrowedNonCopyPatternBinding(bind.Target) && _bindingSlotRefTemps.Add(bind.RefLocalId))
+                        {
+                            grew = true;
+                        }
                     }
                 }
             }
@@ -2319,7 +2338,7 @@ public static class BorrowAndMoveAnalyzer
 
                     if (emitDiagnostics &&
                         (IsMutatingThroughSharedBorrow(a.Target, isIndirectOrMethodReceiver: false) ||
-                         IsDirectBorrowedNonCopyPatternBinding(a.Target)))
+                         NamesBorrowedNonCopyPatternBinding(a.Target)))
                     {
                         Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", a.Span);
                     }
@@ -2394,7 +2413,7 @@ public static class BorrowAndMoveAnalyzer
                     bool isExplicitUserBindRef = br.RefLocalId >= 0 && br.RefLocalId < _localCount && !_fn.Locals[br.RefLocalId].IsCompilerTemp;
                     if (emitDiagnostics && br.IsMutable &&
                         (IsMutatingThroughSharedBorrow(br.Target, isIndirectOrMethodReceiver: true) ||
-                         (isExplicitUserBindRef && IsDirectBorrowedNonCopyPatternBinding(br.Target))))
+                         (isExplicitUserBindRef && NamesBorrowedNonCopyPatternBinding(br.Target))))
                     {
                         Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot take a mutable reference through a shared borrow.", br.Span);
                     }
@@ -2490,7 +2509,7 @@ public static class BorrowAndMoveAnalyzer
 
                             if (emitDiagnostics && isExclusive &&
                                 (IsMutatingThroughSharedBorrow(arg.BorrowPlace, isIndirectOrMethodReceiver: true) ||
-                                 (arg.PassKind is MirPassKind.Ref or MirPassKind.Out && IsDirectBorrowedNonCopyPatternBinding(arg.BorrowPlace))))
+                                 (arg.PassKind is MirPassKind.Ref or MirPassKind.Out && NamesBorrowedNonCopyPatternBinding(arg.BorrowPlace))))
                             {
                                 Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot pass shared borrow as mutable reference or receiver.", arg.Span);
                             }
@@ -3708,12 +3727,15 @@ public static class BorrowAndMoveAnalyzer
             }
         }
 
-        private bool IsDirectBorrowedNonCopyPatternBinding(MirPlace place) =>
-            place.Projections.Count == 0 &&
-            place.LocalId >= 0 &&
-            place.LocalId < _localCount &&
-            _isBorrowedPatternBinding[place.LocalId] &&
-            !_module.IsCopy(_fn.Locals[place.LocalId].Type);
+        // The binding's own slot: the binding, or `*t` for a compiler ref temp `t` bound to it (N139).
+        private bool NamesBorrowedNonCopyPatternBinding(MirPlace place) =>
+            place.Projections.Count == 1 && place.Projections[0] is MirProjection.Deref
+                ? _bindingSlotRefTemps.Contains(place.LocalId)
+                : place.Projections.Count == 0 &&
+                  place.LocalId >= 0 &&
+                  place.LocalId < _localCount &&
+                  _isBorrowedPatternBinding[place.LocalId] &&
+                  !_module.IsCopy(_fn.Locals[place.LocalId].Type);
 
         private HashSet<int> CollectAncestorCarriers(MirPlace place, ProvenanceState prov)
         {
