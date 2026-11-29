@@ -159,84 +159,75 @@ public sealed class Round12SelfRefCycleTargetTests
         static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
         """;
 
-    // D1: an element store through a ref-returning call temp. The receiver reservation and the element reference are two-phase and
-    // the old element's buffer, which `ro` now points into, is freed by the store. Stage-0 probably accepts (N141).
+    // D1: an element store through a ref-returning call temp. The receiver reservation and the element reference are two-phase,
+    // so the re-point of `ro` is accepted where it happens and only the store can reject it. The int store frees nothing, so
+    // the rejection is the conflict itself (a live shared borrow of `v[0]` against a mutable store through `v`).
+    // Stage-0 probably accepts (N141).
     private const string WitnessD1 = """
         Run();
         static void Run()
         {
             int a = 0;
-            Vec<Vec<int>> v = [];
-            v.Add(Mk(10));
-            v.Add(Mk(30));
+            Vec<int> v = [10, 20];
             ref readonly int ro = ref a;
-            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
-            Same(ref r2)[0] = Mk((ro = ref r2[0][0]) + 1);
+            ref Vec<int> r2 = ref ChooseV(ref v, in ro);
+            Same(ref r2)[0] = (ro = ref r2[0]) + 1;
             WriteLine(ro);
         }
         [return: LifetimeOf("s", "r")]
-        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
-        static ref Vec<Vec<int>> Same(ref Vec<Vec<int>> s) => ref s;
-        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
+        static ref Vec<int> Same(ref Vec<int> s) => ref s;
         """;
 
-    // D2: a push through a ref-returning call temp, the same conflict with the receiver of a mutating method.
+    // D2: a push through a ref-returning call temp. `v` holds exactly two elements, so the push reallocates and frees the
+    // buffer `ro` points into: a use-after-free if it were accepted.
     private const string WitnessD2 = """
         Run();
         static void Run()
         {
             int a = 0;
-            Vec<Vec<int>> v = [];
-            v.Add(Mk(10));
-            v.Add(Mk(30));
+            Vec<int> v = [10, 20];
             ref readonly int ro = ref a;
-            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
-            Same(ref r2).Push(Mk((ro = ref r2[0][0]) + 1));
+            ref Vec<int> r2 = ref ChooseV(ref v, in ro);
+            Same(ref r2).Push((ro = ref r2[0]) + 1);
             WriteLine(ro);
         }
         [return: LifetimeOf("s", "r")]
-        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
-        static ref Vec<Vec<int>> Same(ref Vec<Vec<int>> s) => ref s;
-        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
+        static ref Vec<int> Same(ref Vec<int> s) => ref s;
         """;
 
-    // E1: an element store through a named ref local, with no call temp. The local dies before the right-hand side, and its
-    // two-phase reservation is all that stands between `ro` and the receiver.
+    // E1: an element store through a named ref local, with no call temp. The local dies before the right-hand side, so its
+    // two-phase reservation is all that stands between `ro` and the receiver. As in D1 the rejection is the conflict itself.
     private const string WitnessE1 = """
         Run();
         static void Run()
         {
             int a = 0;
-            Vec<Vec<int>> v = [];
-            v.Add(Mk(10));
-            v.Add(Mk(30));
+            Vec<int> v = [10, 20];
             ref readonly int ro = ref a;
-            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
-            r2[0] = Mk((ro = ref v[0][0]) + 1);
+            ref Vec<int> r2 = ref ChooseV(ref v, in ro);
+            r2[0] = (ro = ref v[0]) + 1;
             WriteLine(ro);
         }
         [return: LifetimeOf("s", "r")]
-        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
-        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
         """;
 
-    // E2: a push through a named ref local.
+    // E2: a push through a named ref local. As in D2 the push reallocates the buffer `ro` points into.
     private const string WitnessE2 = """
         Run();
         static void Run()
         {
             int a = 0;
-            Vec<Vec<int>> v = [];
-            v.Add(Mk(10));
-            v.Add(Mk(30));
+            Vec<int> v = [10, 20];
             ref readonly int ro = ref a;
-            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
-            r2.Push(Mk((ro = ref v[0][0]) + 1));
+            ref Vec<int> r2 = ref ChooseV(ref v, in ro);
+            r2.Push((ro = ref v[0]) + 1);
             WriteLine(ro);
         }
         [return: LifetimeOf("s", "r")]
-        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
-        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
         """;
 
     [Fact]
