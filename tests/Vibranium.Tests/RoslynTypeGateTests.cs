@@ -75,6 +75,8 @@ public sealed class RoslynTypeGateTests
     [InlineData("ReadOnlySpan<int> v = [7, 8]; WriteLine(v[^1]); WriteLine(v[0..2].Length);")]
     [InlineData("using var r = new R(); sealed class R : global::System.IDisposable { public void Dispose() => WriteLine(7); }")]
     [InlineData("using D = global::System.IDisposable; WriteLine(5);")]
+    [InlineData("using M = Vibranium.MutAttribute; var c = new C(1); c.Add(3); WriteLine(c.Value); sealed class C(int n) { public int Value = n; [M] public void Add(int d) { Value += d; } }")]
+    [InlineData("using M = global::Vibranium.MutAttribute; var c = new C(1); c.Add(3); WriteLine(c.Value); sealed class C(int n) { public int Value = n; [M] public void Add(int d) { Value += d; } }")]
     [InlineData("My.Guid x = default; WriteLine(x.Value); namespace My { public struct Guid { public int Value; } }")]
     [InlineData("System.Console.WriteLine(5);")]
     [InlineData("ReadOnlySpan<byte> a = \"abc\"u8; ReadOnlySpan<byte> b = \"b\"u8; WriteLine(a.IndexOf(b));")]
@@ -260,7 +262,17 @@ public sealed class RoslynTypeGateTests
     [Fact]
     public void SdkInjectedBootstrapDoesNotCountAsUserDeclaredType()
     {
-        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-bootstrap-type-gate-{Guid.NewGuid():N}");
+        var (exit, output) = BuildSdkProject("using static Vibranium.Internal.VibraniumAppBootstrap; WriteLine(1);");
+        Assert.NotEqual(0, exit);
+        Assert.DoesNotContain("error CS", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("AD0001", output, StringComparison.Ordinal);
+        Assert.Contains("error VIB000: Type 'Vibranium.Internal.VibraniumAppBootstrap' is not supported in this position", output, StringComparison.Ordinal);
+    }
+
+    // Builds Program.cs as a real SDK Exe project with the app profile, Vibranium.Core and the live analyzer.
+    private static (int Exit, string Output) BuildSdkProject(string source)
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-type-gate-sdk-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temp);
         try
         {
@@ -281,14 +293,10 @@ public sealed class RoslynTypeGateTests
                 <ItemGroup><Reference Include="Vibranium.Core"><HintPath>{core}</HintPath></Reference>{analyzers}</ItemGroup>
                 </Project>
                 """);
-            File.WriteAllText(Path.Combine(temp, "Program.cs"), "using static Vibranium.Internal.VibraniumAppBootstrap; WriteLine(1);");
+            File.WriteAllText(Path.Combine(temp, "Program.cs"), source);
             var build = Round11AuditAssertions.Run(Round11AuditAssertions.DotnetExe,
                 "build", "--disable-build-servers", project, "--nologo");
-            string output = build.Out + build.Err;
-            Assert.NotEqual(0, build.Exit);
-            Assert.DoesNotContain("error CS", output, StringComparison.Ordinal);
-            Assert.DoesNotContain("AD0001", output, StringComparison.Ordinal);
-            Assert.Contains("error VIB000: Type 'Vibranium.Internal.VibraniumAppBootstrap' is not supported in this position", output, StringComparison.Ordinal);
+            return (build.Exit, build.Out + build.Err);
         }
         finally
         {
@@ -538,6 +546,10 @@ public sealed class RoslynTypeGateTests
     [InlineData("using A = global::System.Diagnostics.CodeAnalysis.UnscopedRefAttribute; A value; WriteLine(5);", "System.Diagnostics.CodeAnalysis.UnscopedRefAttribute", "A value")]
     [InlineData("using A = global::System.Diagnostics.CodeAnalysis.UnscopedRefAttribute; WriteLine(5); namespace N { using static A; }", "System.Diagnostics.CodeAnalysis.UnscopedRefAttribute", "A; }")]
     [InlineData("using A = global::System.ObsoleteAttribute; WriteLine(5);", "System.ObsoleteAttribute", "global::System.ObsoleteAttribute")]
+    [InlineData("using A = Vibranium.NativeAttribute; WriteLine(5);", "Vibranium.NativeAttribute", "Vibranium.NativeAttribute")]
+    [InlineData("using A = global::Vibranium.NativeAttribute; WriteLine(5);", "Vibranium.NativeAttribute", "global::Vibranium.NativeAttribute")]
+    [InlineData("using Vibranium; WriteLine(5); namespace N { using A = NativeAttribute; }", "Vibranium.NativeAttribute", "NativeAttribute")]
+    [InlineData("using A = global::Vibranium.MutAttribute; using B = global::Vibranium.LifetimeOfAttribute; using C = global::System.Diagnostics.CodeAnalysis.UnscopedRefAttribute; WriteLine(5);", "", "")]
     [InlineData("using A = global::System.DayOfWeek; WriteLine(5);", "System.DayOfWeek", "global::System.DayOfWeek")]
     [InlineData("using A = global::System.Math; WriteLine(5);", "System.Math", "global::System.Math")]
     [InlineData("using A = global::System.MemoryExtensions; ReadOnlySpan<byte> a = \"abc\"u8; ReadOnlySpan<byte> b = \"b\"u8; WriteLine(A.IndexOf<byte>(a, b));", "System.MemoryExtensions", "")]
@@ -558,6 +570,68 @@ public sealed class RoslynTypeGateTests
         int start = source.IndexOf(rejectedText, StringComparison.Ordinal);
         Assert.Equal(start, Assert.Single(stage0, d => d.Message == message).Span.Start);
         Assert.Equal(start, Assert.Single(analyzer, d => d.GetMessage() == message).Location.SourceSpan.Start);
+    }
+
+    // N81: an alias of NativeAttribute is rejected at its directive, and an application
+    // through the alias is still rejected by symbol (the alias spelling grants nothing).
+    [Theory]
+    [InlineData("using A = Vibranium.NativeAttribute; WriteLine(5); static class K { [A(\"__vib_sys_close\")] public static int F() => 0; }", "Vibranium.NativeAttribute")]
+    [InlineData("using A = global::Vibranium.NativeAttribute; WriteLine(5); static class K { [A(\"__vib_sys_close\")] public static int F() => 0; }", "global::Vibranium.NativeAttribute")]
+    [InlineData("using Vibranium; WriteLine(5); namespace N { using A = NativeAttribute; static class K { [A(\"__vib_sys_close\")] public static int F() => 0; } }", "NativeAttribute")]
+    [InlineData("using A = Vibranium.NativeAttribute; WriteLine(5); [A(\"__vib_sys_close\")] static int G() => 0;", "Vibranium.NativeAttribute")]
+    public async Task NativeAttributeAliasIsRejectedAtTheDirectiveAndAtItsApplication(string source, string target)
+    {
+        var (stage0, analyzer) = await CompileAsync(source);
+        const string aliasMessage = "Type 'Vibranium.NativeAttribute' is not supported in this position in Vibranium.";
+        const string applicationMessage = "'[Native]' is only valid on Vibranium.Std.Sys catalog methods.";
+        Assert.All(stage0, d => Assert.Equal("VIB000", d.Id));
+        Assert.All(analyzer, d => Assert.Equal("VIB000", d.Id));
+        int directive = source.IndexOf(target, StringComparison.Ordinal);
+        int application = source.IndexOf("A(\"__vib_sys_close\")", StringComparison.Ordinal);
+        Assert.Equal(directive, Assert.Single(stage0, d => d.Message == aliasMessage).Span.Start);
+        Assert.Equal(directive, Assert.Single(analyzer, d => d.GetMessage() == aliasMessage).Location.SourceSpan.Start);
+        Assert.Contains(stage0, d => d.Message == applicationMessage && d.Span.Start == application);
+        Assert.Contains(analyzer, d => d.GetMessage() == applicationMessage && d.Location.SourceSpan.Start == application);
+    }
+
+    // A real SDK build (live Vibranium.Analyzer through MSBuild) must agree with the in-process pair.
+    [Fact]
+    public void RealSdkBuildAcceptsApprovedAliases()
+    {
+        var (exit, output) = BuildSdkProject("""
+            using D = System.IDisposable;
+            using M = Vibranium.MutAttribute;
+            using var r = new R();
+            var c = new C(1);
+            c.Add(3);
+            WriteLine(c.Value);
+            sealed class R : D { public void Dispose() => WriteLine(5); }
+            sealed class C(int n) { public int Value = n; [M] public void Add(int d) { Value += d; } }
+            """);
+        Assert.True(exit == 0, output);
+        Assert.DoesNotContain("error ", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("AD0001", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RealSdkBuildRejectsNativeAndFrameworkAliasesAtTheirUse()
+    {
+        var (exit, output) = BuildSdkProject("""
+            using A = Vibranium.NativeAttribute;
+            using G = global::Vibranium.NativeAttribute;
+            using S = System.Text.StringBuilder;
+            using D = System.IDisposable;
+            WriteLine(1);
+            static class K { public static void Take(D value) { } }
+            """);
+        Assert.NotEqual(0, exit);
+        Assert.DoesNotContain("error CS", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("AD0001", output, StringComparison.Ordinal);
+        const string tail = "is not supported in this position in Vibranium.";
+        Assert.Contains($"Program.cs(1,11): error VIB000: Type 'Vibranium.NativeAttribute' {tail}", output, StringComparison.Ordinal);
+        Assert.Contains($"Program.cs(2,11): error VIB000: Type 'Vibranium.NativeAttribute' {tail}", output, StringComparison.Ordinal);
+        Assert.Contains($"Program.cs(3,11): error VIB000: Type 'System.Text.StringBuilder' {tail}", output, StringComparison.Ordinal);
+        Assert.Contains($"Program.cs(6,42): error VIB000: Type 'System.IDisposable' {tail}", output, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -587,7 +661,8 @@ public sealed class RoslynTypeGateTests
     [InlineData("using static global::Vibranium.MutAttribute; WriteLine(5);", "Vibranium.MutAttribute", false)]
     [InlineData("global::Vibranium.NativeAttribute value; WriteLine(5);", "Vibranium.NativeAttribute", false)]
     [InlineData("Option<global::Vibranium.NativeAttribute> value; WriteLine(5);", "Vibranium.NativeAttribute", false)]
-    [InlineData("using A = global::Vibranium.NativeAttribute; WriteLine(5);", "Vibranium.NativeAttribute", true)]
+    [InlineData("using A = global::Vibranium.NativeAttribute; WriteLine(5);", "Vibranium.NativeAttribute", false)]
+    [InlineData("using A = Vibranium.NativeAttribute; WriteLine(5);", "Vibranium.NativeAttribute", false)]
     [InlineData("using static global::Vibranium.NativeAttribute; WriteLine(5);", "Vibranium.NativeAttribute", false)]
     [InlineData("global::Vibranium.NoneType value; WriteLine(5);", "Vibranium.NoneType", true)]
     [InlineData("Option<global::Vibranium.NoneType> value; WriteLine(5);", "Vibranium.NoneType", true)]
