@@ -3840,16 +3840,6 @@ public sealed class Round12RefCycleTests
             WriteLine(rx.IsSome);
             public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
             """, "VIB004"];
-        yield return ["e42-cursor-move-no-repoint", """
-            Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
-            ref Option<Node> rx = ref a;
-            var m = rx.AsMut();
-            var m2 = m;
-            m2.Set(None);
-            rx = Some(new Node(7, None));
-            WriteLine(a.IsSome);
-            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
-            """, ""];
         yield return ["e46-cursor-move-then-match-m", """
             Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
             ref Option<Node> rx = ref a;
@@ -3932,38 +3922,6 @@ public sealed class Round12RefCycleTests
             static bool Clear(ref Option<Node> o) { o = None; return true; }
             public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
             """, ""];
-        yield return ["u09-shared-ancestor-repointed-away", """
-            Option<Node> a = None;
-            Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
-            ref readonly Option<Node> ro = ref a;
-            ref Option<Node> r2 = ref Choose(ref b, in ro);
-            if (r2.AsRef() is Some<Node>(var k)) ro = ref k.Next;
-            ro = ref a;
-            r2 = None;
-            WriteLine(ro.IsSome);
-            WriteLine(b.IsSome);
-            [return: LifetimeOf("s", "r")]
-            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
-            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
-            """, ""];
-        yield return ["y17-sound-ro-repointed-away-branch-write", """
-            Run(true);
-            static void Run(bool f)
-            {
-                Option<Node> a = None;
-                Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
-                ref readonly Option<Node> ro = ref a;
-                ref Option<Node> r2 = ref Choose(ref b, in ro);
-                if (r2.AsRef() is Some<Node>(var k)) ro = ref k.Next;
-                ro = ref a;
-                r2 = f ? None : None;
-                WriteLine(ro.IsSome);
-                WriteLine(b.IsSome);
-            }
-            [return: LifetimeOf("s", "r")]
-            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
-            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
-            """, ""];
         yield return ["z18-tryparse-out-first-field", """
             Run(true);
             static void Run(bool f)
@@ -4025,21 +3983,6 @@ public sealed class Round12RefCycleTests
                 WriteLine(s[0]);
             }
             """, "VIB003"];
-        yield return ["n02-span-arg-sibling-twoargs-sound", """
-            Vec<int> v = [10, 20];
-            Run(v.AsSpan());
-            static void Run(Span<int> s)
-            {
-                int a = 0;
-                ref readonly int ro = ref a;
-                Span<int> s2 = ChooseS(s, in ro);
-                Set0(s2, ro);
-                WriteLine(s2[0]);
-            }
-            [return: LifetimeOf("s", "r")]
-            static Span<int> ChooseS(Span<int> s, in int r) => s;
-            static void Set0(Span<int> t, int x) { t[0] = x; }
-            """, ""];
         yield return ["n03-span-forms", """
             Vec<int> v = [10, 20, 30];
             Run(v.AsSpan(), true);
@@ -4053,24 +3996,6 @@ public sealed class Round12RefCycleTests
             }
             static void Use(Span<int> s, int i) { s[0] = i; }
             static Span<int> Id(Span<int> s, int i) => s;
-            """, ""];
-        yield return ["n05-span-2arg-repoint-back-sound", """
-            Vec<int> v = [10, 20];
-            Run(v.AsSpan());
-            static void Run(Span<int> s)
-            {
-                int a = 7;
-                ref readonly int ro = ref a;
-                Span<int> s2 = ChooseS(s, in ro);
-                ro = ref s2[0];
-                ro = ref a;
-                MutateSpan(s2, 99);
-                WriteLine(ro);
-                WriteLine(s2[0]);
-            }
-            static void MutateSpan(Span<int> x, int val) { x[0] = val; }
-            [return: LifetimeOf("s", "r")]
-            static Span<int> ChooseS(Span<int> s, in int r) => s;
             """, ""];
     }
 
@@ -4886,6 +4811,152 @@ public sealed class Round12RefCycleTests
             static Span<int> ChooseS(Span<int> s, in int r) => s;
             static void SetOut(Span<int> t, out int x) { t[0] = 9; x = 1; }
             """, "20\n"];
+        yield return ["e42-cursor-move-no-repoint", """
+            Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
+            ref Option<Node> rx = ref a;
+            var m = rx.AsMut();
+            var m2 = m;
+            m2.Set(None);
+            rx = Some(new Node(7, None));
+            WriteLine(a.IsSome);
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "True\n"];
+        yield return ["u09-shared-ancestor-repointed-away", """
+            Option<Node> a = None;
+            Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
+            ref readonly Option<Node> ro = ref a;
+            ref Option<Node> r2 = ref Choose(ref b, in ro);
+            if (r2.AsRef() is Some<Node>(var k)) ro = ref k.Next;
+            ro = ref a;
+            r2 = None;
+            WriteLine(ro.IsSome);
+            WriteLine(b.IsSome);
+            [return: LifetimeOf("s", "r")]
+            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "False\nFalse\n"];
+        yield return ["y17-sound-ro-repointed-away-branch-write", """
+            Run(true);
+            static void Run(bool f)
+            {
+                Option<Node> a = None;
+                Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
+                ref readonly Option<Node> ro = ref a;
+                ref Option<Node> r2 = ref Choose(ref b, in ro);
+                if (r2.AsRef() is Some<Node>(var k)) ro = ref k.Next;
+                ro = ref a;
+                r2 = f ? None : None;
+                WriteLine(ro.IsSome);
+                WriteLine(b.IsSome);
+            }
+            [return: LifetimeOf("s", "r")]
+            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "False\nFalse\n"];
+        yield return ["n02-span-arg-sibling-twoargs-sound", """
+            Vec<int> v = [10, 20];
+            Run(v.AsSpan());
+            static void Run(Span<int> s)
+            {
+                int a = 0;
+                ref readonly int ro = ref a;
+                Span<int> s2 = ChooseS(s, in ro);
+                Set0(s2, ro);
+                WriteLine(s2[0]);
+            }
+            [return: LifetimeOf("s", "r")]
+            static Span<int> ChooseS(Span<int> s, in int r) => s;
+            static void Set0(Span<int> t, int x) { t[0] = x; }
+            """, "0\n"];
+        yield return ["n05-span-2arg-repoint-back-sound", """
+            Vec<int> v = [10, 20];
+            Run(v.AsSpan());
+            static void Run(Span<int> s)
+            {
+                int a = 7;
+                ref readonly int ro = ref a;
+                Span<int> s2 = ChooseS(s, in ro);
+                ro = ref s2[0];
+                ro = ref a;
+                MutateSpan(s2, 99);
+                WriteLine(ro);
+                WriteLine(s2[0]);
+            }
+            static void MutateSpan(Span<int> x, int val) { x[0] = val; }
+            [return: LifetimeOf("s", "r")]
+            static Span<int> ChooseS(Span<int> s, in int r) => s;
+            """, "7\n99\n"];
+        // N105 reservation chains: self re-reserves a reserved struct receiver for a [Mut] getter while the outer
+        // reservation stays live for the setter. The chain is one borrow, so none of these may be rejected.
+        yield return ["mg01-struct-mut-getter-property-compound", """
+            var p = new Pair(1);
+            p.V += 2;
+            WriteLine(p.V);
+            WriteLine(p.Gets);
+            public struct Pair(int v)
+            {
+                private int _v = v;
+                public int Gets;
+                public int V { [Mut] get { Gets += 1; return _v; } set { _v = value; } }
+            }
+            """, "3\n2\n"];
+        yield return ["mg02-struct-mut-getter-indexer-compound", """
+            var p = new Pair(1);
+            p[0] += 3;
+            p[2] += 4;
+            WriteLine(p[1]);
+            WriteLine(p.Gets);
+            public struct Pair(int v)
+            {
+                private int _v = v;
+                public int Gets;
+                public int this[int i] { [Mut] get { Gets += 1; return _v + i; } set { _v = value; } }
+            }
+            """, "11\n3\n"];
+        yield return ["mg03-struct-mut-getter-increment", """
+            var p = new Pair(5);
+            p.V++;
+            p[0]--;
+            WriteLine(p.V);
+            WriteLine(p.Gets);
+            public struct Pair(int v)
+            {
+                private int _v = v;
+                public int Gets;
+                public int V { [Mut] get { Gets += 1; return _v; } set { _v = value; } }
+                public int this[int i] { [Mut] get { Gets += 1; return _v + i; } set { _v = value; } }
+            }
+            """, "5\n3\n"];
+        yield return ["mg04-struct-mut-getter-compound-through-ref-local", """
+            var p = new Pair(1);
+            ref Pair rp = ref p;
+            rp.V += 2;
+            rp[0] += 3;
+            rp.V++;
+            WriteLine(p.V);
+            WriteLine(p.Gets);
+            public struct Pair(int v)
+            {
+                private int _v = v;
+                public int Gets;
+                public int V { [Mut] get { Gets += 1; return _v; } set { _v = value; } }
+                public int this[int i] { [Mut] get { Gets += 1; return _v + i; } set { _v = value; } }
+            }
+            """, "7\n4\n"];
+        yield return ["mg05-struct-mut-getter-compound-through-ref-param", """
+            var p = new Pair(1);
+            Bump(ref p);
+            WriteLine(p.V);
+            WriteLine(p.Gets);
+            static void Bump(ref Pair r) { r.V += 2; r[0] += 3; r.V++; }
+            public struct Pair(int v)
+            {
+                private int _v = v;
+                public int Gets;
+                public int V { [Mut] get { Gets += 1; return _v; } set { _v = value; } }
+                public int this[int i] { [Mut] get { Gets += 1; return _v + i; } set { _v = value; } }
+            }
+            """, "7\n4\n"];
     }
 
     [Theory]

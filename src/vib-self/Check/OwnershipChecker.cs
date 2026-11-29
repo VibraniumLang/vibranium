@@ -2258,7 +2258,8 @@ public static class OwnershipChecker
                     for (int i = 0; i < thisArgLoans.Count; i++)
                     {
                         Loan ln = thisArgLoans[i];
-                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, ln.Field0, ln.Field1, retMut ? 1 : ln.IsMut, 0), ref rhsLoans);
+                        // An `in` argument lends shared loans only (Roslyn ComputeCallReturnLoans, BorrowAndMoveAnalyzer.cs:3346; N129).
+                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, ln.Field0, ln.Field1, (retMut && ca.Mode != PassMode.In) ? 1 : ln.IsMut, 0), ref rhsLoans);
                     }
                     if (argRejectedShared && IsTempCarrier(inst.RefDestLocalId, in fn, in mir))
                         AddLoanUnique(new Loan(LoanKinds.RejectedSharedMutation, -1, -1, -1, 0), ref rhsLoans);
@@ -2894,6 +2895,62 @@ public static class OwnershipChecker
         }
     }
 
+    // Leading field chain of a place (after one leading Deref), as DirectPlaceFields; `open` when nothing but fields
+    // follows, so the projections of a use through a temp's deref may be appended (Roslyn ResolveReservations).
+    private static int PlaceFieldChain(in MirPlace pl, in MirModuleArena mir, out int f0, out int f1, out bool open)
+    {
+        f0 = -1;
+        f1 = -1;
+        int idx = (pl.ProjCount > 0 && mir.Projs[pl.ProjStart].Kind == MirProjKinds.Deref) ? 1 : 0;
+        int count = 0;
+        while (idx < pl.ProjCount && mir.Projs[pl.ProjStart + idx].Kind == MirProjKinds.Field)
+        {
+            if (count == 0) f0 = mir.Projs[pl.ProjStart + idx].FieldIdx;
+            else if (count == 1) f1 = mir.Projs[pl.ProjStart + idx].FieldIdx;
+            count += 1;
+            idx += 1;
+        }
+        open = idx == pl.ProjCount;
+        return count > 2 ? 2 : count;
+    }
+
+    // N105: the place a use of `placeId` reaches. A reserving temp stands for the place it reserved, hop by hop, keeping
+    // the use's leading fields after each temp's deref (an element reservation keeps none). Returns the root local; the
+    // hop bound guards a cycle the lowerer cannot make.
+    private static int ResolveReservedPath(int placeId, in MirFunc fn, in MirModuleArena mir, out int f0, out int f1)
+    {
+        MirPlace pl = mir.Places[placeId];
+        int root = pl.LocalId;
+        int count = PlaceFieldChain(in pl, in mir, out f0, out f1, out _);
+        for (int hop = 0; hop < fn.LocalCount; hop++)
+        {
+            MirLocal loc = mir.Locals[fn.LocalStart + root];
+            int reservedPlace = loc.ReservedPlace;
+            if (reservedPlace < 0) break;
+            MirPlace rp = mir.Places[reservedPlace];
+            int rc = PlaceFieldChain(in rp, in mir, out int r0, out int r1, out bool rOpen);
+            if (rOpen && !loc.ReservesElement && count > 0)
+            {
+                if (rc == 0)
+                {
+                    r0 = f0;
+                    r1 = f1;
+                    rc = count;
+                }
+                else if (rc == 1)
+                {
+                    r1 = f0;
+                    rc = 2;
+                }
+            }
+            f0 = r0;
+            f1 = r1;
+            count = rc;
+            root = rp.LocalId;
+        }
+        return root;
+    }
+
     private static bool IsTempCarrier(int local, in MirFunc fn, in MirModuleArena mir) =>
         local >= 0 && (mir.Locals[fn.LocalStart + local].Flags & MirLocalFlags.IsTemp) != 0;
 
@@ -2963,6 +3020,52 @@ public static class OwnershipChecker
         return false;
     }
 
+    private const int InForceAll = 0;
+    private const int InForceNone = 1;
+    private const int InForceOnCarrier = 2;
+
+    // N105 (Roslyn LoansInForce, BorrowAndMoveAnalyzer.cs:3516): which loans of live carrier `liveId` a use of a place
+    // must respect, whose own local is `useLocal` and whose carrier after reservations is `carrier`. A carrier that is no
+    // ancestor: all (a repoint snapshot of an ancestor: none, when `snapshotsSuspended`). The place's own local, the
+    // carrier and any temp on the use's own reservation chain: none. A real ancestor: only its loans on the carrier (a
+    // ref re-pointed into a borrow taken through the carrier), and all of them when one is a step loan on it (a step
+    // loan has no path).
+    private static int ClassifyLiveCarrier(int liveId, int useLocal, int carrier, bool snapshotsSuspended,
+        in MirFunc fn, in MirModuleArena mir, in Vec<CarrierLoan> curLoans)
+    {
+        if (!IsAncestorCarrier(useLocal, liveId, in curLoans))
+        {
+            return snapshotsSuspended && IsRefRepointSnapshotOfAccess(useLocal, liveId, in fn, in mir, in curLoans)
+                ? InForceNone : InForceAll;
+        }
+        if (liveId == useLocal || liveId == carrier || IsOnReservationChain(useLocal, liveId, in fn, in mir)) return InForceNone;
+        for (int i = 0; i < curLoans.Count; i++)
+        {
+            CarrierLoan cl = curLoans[i];
+            if (cl.CarrierId == liveId && cl.LoanVal.Kind == LoanKinds.StepCursor && cl.LoanVal.RootLocalId == carrier) return InForceAll;
+        }
+        return InForceOnCarrier;
+    }
+
+    // A temp on the use's own reservation chain is the same borrow as the carrier: self re-reserves a reserved receiver
+    // for a [Mut] getter of a struct (compound assignment and ++ on a property or indexer) while the outer reservation
+    // stays live for the setter, and Roslyn's single reservation temp has no such chain.
+    private static bool IsOnReservationChain(int useLocal, int liveId, in MirFunc fn, in MirModuleArena mir)
+    {
+        int at = useLocal;
+        for (int hop = 0; hop < fn.LocalCount; hop++)
+        {
+            int reservedPlace = mir.Locals[fn.LocalStart + at].ReservedPlace;
+            if (reservedPlace < 0) break;
+            at = mir.Places[reservedPlace].LocalId;
+            if (at == liveId) return true;
+        }
+        return false;
+    }
+
+    private static bool IsLoanOnCarrier(Loan loan, int carrier) =>
+        (loan.Kind == LoanKinds.Place || loan.Kind == LoanKinds.StepCursor) && loan.RootLocalId == carrier;
+
     private static void CheckAndRecordCallActivationMove(
         int opId,
         bool forceCopy,
@@ -3024,12 +3127,24 @@ public static class OwnershipChecker
         else
             targets.Push(new Loan(LoanKinds.Place, place.LocalId, field0, field1, 0));
 
+        // N105: a use through a reserving temp reaches the place it reserved (Roslyn ResolveReservations).
+        int reservedCarrier = throughBorrow ? ResolveReservedPath(placeId, in fn, in mir, out _, out _) : place.LocalId;
+        int memoLive = -1;
+        int memoClass = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan carrier = curLoans[i];
             int id = carrier.CarrierId;
             if (id == excludedCarrier || id == place.LocalId || liveAfter[id] == 0) continue;
-            if (throughBorrow && IsAncestorCarrier(place.LocalId, id, in curLoans)) continue;
+            if (throughBorrow)
+            {
+                if (id != memoLive)
+                {
+                    memoLive = id;
+                    memoClass = ClassifyLiveCarrier(id, place.LocalId, reservedCarrier, false, in fn, in mir, in curLoans);
+                }
+                if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(carrier.LoanVal, reservedCarrier))) continue;
+            }
             MirLocal local = mir.Locals[fn.LocalStart + id];
             if ((local.Flags & MirLocalFlags.IsCallOperandLoan) == 0) continue;
             Loan loan = carrier.LoanVal;
@@ -3122,6 +3237,10 @@ public static class OwnershipChecker
         var targetLoans = new Vec<Loan>(4);
         ComputeLoansForPlaceBorrow(targetPlaceId, isMut: isExclusive, in curLoans, in mir, ref targetLoans);
 
+        // N105: a use through a reserving temp reaches the place it reserved (Roslyn ResolveReservations).
+        int carrier = throughCarrier ? ResolveReservedPath(targetPlaceId, in fn, in mir, out _, out _) : tpl.LocalId;
+        int memoLive = -1;
+        int memoClass = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
@@ -3134,8 +3253,15 @@ public static class OwnershipChecker
             int activation = excludedCarrier >= 0 ? mir.Locals[fn.LocalStart + excludedCarrier].CallActivationId : -1;
             if (deferCallOperandOverlap && activation >= 0 &&
                 mir.Locals[fn.LocalStart + liveId].CallActivationId == activation) continue;
-            if (throughCarrier && (IsAncestorCarrier(tpl.LocalId, liveId, in curLoans) ||
-                IsRefRepointSnapshotOfAccess(tpl.LocalId, liveId, in fn, in mir, in curLoans))) continue;
+            if (throughCarrier)
+            {
+                if (liveId != memoLive)
+                {
+                    memoLive = liveId;
+                    memoClass = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, in fn, in mir, in curLoans);
+                }
+                if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(cl.LoanVal, carrier))) continue;
+            }
             Loan active = cl.LoanVal;
             if (!isExclusive && active.IsActiveMut == 0) continue;
             if (active.Kind != LoanKinds.Place) continue;
@@ -3214,11 +3340,18 @@ public static class OwnershipChecker
 
         var derefTargetLoans = new Vec<Loan>(4);
         bool throughCarrier = !isMove && tpl.ProjCount > 0 && (mir.Projs[tpl.ProjStart].Kind == MirProjKinds.Deref || HasAnyCarrierLoan(tpl.LocalId, in curLoans));
+        int carrier = tpl.LocalId;
         if (throughCarrier)
         {
             ComputeLoansForPlaceBorrow(targetPlaceId, isMut: true, in curLoans, in mir, ref derefTargetLoans);
+            // N105: a write through a reserving temp writes the place it reserved (Roslyn ResolveReservations). Only a
+            // write through the temp gets here (throughCarrier needs a projection), never a whole write of the temp.
+            carrier = ResolveReservedPath(targetPlaceId, in fn, in mir, out int rf0, out int rf1);
+            if (carrier != tpl.LocalId) AddLoanUnique(new Loan(LoanKinds.Place, carrier, rf0, rf1, 1), ref derefTargetLoans);
         }
 
+        int memoLive = -1;
+        int memoClass = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
@@ -3227,8 +3360,15 @@ public static class OwnershipChecker
             if (isMove && (mir.Locals[fn.LocalStart + liveId].Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
             if (IgnoreRedundantGuardLoan(ignoreGuardLoan, liveId, in fn, in mir)) continue;
             if (writesWholeLocal && isMove && liveId == tpl.LocalId) continue;
-            if (throughCarrier && (IsAncestorCarrier(tpl.LocalId, liveId, in curLoans) ||
-                IsRefRepointSnapshotOfAccess(tpl.LocalId, liveId, in fn, in mir, in curLoans))) continue;
+            if (throughCarrier)
+            {
+                if (liveId != memoLive)
+                {
+                    memoLive = liveId;
+                    memoClass = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, in fn, in mir, in curLoans);
+                }
+                if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(cl.LoanVal, carrier))) continue;
+            }
 
             Loan active = cl.LoanVal;
             if (writesWholeLocal && active.Kind == LoanKinds.StepCursor && active.RootLocalId == tpl.LocalId)
@@ -3288,6 +3428,11 @@ public static class OwnershipChecker
         var targetLoans = new Vec<Loan>(4);
         ComputeLoansForPlaceBorrow(cursorPlaceId, isMut: true, in curLoans, in mir, ref targetLoans);
 
+        // N105/N124: an ancestor of the cursor keeps only the loans it holds on the cursor (a ref re-pointed into a
+        // borrow taken through the cursor), and all of them when one is a step loan on it.
+        int carrier = ResolveReservedPath(cursorPlaceId, in fn, in mir, out _, out _);
+        int memoLive = -1;
+        int memoClass = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
@@ -3296,6 +3441,12 @@ public static class OwnershipChecker
             if ((mir.Locals[fn.LocalStart + liveId].Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
             if (IgnoreRedundantGuardLoan(ignoreGuardLoan, liveId, in fn, in mir)) continue;
             if (IsRefRepointSnapshotOfAccess(cpl.LocalId, liveId, in fn, in mir, in curLoans)) continue;
+            if (liveId != memoLive)
+            {
+                memoLive = liveId;
+                memoClass = ClassifyLiveCarrier(liveId, cpl.LocalId, carrier, false, in fn, in mir, in curLoans);
+            }
+            if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(cl.LoanVal, carrier))) continue;
             Loan active = cl.LoanVal;
             if (cpl.ProjCount == 0 && active.Kind == LoanKinds.StepCursor && active.RootLocalId == cpl.LocalId)
             {

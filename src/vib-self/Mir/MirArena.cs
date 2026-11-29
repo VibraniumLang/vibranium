@@ -140,6 +140,12 @@ public readonly struct MirLocal
     public readonly int TokIdx;
     // Function-local staged instruction identity of the terminal invocation/store.
     public readonly int CallActivationId;
+    // N105: the place a two-phase reservation temp reserved (Roslyn Reservation, BorrowAndMoveAnalyzer.cs:3528).
+    // 0: none; p + 1 (> 0): reserved place p; -(p + 1) (< 0): an element of place p (the Index ends the field path).
+    public readonly int Reservation;
+
+    public int ReservedPlace => Reservation > 0 ? Reservation - 1 : (Reservation < 0 ? -Reservation - 1 : -1);
+    public bool ReservesElement => Reservation < 0;
 
     public MirLocal(int nameId, int typeId, PassMode mode, int flags, int tokIdx)
     {
@@ -149,6 +155,7 @@ public readonly struct MirLocal
         Flags = flags;
         TokIdx = tokIdx;
         CallActivationId = -1;
+        Reservation = 0;
     }
 
     public MirLocal(int nameId, int typeId, PassMode mode, int flags, int tokIdx, int callActivationId)
@@ -159,7 +166,22 @@ public readonly struct MirLocal
         Flags = flags;
         TokIdx = tokIdx;
         CallActivationId = callActivationId;
+        Reservation = 0;
     }
+
+    public MirLocal(int nameId, int typeId, PassMode mode, int flags, int tokIdx, int callActivationId, int reservation)
+    {
+        NameId = nameId;
+        TypeId = typeId;
+        Mode = mode;
+        Flags = flags;
+        TokIdx = tokIdx;
+        CallActivationId = callActivationId;
+        Reservation = reservation;
+    }
+
+    public MirLocal WithReservation(int placeId, bool element) =>
+        new MirLocal(NameId, TypeId, Mode, Flags, TokIdx, CallActivationId, element ? -(placeId + 1) : placeId + 1);
 }
 
 public static class MirProjKinds
