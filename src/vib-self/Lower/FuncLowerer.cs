@@ -13143,7 +13143,8 @@ public static class FuncLowerer
             outPl = LowerOutCallArgPlace(in resArg, expectedOutT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             if (resArg.C == -2 && mir.Places[outPl].ProjCount > 0)
             {
-                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: true, resArg.TokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
+                // N116: an out target is borrowed exclusively at once (cut 13 rejects this named order before lowering).
+                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: false, resArg.TokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
                 callFlagsTwoPhase = true;
             }
             bytesOp = sArgT == TypeIds.Str
@@ -13788,7 +13789,8 @@ public static class FuncLowerer
                 int outPl = LowerOutCallArgPlace(in cArg, psig.TypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (hasSubsequentExplicitArgs)
                 {
-                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: true, argTok, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
+                    // N116: an out target is borrowed exclusively at once; only a `ref` argument is reserved two-phase.
+                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: false, argTok, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
                     hasTwoPhaseArg = true;
                 }
                 slotArgs[p] = new MirCallArg(PassMode.Out, outPl, argTok);
