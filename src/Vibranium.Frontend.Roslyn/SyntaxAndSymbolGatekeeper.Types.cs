@@ -111,7 +111,8 @@ internal sealed partial class SyntaxAndSymbolGatekeeper
                     foreach (string name in UserCoreTypeNames) Add(assembly.GetTypeByMetadataName(name));
                     Add(assembly.GetTypeByMetadataName("Vibranium.MutAttribute"), NamedTypePermission.AttributeAlias);
                     Add(assembly.GetTypeByMetadataName("Vibranium.LifetimeOfAttribute"), NamedTypePermission.AttributeAlias);
-                    Add(assembly.GetTypeByMetadataName("Vibranium.NativeAttribute"), NamedTypePermission.AttributeAlias);
+                    // NativeAttribute is deliberately absent: it is not user-visible, so an alias
+                    // targeting it is rejected at the directive like any off-list type.
                     break;
                 case "Vibranium.Std":
                     foreach (string name in UserStdTypeNames) Add(assembly.GetTypeByMetadataName(name));
