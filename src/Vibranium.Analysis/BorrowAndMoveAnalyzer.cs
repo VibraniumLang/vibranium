@@ -320,6 +320,8 @@ public static class BorrowAndMoveAnalyzer
         LocalStack,
         SnapshotOrigin,
         SwitchMatchRefSlot,
+        // N141: the holder took loans overlapping this live two-phase reservation while it was pending (no path; ancestry only).
+        ReservedOverlap,
     }
 
     private sealed class Loan : IEquatable<Loan>
@@ -356,6 +358,9 @@ public static class BorrowAndMoveAnalyzer
 
         // The match depends on both the evaluated referent and the live access slot for a ref local.
         public static Loan ForSwitchMatchRefSlot(int localId) => new(LoanKind.SwitchMatchRefSlot, null, localId, isExclusive: false);
+
+        // N141: what a carrier borrowed around a pending two-phase reservation was never lent to it (LoansInForce).
+        public static Loan ForReservedOverlap(int reservationId) => new(LoanKind.ReservedOverlap, null, reservationId, isExclusive: false);
 
         public Loan AsActivated() =>
             IsTwoPhaseReserved ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, isTwoPhaseReserved: false) : this;
@@ -530,6 +535,8 @@ public static class BorrowAndMoveAnalyzer
         private readonly HashSet<int> _bindingSlotRefTemps = new();
         private readonly Dictionary<int, MirPlace> _initializationSnapshots = new();
         private readonly Dictionary<int, MirPlace> _twoPhaseReservations = new();
+        // N141: reservation temps whose inherited loans ComputeLoansForPlaceBorrow already narrowed by the reserved place's fields.
+        private readonly HashSet<int> _narrowedReservations = new();
         private readonly Dictionary<string, IReadOnlyList<string>> _structFieldLeaves = new(StringComparer.Ordinal);
         private readonly List<VibraniumDiagnostic> _diagnostics = new();
 
@@ -574,6 +581,10 @@ public static class BorrowAndMoveAnalyzer
                     if (Reservation(statement) is (var temp, var reserved))
                     {
                         _twoPhaseReservations[temp] = reserved;
+                        if (statement is MirStatement.BindRef { IsAssignmentTargetSnapshot: true })
+                        {
+                            _narrowedReservations.Add(temp);
+                        }
                     }
                 }
             }
@@ -2360,6 +2371,12 @@ public static class BorrowAndMoveAnalyzer
                                 (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == destId) ||
                                 (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == destId));
                             CheckDanglingRvalueTempLoans(destId, rhsLoans, a.Span, emitDiagnostics);
+                            // N141: RecordReservedOverlaps runs at the six whole-carrier loan stores of Assign, BindRef, Call (Dest, RefDest)
+                            // and Intrinsic (Dest, RefDest). The pattern-binding stores are not sites: a loop-carried ancestor
+                            // that a pattern re-binds inside a reservation window would have to be definitely assigned there, which
+                            // C# forbids. The taint is never stripped (StripPlaceLoansForLocal removes only place loans): a stale one is
+                            // harmless, because a live tainted holder at the activation is VIB003 anyway and a re-bind replaces its set.
+                            RecordReservedOverlaps(destId, rhsLoans, prov, liveAfter);
                             prov.SetLoans(destId, rhsLoans);
                             if (a.Rvalue is MirRvalue.Use { IsCallOperandReborrow: false, Operand: MirOperand.CopyOrMove { Place.Projections.Count: 0 } moved } &&
                                 moved.Place.LocalId != destId &&
@@ -2433,6 +2450,9 @@ public static class BorrowAndMoveAnalyzer
                         (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == br.RefLocalId) ||
                         (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == br.RefLocalId));
                     CheckDanglingRvalueTempLoans(br.RefLocalId, loans, br.Span, emitDiagnostics);
+                    // N141: liveAfter is already narrowed here (CapturePreparationLive). That only drops the destination and sibling
+                    // compiler temps, so a user-local holder (the one that outlives the window) still sees every live reservation.
+                    RecordReservedOverlaps(br.RefLocalId, loans, prov, liveAfter);
                     prov.SetLoans(br.RefLocalId, loans);
                     break;
                 }
@@ -2549,6 +2569,7 @@ public static class BorrowAndMoveAnalyzer
                                     (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == c.Dest.LocalId) ||
                                     (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == c.Dest.LocalId));
                                 CheckDanglingRvalueTempLoans(c.Dest.LocalId, returnLoans, c.Span, emitDiagnostics);
+                                RecordReservedOverlaps(c.Dest.LocalId, returnLoans, prov, liveAfter);
                                 prov.SetLoans(c.Dest.LocalId, returnLoans);
                             }
                             else
@@ -2569,6 +2590,7 @@ public static class BorrowAndMoveAnalyzer
                             (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == callRefId) ||
                             (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == callRefId));
                         CheckDanglingRvalueTempLoans(callRefId, returnLoans, c.Span, emitDiagnostics);
+                        RecordReservedOverlaps(callRefId, returnLoans, prov, liveAfter);
                         prov.SetLoans(callRefId, returnLoans);
                     }
                     break;
@@ -2768,6 +2790,8 @@ public static class BorrowAndMoveAnalyzer
                             (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == dId) ||
                             (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == dId));
                         CheckDanglingRvalueTempLoans(dId, producedLoans, intr.Span, emitDiagnostics);
+                        // N141: liveAfter is already narrowed here (see BindRef); a user-local holder still sees every live reservation.
+                        RecordReservedOverlaps(dId, producedLoans, prov, liveAfter);
                         prov.SetLoans(dId, producedLoans);
                     }
                     else
@@ -2788,6 +2812,7 @@ public static class BorrowAndMoveAnalyzer
                     (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == refId) ||
                     (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == refId));
                 CheckDanglingRvalueTempLoans(refId, producedLoans, intr.Span, emitDiagnostics);
+                RecordReservedOverlaps(refId, producedLoans, prov, liveAfter);
                 prov.SetLoans(refId, producedLoans);
             }
         }
@@ -3266,6 +3291,54 @@ public static class BorrowAndMoveAnalyzer
             return loans;
         }
 
+        // N141: a carrier given new loans while a two-phase reservation is pending (in the right-hand side, a later argument or
+        // the index of the reserved use) records each live reservation those loans overlap. The borrow was taken around the
+        // reservation, not lent to it, so the reservation's activation keeps the carrier's loans in force even when the carrier
+        // is an ancestor of the reserved place (LoansInForce). A borrow made through the reservation is part of it (the guard).
+        // The reserved loans of a Deref-first reservation are narrowed by the reserved place's fields after the deref, as
+        // ComputeLoansForPlaceBorrow narrows an assignment-target snapshot: a sibling field of the reserved one is not overlapped.
+        // Only inherited loans lack those fields: a snapshot already has them (_narrowedReservations), and the reserved
+        // place's own loan (rooted at its local) carries them in its path.
+        private void RecordReservedOverlaps(int destId, HashSet<Loan> newLoans, ProvenanceState prov, HashSet<int> liveAfter)
+        {
+            if (newLoans.Count == 0) return;
+            foreach (int liveId in liveAfter)
+            {
+                if (liveId == destId || newLoans.Any(loan => loan.CursorOrStackLocalId == liveId)) continue;
+                int reservedLocalId = -1;
+                List<PathSegment>? derefTail = null;
+                if (!_narrowedReservations.Contains(liveId) &&
+                    _twoPhaseReservations.TryGetValue(liveId, out var reservedPlace) &&
+                    reservedPlace.Projections.Count > 1 && reservedPlace.Projections[0] is MirProjection.Deref)
+                {
+                    reservedLocalId = reservedPlace.LocalId;
+                    derefTail = new List<PathSegment>(reservedPlace.Projections.Count - 1);
+                    for (int i = 1; i < reservedPlace.Projections.Count; i++)
+                    {
+                        derefTail.Add(reservedPlace.Projections[i] is MirProjection.Field field
+                            ? PathSegment.Field(field.FieldName)
+                            : PathSegment.Wildcard);
+                    }
+                }
+                foreach (var reserved in prov.GetLoans(liveId))
+                {
+                    if (!reserved.IsTwoPhaseReserved || reserved.Path is null) continue;
+                    PlacePath reservedPath = reserved.Path;
+                    if (derefTail is not null && reservedPath.RootLocalId != reservedLocalId)
+                    {
+                        var segments = new List<PathSegment>(reservedPath.Segments);
+                        segments.AddRange(derefTail);
+                        reservedPath = new PlacePath(reservedPath.RootLocalId, segments);
+                    }
+                    if (newLoans.Any(loan => loan.Kind == LoanKind.PlaceBorrow && loan.Path is not null && loan.Path.Overlaps(reservedPath)))
+                    {
+                        newLoans.Add(Loan.ForReservedOverlap(liveId));
+                        break;
+                    }
+                }
+            }
+        }
+
         private void PropagateProjectedWriteLoans(MirPlace destPlace, HashSet<Loan> rhsLoans, ProvenanceState prov)
         {
             if (rhsLoans.Count == 0 || destPlace.LocalId < 0 || destPlace.LocalId >= _localCount)
@@ -3519,6 +3592,8 @@ public static class BorrowAndMoveAnalyzer
             if (ancestors is null || !IsBorrowAncestor(liveId, ancestors)) return loans;
             int carrier = ResolveReservations(place).LocalId;
             if (!ancestors.Contains(liveId) || liveId == place.LocalId || liveId == carrier) return Array.Empty<Loan>();
+            // N141: what this ancestor borrowed around a pending reservation of the place's chain was never lent to it.
+            if (loans.Any(loan => loan.Kind == LoanKind.ReservedOverlap && ancestors.Contains(loan.CursorOrStackLocalId))) return loans;
             var onCarrier = loans.Where(loan => loan.CursorOrStackLocalId == carrier);
             return onCarrier.Any(loan => loan.Kind == LoanKind.StepCursor) ? loans : onCarrier;
         }
@@ -3582,7 +3657,7 @@ public static class BorrowAndMoveAnalyzer
                 foreach (var selfLoan in prov.GetLoans(targetPlace.LocalId))
                 {
                     int ancId = selfLoan.CursorOrStackLocalId;
-                    if (ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
+                    if (selfLoan.Kind != LoanKind.ReservedOverlap && ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
                     {
                         ancestorCarriers.Add(ancId);
                     }
@@ -3745,7 +3820,7 @@ public static class BorrowAndMoveAnalyzer
                 foreach (var selfLoan in prov.GetLoans(place.LocalId))
                 {
                     int ancId = selfLoan.CursorOrStackLocalId;
-                    if (ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
+                    if (selfLoan.Kind != LoanKind.ReservedOverlap && ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
                     {
                         ancestors.Add(ancId);
                     }
@@ -3920,7 +3995,7 @@ public static class BorrowAndMoveAnalyzer
 
             foreach (var loan in returnedLoans)
             {
-                if (loan.Kind == LoanKind.SnapshotOrigin) continue;
+                if (loan.Kind is LoanKind.SnapshotOrigin or LoanKind.ReservedOverlap) continue;
                 if (loan.Kind == LoanKind.LocalStack)
                 {
                     Emit(
