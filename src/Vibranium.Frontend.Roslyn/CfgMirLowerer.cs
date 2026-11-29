@@ -17,6 +17,7 @@ internal sealed partial class CfgMirLowerer(
     MirModule module,
     List<VibraniumDiagnostic> diagnostics,
     Action<IMethodSymbol> enqueueMethodInstantiation,
+    Action<IMethodSymbol, string, ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>> enqueueLocalFunctionInstantiation,
     Action<INamedTypeSymbol> enqueueTypeInstantiation,
     ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> typeMap,
     SubsetDeclarationCuts declarationCuts)
@@ -27,8 +28,13 @@ internal sealed partial class CfgMirLowerer(
     private readonly MirModule _module = module;
     private readonly List<VibraniumDiagnostic> _diagnostics = diagnostics;
     private readonly Action<IMethodSymbol> _enqueueMethodInstantiation = enqueueMethodInstantiation;
+    private readonly Action<IMethodSymbol, string, ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>> _enqueueLocalFunctionInstantiation = enqueueLocalFunctionInstantiation;
     private readonly Action<INamedTypeSymbol> _enqueueTypeInstantiation = enqueueTypeInstantiation;
     private readonly ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> _typeMap = typeMap;
+    // True inside a closed generic instantiation (a non-empty type map whose every value is closed). Only then is a local
+    // function instantiated per closed context (RC-4); empty maps (non-generic scopes) and identity maps (the open
+    // analysis) keep the plain per-symbol worklist.
+    private readonly bool _closedContext = GenericSubstitution.IsClosedSubstitution(typeMap);
     private readonly SubsetDeclarationCuts _declarationCuts = declarationCuts;
 
     private readonly List<MirLocal> _locals = new();

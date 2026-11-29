@@ -2558,6 +2558,23 @@ internal sealed partial class CfgMirLowerer
         _currentStmts.Add(new MirStatement.Call(destPlace, null, false, calleeKey, orderedArgs, span));
     }
 
+    // Enqueues the callee of an invocation and returns the MIR key the call must use. A local function called from a closed
+    // generic instantiation is keyed and lowered per closed context (RC-4): no Roslyn symbol stands for "L inside
+    // C<int>.Run", so the closed substitution travels with the queue item. Every other callee keeps GetMethodKey and the
+    // plain worklist.
+    private string EnqueueCallee(IMethodSymbol method)
+    {
+        if (method.MethodKind == MethodKind.LocalFunction && _closedContext)
+        {
+            string localKey = VibraniumSymbolHelpers.GetLocalFunctionInstanceKey(method, _typeMap);
+            _enqueueLocalFunctionInstantiation(method, localKey, _typeMap);
+            return localKey;
+        }
+
+        _enqueueMethodInstantiation(method);
+        return VibraniumSymbolHelpers.GetMethodKey(method);
+    }
+
     private MirOperand? LowerInvocation(IInvocationOperation inv, MirPlace? destPlace)
     {
         var span = VibraniumSymbolHelpers.ToVibraniumSpan(inv.Syntax);
@@ -2805,7 +2822,7 @@ internal sealed partial class CfgMirLowerer
             return new MirOperand.CopyOrMove(stubDest, stubRet, span);
         }
 
-        _enqueueMethodInstantiation(method);
+        string calleeKey = EnqueueCallee(method);
         if (owner is not null) _enqueueTypeInstantiation(owner);
 
         var callArgs = new List<MirCallArg>();
@@ -2845,8 +2862,6 @@ internal sealed partial class CfgMirLowerer
             var explicitCallArgs = OrderCallArguments(inv.Arguments, method.Parameters, span, materializeByValueTemps: recvPass == MirPassKind.ImplicitThisMut);
             callArgs.AddRange(explicitCallArgs);
         }
-
-        string calleeKey = VibraniumSymbolHelpers.GetMethodKey(method);
 
         if (method.ReturnsByRef || method.ReturnsByRefReadonly)
         {
@@ -4733,7 +4748,7 @@ internal sealed partial class CfgMirLowerer
                 var owner = method.ContainingType;
                 if (owner is not null && IsInCompilationOrVibraniumStd(owner.ContainingAssembly))
                 {
-                    _enqueueMethodInstantiation(method);
+                    string calleeKey = EnqueueCallee(method);
                     _enqueueTypeInstantiation(owner);
 
                     var callArgs = new List<MirCallArg>();
@@ -4774,7 +4789,7 @@ internal sealed partial class CfgMirLowerer
                     }
 
                     bool retMut = method.ReturnsByRef && !method.ReturnsByRefReadonly;
-                    _currentStmts.Add(new MirStatement.Call(null, refDestLocalId, retMut, VibraniumSymbolHelpers.GetMethodKey(method), callArgs, span));
+                    _currentStmts.Add(new MirStatement.Call(null, refDestLocalId, retMut, calleeKey, callArgs, span));
                     return true;
                 }
                 break;

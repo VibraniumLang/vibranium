@@ -94,6 +94,36 @@ internal static class GenericSubstitution
 
         return result;
     }
+
+    // True when the type mentions a type parameter anywhere: itself, an element or pointee, a containing type, or a type argument.
+    internal static bool ContainsTypeParameter(ITypeSymbol type) => type switch
+    {
+        ITypeParameterSymbol => true,
+        IArrayTypeSymbol array => ContainsTypeParameter(array.ElementType),
+        IPointerTypeSymbol pointer => ContainsTypeParameter(pointer.PointedAtType),
+        INamedTypeSymbol named => (named.ContainingType is { } outer && ContainsTypeParameter(outer)) || named.TypeArguments.Any(argument => ContainsTypeParameter(argument)),
+        _ => false,
+    };
+
+    // A closed substitution maps at least one type parameter and every value is a fully closed type. An empty map (a
+    // non-generic scope) and an identity map (T -> T, used for the open analysis) are not closed.
+    internal static bool IsClosedSubstitution(ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> map)
+    {
+        if (map.IsEmpty)
+        {
+            return false;
+        }
+
+        foreach (var value in map.Values)
+        {
+            if (ContainsTypeParameter(value))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }
 
 // Every CFG is built from a fresh SemanticModel (VibraniumFrontend.TryCreateControlFlowGraph), so the type parameters

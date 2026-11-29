@@ -20,6 +20,10 @@ public static class VibraniumFrontend
 {
     private const int MaxGenericNestingDepth = 16;
 
+    // A local function lowered for one closed generic context (RC-4): its closed MIR key and the closed type-parameter
+    // substitution of every scope it is declared in (the owner type, the enclosing member and enclosing local functions).
+    private sealed record LocalFunctionInstance(string Key, ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> TypeMap);
+
     // The CLI must let the frontend map these source-language boundaries to VIB
     // diagnostics instead of returning an option-dependent compiler warning ID.
     public static bool IsPromotedSemanticWarning(string id) => SyntaxAndSymbolGatekeeper.IsPromotedSemanticWarning(id);
@@ -277,7 +281,17 @@ public static class VibraniumFrontend
         var entryPoint = compilation.GetEntryPoint(CancellationToken.None);
 
         var loweredMethodKeys = new HashSet<string>(StringComparer.Ordinal);
-        var methodQueue = new Queue<IMethodSymbol>();
+        var methodQueue = new Queue<(IMethodSymbol Method, LocalFunctionInstance? Local)>();
+
+        void ReportPolymorphicRecursion(IMethodSymbol m)
+        {
+            var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
+            var span = loc is not null ? VibraniumSymbolHelpers.ToVibraniumSpan(loc) : new VibraniumSpan(string.Empty, 0, 0, 1, 1);
+            diagnostics.Add(new VibraniumDiagnostic(
+                VibraniumDiagnosticIds.Unsupported,
+                $"Polymorphic recursion in generic method '{m.Name}' is banned in Vibranium.",
+                span));
+        }
 
         void EnqueueMethod(IMethodSymbol m)
         {
@@ -291,12 +305,7 @@ public static class VibraniumFrontend
 
             if (GetMethodNestingDepth(m) > MaxGenericNestingDepth)
             {
-                var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
-                var span = loc is not null ? VibraniumSymbolHelpers.ToVibraniumSpan(loc) : new VibraniumSpan(string.Empty, 0, 0, 1, 1);
-                diagnostics.Add(new VibraniumDiagnostic(
-                    VibraniumDiagnosticIds.Unsupported,
-                    $"Polymorphic recursion in generic method '{m.Name}' is banned in Vibranium.",
-                    span));
+                ReportPolymorphicRecursion(m);
                 return;
             }
 
@@ -347,8 +356,40 @@ public static class VibraniumFrontend
 
             if (loweredMethodKeys.Add(key))
             {
-                methodQueue.Enqueue(m);
+                methodQueue.Enqueue((m, null));
             }
+        }
+
+        // RC-4: a local function lowered for one closed generic context. `key` is its closed MIR key and `outerTypeMap` the
+        // caller's closed substitution. Together they identify the instance: C<int>.Run and C<long>.Run each get their own
+        // copy of a local function, lowered and typed under their own substitution, and a repeated key (a recursive call, the
+        // eager scan of the enclosing body, a second caller) is dropped here. The filters are those of EnqueueMethod that can
+        // apply to a local function; ContainsOpenTypeParameter(m) cannot, because the containing type of a local function in a
+        // generic type is open by design.
+        void EnqueueLocalFunction(IMethodSymbol m, string key, ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> outerTypeMap)
+        {
+            if (declarationCuts.Rejects(m) || m.ContainingType is not null && declarationCuts.Rejects(m.ContainingType)) return;
+            if (!SymbolEqualityComparer.Default.Equals(m.ContainingAssembly, compilation.Assembly)) return;
+            if (m.TypeArguments.Any(t => ContainsOpenTypeParameter(t))) return;
+            if (VibraniumSymbolHelpers.IsDeclaredOnlyInTrustedManagedAdapter(m, trustedManagedAdapterTrees)) return;
+            if (m.IsExtern || VibraniumSymbolHelpers.HasInteropImportAttribute(m)) return;
+
+            if (GetMethodNestingDepth(m) > MaxGenericNestingDepth)
+            {
+                ReportPolymorphicRecursion(m);
+                return;
+            }
+
+            if (loweredMethodKeys.Contains(key)) return;
+
+            var localTypeMap = BuildLocalFunctionTypeMap(m, outerTypeMap);
+            if (!module.Signatures.ContainsKey(key))
+            {
+                module.Signatures[key] = BuildSignature(m, module, diagnostics, keyOverride: key, typeMap: localTypeMap);
+            }
+
+            loweredMethodKeys.Add(key);
+            methodQueue.Enqueue((m, new LocalFunctionInstance(key, localTypeMap)));
         }
 
         if (entryPoint is not null && SymbolEqualityComparer.Default.Equals(entryPoint.ContainingAssembly, compilation.Assembly))
@@ -408,8 +449,13 @@ public static class VibraniumFrontend
             foreach (var localFnSyntax in tree.GetRoot().DescendantNodes().OfType<LocalFunctionStatementSyntax>())
             {
                 if (!localFnSyntax.Modifiers.Any(SyntaxKind.StaticKeyword)) continue;
+                // A static local function with a type parameter in scope (its own, its owner's or an enclosing method's) has no
+                // closed copy of its own here: a copy made from the declaration alone would be lowered with the type parameter
+                // still open and would reference open callees. Reachable closed copies are instantiated per closed context
+                // (EnqueueLocalFunction) and the open definition is analysed by AnalyzeOpenGenericDefinitions.
                 if (model.GetDeclaredSymbol(localFnSyntax) is IMethodSymbol localMethod &&
-                    !ContainsOpenTypeParameter(localMethod))
+                    !ContainsOpenTypeParameter(localMethod) &&
+                    !IsInGenericMethodScope(localMethod))
                 {
                     EnqueueMethod(localMethod);
                 }
@@ -432,8 +478,8 @@ public static class VibraniumFrontend
             DrainTypeRegistrationQueue(module, typeQueue, EnqueueType, compilation, diagnostics, trustedManagedAdapterTrees);
             if (methodQueue.Count == 0) break;
 
-            var method = methodQueue.Dequeue();
-            var fn = LowerMethodSymbol(compilation, module, method, entryPoint, diagnostics, EnqueueMethod, EnqueueType, trustedManagedAdapterTrees, gatekeeper, declarationCuts);
+            var (method, local) = methodQueue.Dequeue();
+            var fn = LowerMethodSymbol(compilation, module, method, entryPoint, diagnostics, EnqueueMethod, EnqueueLocalFunction, EnqueueType, trustedManagedAdapterTrees, gatekeeper, declarationCuts, local);
             if (fn is not null)
             {
                 module.Functions.Add(fn);
@@ -579,6 +625,23 @@ public static class VibraniumFrontend
             .SelectMany(tree => tree.GetRoot().DescendantNodes().OfType<LocalFunctionStatementSyntax>()
                 .Select(syntax => compilation.GetSemanticModel(tree).GetDeclaredSymbol(syntax)).OfType<IMethodSymbol>())
             .ToArray();
+        // Static local functions in a generic method scope are analysed here, as open definitions, instead of by an uninstantiated
+        // copy in the main worklist. Their signatures are registered up front, before any open body that calls them is lowered
+        // and analysed, so return-loan provenance of those calls sees the callee's signature exactly as it did when the main
+        // worklist registered it.
+        foreach (var openLocal in localMethods)
+        {
+            if (openLocal.IsStatic && IsInGenericMethodScope(openLocal) && !ContainsOpenTypeParameter(openLocal) &&
+                !declarationCuts.Rejects(openLocal) && !VibraniumSymbolHelpers.IsDeclaredOnlyInTrustedManagedAdapter(openLocal, trustedManagedAdapterTrees))
+            {
+                string openLocalKey = VibraniumSymbolHelpers.GetMethodKey(openLocal);
+                if (!baseModule.Signatures.ContainsKey(openLocalKey))
+                {
+                    baseModule.Signatures[openLocalKey] = BuildSignature(openLocal, baseModule, diagnostics);
+                }
+            }
+        }
+
         // Synthesized top-level Program is intentionally omitted from the
         // ordinary user-type list; its generic local definitions still count.
         foreach (var typeSym in userTypes.Concat(localMethods.Select(method => method.ContainingType))
@@ -597,7 +660,8 @@ public static class VibraniumFrontend
                     !VibraniumSymbolHelpers.IsSupportedCompoundAddAssignOperator(method)) continue;
                 if (method.AssociatedSymbol is IPropertySymbol openProp &&
                     VibraniumSymbolHelpers.IsAutoOrInitProperty(openProp)) continue;
-                if (!ContainsOpenTypeParameter(typeSym) && !ContainsOpenTypeParameter(method)) continue;
+                if (!ContainsOpenTypeParameter(typeSym) && !ContainsOpenTypeParameter(method) &&
+                    !(method.IsStatic && IsInGenericMethodScope(method))) continue;
 
                 var fn = LowerMethodSymbol(
                     compilation,
@@ -606,6 +670,7 @@ public static class VibraniumFrontend
                     entryPoint: null,
                     diagnostics,
                     enqueueMethod: static _ => { },
+                    enqueueLocalFunction: static (_, _, _) => { },
                     enqueueType: static _ => { },
                     trustedManagedAdapterTrees,
                     gatekeeper,
@@ -625,10 +690,12 @@ public static class VibraniumFrontend
         IMethodSymbol? entryPoint,
         List<VibraniumDiagnostic> diagnostics,
         Action<IMethodSymbol> enqueueMethod,
+        Action<IMethodSymbol, string, ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>> enqueueLocalFunction,
         Action<INamedTypeSymbol> enqueueType,
         ISet<SyntaxTree>? trustedManagedAdapterTrees,
         SyntaxAndSymbolGatekeeper gatekeeper,
-        SubsetDeclarationCuts declarationCuts)
+        SubsetDeclarationCuts declarationCuts,
+        LocalFunctionInstance? localInstance = null)
     {
         if (gatekeeper.IsRejectedGenericPatternBody(method)) return null;
         // The gatekeeper already rejected this declaration. Keep its registered
@@ -638,10 +705,12 @@ public static class VibraniumFrontend
         {
             return null;
         }
-        string key = VibraniumSymbolHelpers.GetMethodKey(method);
+        // A local function instance (RC-4) is keyed, typed and lowered under the closed context its caller gave it; every
+        // other method keeps its own key and the substitution derived from its declaration.
+        string key = localInstance?.Key ?? VibraniumSymbolHelpers.GetMethodKey(method);
         if (!module.Signatures.TryGetValue(key, out var signature))
         {
-            signature = BuildSignature(method, module, diagnostics);
+            signature = BuildSignature(method, module, diagnostics, keyOverride: localInstance?.Key, typeMap: localInstance?.TypeMap);
             module.Signatures[key] = signature;
         }
 
@@ -649,8 +718,8 @@ public static class VibraniumFrontend
             ?? method.ContainingType?.Locations.FirstOrDefault(l => l.IsInSource && !VibraniumSymbolHelpers.IsTrustedManagedAdapterTree(l.SourceTree, trustedManagedAdapterTrees));
         var fnSpan = loc is not null ? VibraniumSymbolHelpers.ToVibraniumSpan(loc) : new VibraniumSpan(string.Empty, 0, 0, 1, 1);
 
-        var typeMap = BuildTypeSubstitutionMap(method);
-        var lowerer = new CfgMirLowerer(compilation, module, diagnostics, enqueueMethod, enqueueType, typeMap, declarationCuts);
+        var typeMap = localInstance?.TypeMap ?? BuildTypeSubstitutionMap(method);
+        var lowerer = new CfgMirLowerer(compilation, module, diagnostics, enqueueMethod, enqueueLocalFunction, enqueueType, typeMap, declarationCuts);
 
         if (method.MethodKind == MethodKind.Constructor && !method.IsStatic && method.ContainingType is not null)
         {
@@ -664,9 +733,18 @@ public static class VibraniumFrontend
             return null;
         }
 
+        // Static non-generic local functions of this body are lowered (and so ownership-checked) with it. In a closed generic
+        // context each one is instantiated under that context (RC-4), with the key its call sites compute; elsewhere the
+        // plain worklist keeps one instance per symbol. Generic local functions are instantiated by their calls.
+        bool closedContext = GenericSubstitution.IsClosedSubstitution(typeMap);
         foreach (var localFn in cfg.LocalFunctions)
         {
-            if (localFn.IsStatic && !localFn.IsGenericMethod && !ContainsOpenTypeParameter(method))
+            if (!localFn.IsStatic || localFn.IsGenericMethod) continue;
+            if (closedContext)
+            {
+                enqueueLocalFunction(localFn, VibraniumSymbolHelpers.GetLocalFunctionInstanceKey(localFn, typeMap), typeMap);
+            }
+            else if (!ContainsOpenTypeParameter(method))
             {
                 enqueueMethod(localFn);
             }
@@ -752,9 +830,15 @@ public static class VibraniumFrontend
         MirModule module,
         List<VibraniumDiagnostic> diagnostics,
         string? nativeSymbol = null,
-        bool isInternalHelper = false)
+        bool isInternalHelper = false,
+        string? keyOverride = null,
+        ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>? typeMap = null)
     {
-        string key = VibraniumSymbolHelpers.GetMethodKey(method);
+        // RC-4: a local function instance is typed under its closed context. Without a map this is the identity, so every
+        // other caller is unchanged.
+        ITypeSymbol Subst(ITypeSymbol type) => typeMap is null ? type : GenericSubstitution.SubstituteType(type, typeMap)!;
+
+        string key = keyOverride ?? VibraniumSymbolHelpers.GetMethodKey(method);
         string displayName = $"{method.ContainingType?.Name}.{method.Name}";
 
         var lifetimeAllowedParams = VibraniumSymbolHelpers.GetReturnLifetimeOfParameters(method, diagnostics);
@@ -762,18 +846,18 @@ public static class VibraniumFrontend
 
         bool isCtorFactory = method.MethodKind == MethodKind.Constructor && !method.IsStatic;
         MirType returnType = isCtorFactory && method.ContainingType is not null
-            ? VibraniumSymbolHelpers.MapType(method.ContainingType, module)
-            : VibraniumSymbolHelpers.MapType(method.ReturnType, module);
+            ? VibraniumSymbolHelpers.MapType(Subst(method.ContainingType), module)
+            : VibraniumSymbolHelpers.MapType(Subst(method.ReturnType), module);
 
         bool returnsByRef = !isCtorFactory && (method.ReturnsByRef || method.ReturnsByRefReadonly);
         bool returnRefMutable = !isCtorFactory && method.ReturnsByRef && !method.ReturnsByRefReadonly;
-        bool returnsBorrowOrView = returnsByRef || module.IsViewLike(returnType) || (!isCtorFactory && method.ReturnType.IsRefLikeType);
+        bool returnsBorrowOrView = returnsByRef || module.IsViewLike(returnType) || (!isCtorFactory && Subst(method.ReturnType).IsRefLikeType);
 
         bool hasImplicitThis = !method.IsStatic && !isCtorFactory && method.ContainingType is not null;
 
         if (hasImplicitThis)
         {
-            var recvType = VibraniumSymbolHelpers.MapType(method.ContainingType!, module);
+            var recvType = VibraniumSymbolHelpers.MapType(Subst(method.ContainingType!), module);
             var recvPass = VibraniumSymbolHelpers.GetReceiverPassKind(method);
             bool unscopedRef = VibraniumSymbolHelpers.HasUnscopedRefAttribute(method);
             if (!unscopedRef && method.AssociatedSymbol is IPropertySymbol assocProp)
@@ -791,11 +875,11 @@ public static class VibraniumFrontend
             foreach (var p in method.Parameters)
             {
                 if (p.ScopedKind != ScopedKind.None) continue;
-                var pType = VibraniumSymbolHelpers.MapType(p.Type, module);
+                var pType = VibraniumSymbolHelpers.MapType(Subst(p.Type), module);
                 var pass = VibraniumSymbolHelpers.GetParamPassKind(p);
                 if (pass is MirPassKind.In or MirPassKind.Ref or MirPassKind.Out ||
                     module.IsViewLike(pType) ||
-                    p.Type.IsRefLikeType)
+                    Subst(p.Type).IsRefLikeType)
                 {
                     unannotatedBorrowedParamCount++;
                 }
@@ -804,7 +888,7 @@ public static class VibraniumFrontend
 
         foreach (var p in method.Parameters)
         {
-            var pType = VibraniumSymbolHelpers.MapType(p.Type, module);
+            var pType = VibraniumSymbolHelpers.MapType(Subst(p.Type), module);
             var pass = VibraniumSymbolHelpers.GetParamPassKind(p);
             bool isScoped = p.ScopedKind != ScopedKind.None;
             if (lifetimeAllowedParams is not null)
@@ -895,6 +979,40 @@ public static class VibraniumFrontend
                 module.Structs[typeKey] = new MirStructDef(typeKey, typeSym.IsReadOnly, typeSym.IsRefLikeType, isDisp, fields);
             }
         }
+    }
+
+    // RC-4: the substitution of a local function instance is the caller's closed substitution, which already covers every
+    // scope the local function is declared in (a caller always lies inside the local function's enclosing body), plus the
+    // local function's own type arguments. The own arguments win over a caller entry for the same type parameter, as in a
+    // recursive call of a generic local function. Keys compare by declaration site (TypeParameterIdentityComparer), so
+    // entries made in another SemanticModel match.
+    private static ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> BuildLocalFunctionTypeMap(
+        IMethodSymbol localFunction,
+        ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> outer)
+    {
+        var builder = outer.WithComparers(TypeParameterIdentityComparer.Instance).ToBuilder();
+        var definition = localFunction.OriginalDefinition;
+        for (int i = 0; i < definition.TypeParameters.Length && i < localFunction.TypeArguments.Length; i++)
+        {
+            builder[definition.TypeParameters[i]] = localFunction.TypeArguments[i];
+        }
+
+        return builder.ToImmutable();
+    }
+
+    // True for a local function nested, at any depth, in a method or local function that declares type parameters. A type
+    // parameter of the owner type is not counted: such a local function has an open containing type already.
+    private static bool IsInGenericMethodScope(IMethodSymbol method)
+    {
+        for (var outer = method.ContainingSymbol as IMethodSymbol; outer is not null; outer = outer.ContainingSymbol as IMethodSymbol)
+        {
+            if (outer.IsGenericMethod)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> BuildTypeSubstitutionMap(IMethodSymbol method)

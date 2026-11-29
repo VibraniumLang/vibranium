@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Vibranium.Backend.Llvm;
 using Vibranium.Compiler.Core;
@@ -13,6 +14,11 @@ namespace Vibranium.Tests;
 //         arguments) shared one closed MIR key, so one body ran for both.
 //   RC-2  "Missing MIR function signature": SubstituteMethod dropped the call's method type arguments on a closed owner.
 //   RC-3  "Missing MIR function signature" / clang type mismatch: local-function type parameters differ per SemanticModel.
+// MR 2 (RC-4, plus follow-up F-b): a local function in a generic scope is instantiated per closed context.
+//   RC-4  `ld` undefined reference / clang type mismatch: a local function of a generic type or generic method was keyed by its
+//         OPEN parent (C<T>.Run()@N.L()), so no closed instance was lowered, or it was lowered with the enclosing T still open.
+//   F-b   an uninstantiated copy of a static local function in a generic method scope was still emitted and referenced open
+//         callees (q40b); the main worklist no longer makes one, and the open analysis covers the definition.
 public sealed class Round12Stage0GenericMirTests
 {
     // a02: instance method and indexer of P<int> / P<long>.
@@ -361,6 +367,154 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
+    // ---- MR 2 (RC-4): local functions in generic scopes ----
+
+    // x13: non-generic static local function in a member of a generic type. vib-self accepts it too.
+    private const string X13 = """
+        WriteLine(new C<int>().Run());
+        class C<T> where T : unmanaged { public int Run() { static int L() => 4; return L(); } }
+        """;
+
+    // f21: the local function calls a private static method of the generic type.
+    private const string F21 = """
+        WriteLine(new G<int>(4).Run());
+        struct G<T> where T : unmanaged { private T _v; public G(T v) { _v = v; } static int F(int x) => 1; public int Run() { static int L(int y) => F(y) + 5; return L(1); } }
+        """;
+
+    // g14: f21 with a public static method.
+    private const string G14 = """
+        WriteLine(new G<int>(4).Run());
+        struct G<T> where T : unmanaged { private T _v; public G(T v) { _v = v; } public static int F(int x) => 1; public int Run() { static int L(int y) => F(y) + 5; return L(1); } }
+        """;
+
+    // h37: static method group {instance F(int), static F(long)} of a generic class, called from a local function of a static method.
+    private const string H37 = """
+        WriteLine(G<int>.Run());
+        class G<T> where T : unmanaged { int F(int x) => 3; static int F(long x) => 9; public static int Run() { static int L() => F(1); return L(); } }
+        """;
+
+    // h38: static-only method group.
+    private const string H38 = """
+        WriteLine(new G<int>().Run());
+        class G<T> where T : unmanaged { static int F(int x) => 3; static int F(long x) => 9; public int Run() { static int L() => F(1); return L(); } }
+        """;
+
+    // o12: local function of a generic class instantiated over long calls a private static method.
+    private const string O12 = """
+        WriteLine(new Box<long>().Run());
+        sealed class Box<T> where T : unmanaged {
+            static int F(int a) => a + 1;
+            public int Run() { static int L(int y) => F(y) * 10; return L(4); }
+        }
+        """;
+
+    // q40: the called local function mentions the enclosing method's T in its signature.
+    private const string Q40 = """
+        WriteLine(H.G(3)); static class H { public static T G<T>(T a) where T : unmanaged { static T Id(T v) => v; return Id(a); } }
+        """;
+
+    // Authored (q40b, REVIEW-PLAN F-1): the local function CALLS a generic helper with the enclosing T. An uninstantiated
+    // copy lowered with T open would reference the open callee H.Sz<T>(T) (a "Missing MIR function signature").
+    private const string Q40B = """
+        WriteLine(H.G(3));
+        static class H
+        {
+            static int Sz<X>(X x) where X : unmanaged => 7;
+            public static int G<T>(T a) where T : unmanaged { static int L(T v) => Sz(v); return L(a); }
+        }
+        """;
+
+    // Authored (q40b_nested, REVIEW-PLAN F-1): a non-generic static local function nested in a generic local function of a
+    // non-generic scope, calling a generic helper with the outer local function's U.
+    private const string Q40B_NESTED = """
+        WriteLine(Run(3));
+        static int Run(int a)
+        {
+            static int F<U>(U x) where U : unmanaged { static int N(U u) => Sz(u); return N(x); }
+            return F(a);
+        }
+        static int Sz<X>(X x) where X : unmanaged => 7;
+        """;
+
+    // Authored (lf_owner_T): a local function whose signature uses the owner's T next to a G<int> Sz(T) / Sz(int) collision (RC-1).
+    private const string LF_OWNER_T = """
+        WriteLine(new G<long>().Run(5L)); WriteLine(new G<int>().Run(5));
+        struct G<T> where T : unmanaged
+        {
+            static int Sz(T v) => 1;
+            static int Sz(int v) => 2;
+            public int Run(T x) { static int L(T v) => Sz(v) * 10 + Sz(3); return L(x); }
+        }
+        """;
+
+    // Authored (REVIEW-PLAN F-5 a): a local function nested in a local function of a generic type member: the key chain is two deep.
+    private const string NESTED_IN_GENERIC_TYPE = """
+        WriteLine(new C<int>().Run()); WriteLine(new C<long>().Run());
+        class C<T> where T : unmanaged { public int Run() { static int A() { static int B() => 4; return B() + 1; } return A(); } }
+        """;
+
+    // Authored (REVIEW-PLAN F-5 a): the same inside a generic method, with T in the signatures and a generic callee.
+    private const string NESTED_IN_GENERIC_METHOD = """
+        WriteLine(H.Run(3)); WriteLine(H.Run(3L));
+        static class H
+        {
+            static int Mark<X>(X v) where X : unmanaged => 4;
+            public static int Run<T>(T x) where T : unmanaged
+            {
+                static int A(T t) { static int B(T u) => Mark(u) * 2; return B(t) + 1; }
+                return A(x);
+            }
+        }
+        """;
+
+    // Authored (REVIEW-PLAN F-5 b): a generic local function that uses the owner's T: its map is the owner's plus its own U.
+    private const string GENERIC_LOCAL_USES_OWNER_T = """
+        WriteLine(new G<int>().Run(5)); WriteLine(new G<long>().Run(5L));
+        struct G<T> where T : unmanaged
+        {
+            static int Tag(T v) => 1;
+            static int Tag<V>(V v) where V : unmanaged => 2;
+            public int Run(T x) { static int L<U>(T t, U u) where U : unmanaged => Tag(t) * 10 + Tag(u); return L(x, 3); }
+        }
+        """;
+
+    // Authored (REVIEW-PLAN F-5 c): a recursive local function in a generic method: the repeated key must end the instantiation.
+    private const string RECURSIVE_LOCAL = """
+        WriteLine(H.Run(3)); WriteLine(H.Run(3L));
+        static class H
+        {
+            public static int Run<T>(T x) where T : unmanaged
+            {
+                static int Count(T seed, int n) { if (n == 0) { return 0; } return Count(seed, n - 1) + 1; }
+                return Count(x, 5);
+            }
+        }
+        """;
+
+    // Authored (REVIEW-PLAN F-5 d): a local function inside a generic constructor: the parent is .ctor.
+    private const string CTOR_LOCAL = """
+        var a = new Box<int>(3); WriteLine(a.V);
+        var b = new Box<long>(3L); WriteLine(b.V);
+        sealed class Box<T> where T : unmanaged
+        {
+            public int V;
+            public Box(T seed) { static int L(T t) => 7; V = L(seed); }
+        }
+        """;
+
+    // Authored (REVIEW-PLAN F-5 d): local functions inside the accessors of a property and an indexer of a generic struct: the parents are get_Score / get_Item.
+    private const string ACCESSOR_LOCAL = """
+        var a = new Box<int>(5); WriteLine(a.Score); WriteLine(a[2]);
+        var b = new Box<long>(5L); WriteLine(b.Score); WriteLine(b[2]);
+        struct Box<T> where T : unmanaged
+        {
+            public T V;
+            public Box(T v) { V = v; }
+            public int Score { get { static int Tag(T t) => 3; return Tag(V) + 4; } }
+            public int this[int i] { get { static int Shift(T t, int n) => n + 10; return Shift(V, i); } }
+        }
+        """;
+
     public static IEnumerable<object[]> GenericOwnerOverloadCollisions()
     {
         yield return ["a02", A02, "1\n2\n20\n30\n1\n2\n20\n10\n30\n"];
@@ -551,5 +705,66 @@ public sealed class Round12Stage0GenericMirTests
     {
         _ = name;
         return Round11AuditAssertions.AssertDifferential(source, expected);
+    }
+
+    public static IEnumerable<object[]> LocalFunctionsInGenericScopes()
+    {
+        yield return ["x13", X13, "4\n"];
+    }
+
+    [Theory]
+    [MemberData(nameof(LocalFunctionsInGenericScopes))]
+    public Task PE2_LocalFunctionInGenericScope_Stage0NativeMatchesNet11(string name, string source, string expected)
+    {
+        _ = name;
+        return Round11AuditAssertions.AssertDifferential(source, expected);
+    }
+
+    // vib-self still rejects these local functions in generic scopes with VIB000 (D2 = (a), P8/OPEN.md items 5/8, owner y2a),
+    // so the vib-self leg is not part of the matrix. The explicit pin makes each row flip loudly when that deferral closes.
+    public static IEnumerable<object?[]> LocalFunctionsInGenericScopesSelfDeferred()
+    {
+        yield return ["f21", F21, "6\n", "VIB000"];
+        yield return ["g14", G14, "6\n", "VIB000"];
+        yield return ["h37", H37, "9\n", "VIB000"];
+        yield return ["h38", H38, "3\n", "VIB000"];
+        yield return ["o12", O12, "50\n", "VIB000"];
+        yield return ["q40", Q40, "3\n", "VIB000"];
+    }
+
+    [Theory]
+    [MemberData(nameof(LocalFunctionsInGenericScopesSelfDeferred))]
+    public async Task PE2_LocalFunctionInGenericScope_Stage0NativeMatchesNet11_SelfDeferred(string name, string source, string expected, string? selfId)
+    {
+        _ = name;
+        if (selfId is not null)
+        {
+            var check = await Round12RuleWitness.CheckAllAsync(source, requireNoWarnings: true);
+            Assert.True(check.Self.SequenceEqual(new[] { selfId }), $"vib-self reported [{string.Join(",", check.Self)}], expected exactly [{selfId}]\n{check.SelfOutput}");
+        }
+
+        await Round11AuditAssertions.AssertDifferential(source, expected, includeSelf: false);
+    }
+
+    // Authored rows (q40b F-1 witnesses and the F-5 shapes): no oracle has run vib-self on them, so the vib-self leg is not asserted.
+    public static IEnumerable<object[]> AuthoredLocalFunctionsInGenericScopes()
+    {
+        yield return ["q40b_generic_callee_with_enclosing_T", Q40B, "7\n"];
+        yield return ["q40b_nested_in_generic_local_function", Q40B_NESTED, "7\n"];
+        yield return ["lf_owner_T", LF_OWNER_T, "12\n12\n"];
+        yield return ["nested_local_in_generic_type", NESTED_IN_GENERIC_TYPE, "5\n5\n"];
+        yield return ["nested_local_in_generic_method", NESTED_IN_GENERIC_METHOD, "9\n9\n"];
+        yield return ["generic_local_uses_owner_T", GENERIC_LOCAL_USES_OWNER_T, "12\n12\n"];
+        yield return ["recursive_local_in_generic_method", RECURSIVE_LOCAL, "5\n5\n"];
+        yield return ["local_in_generic_constructor", CTOR_LOCAL, "7\n7\n"];
+        yield return ["local_in_generic_accessors", ACCESSOR_LOCAL, "7\n12\n7\n12\n"];
+    }
+
+    [Theory]
+    [MemberData(nameof(AuthoredLocalFunctionsInGenericScopes))]
+    public Task PE2_AuthoredLocalFunctionInGenericScope_Stage0NativeMatchesNet11(string name, string source, string expected)
+    {
+        _ = name;
+        return Round11AuditAssertions.AssertDifferential(source, expected, includeSelf: false);
     }
 }
