@@ -1857,9 +1857,7 @@ public static class OwnershipChecker
                     }
                     else
                     {
-                        // P0-1: the snapshot of an assignment target behind an active ref temp keeps its loans active.
-                        bool reserveLoans = reserveTwoPhase && !((inst.Flags & 4) != 0 && IsDerefOfActiveRefTemp(inst.B, in fn, in mir));
-                        ComputeLoansForPlaceBorrow(inst.B, isMut, in curLoans, in mir, ref rhsLoans, reserveLoans, (inst.Flags & 4) != 0);
+                        ComputeLoansForPlaceBorrow(inst.B, isMut, in curLoans, in mir, ref rhsLoans, reserveTwoPhase, (inst.Flags & 4) != 0);
                     }
                     if ((destFlags & MirLocalFlags.IsTemp) != 0)
                         CollectRefAccessPath(inst.B, in fn, in mir, in curLoans, ref rhsLoans);
@@ -2256,12 +2254,14 @@ public static class OwnershipChecker
                             }
                         }
                     }
-                    bool retMut = (callee.Flags & DeclFlags.ReturnRefMut) != 0 || types.IsExclusiveView(callee.ReturnTypeId);
                     for (int i = 0; i < thisArgLoans.Count; i++)
                     {
                         Loan ln = thisArgLoans[i];
-                        // An `in` argument lends shared loans only (Roslyn ComputeCallReturnLoans, BorrowAndMoveAnalyzer.cs:3346; N129).
-                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, ln.Field0, ln.Field1, (retMut && ca.Mode != PassMode.In) ? 1 : ln.IsMut, 0), ref rhsLoans);
+                        // The returned borrow keeps each argument loan's own exclusivity (Roslyn ComputeCallReturnLoans,
+                        // BorrowAndMoveAnalyzer.cs:3347,3356-3357; N129). The loans were computed above with the argument's
+                        // exclusivity (`ref`, `out`, [Mut] receiver and Span: exclusive; `in` and shared receiver: shared), and a
+                        // shared inherited loan, such as the one an `in` argument gives a `ref` argument's result, is never upgraded.
+                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, ln.Field0, ln.Field1, ln.IsMut, 0), ref rhsLoans);
                     }
                     if (argRejectedShared && IsTempCarrier(inst.RefDestLocalId, in fn, in mir))
                         AddLoanUnique(new Loan(LoanKinds.RejectedSharedMutation, -1, -1, -1, 0), ref rhsLoans);
@@ -2677,7 +2677,7 @@ public static class OwnershipChecker
                 if (nf0 < 0 && f0 >= 0) { nf0 = f0; nf1 = f1; }
                 else if (nf0 >= 0 && nf1 < 0 && f0 >= 0) { nf1 = f0; }
                 // Each inherited loan keeps its own exclusivity under a mutable borrow, and a shared borrow makes every loan
-                // shared (Roslyn ComputeLoansForPlaceBorrow, BorrowAndMoveAnalyzer.cs:3247, `inherited.IsExclusive`). The
+                // shared (Roslyn ComputeLoansForPlaceBorrow, BorrowAndMoveAnalyzer.cs:3240,3246, `inherited.IsExclusive`). The
                 // borrow's own loan on the place, added below, is the exclusive one; a shared `in` argument's loan stays shared.
                 int outMut = isMut ? baseLoan.IsMut : 0;
                 AddLoanUnique(new Loan(LoanKinds.Place, baseLoan.RootLocalId, nf0, nf1, outMut, resBit), ref outLoans);
@@ -2956,18 +2956,6 @@ public static class OwnershipChecker
         return root;
     }
 
-    // A place that dereferences a compiler temp reference which is not itself a recorded two-phase reservation: the result
-    // of a ref-returning call, indexer or property, or of UnwrapMut(). Its loans are already active and exclusive, and
-    // ResolveReservedPath stops at it, so an assignment-target snapshot of it must not turn them into reserved loans (that
-    // would let the right-hand side re-point a shared ancestor into the receiver's payload unseen).
-    private static bool IsDerefOfActiveRefTemp(int placeId, in MirFunc fn, in MirModuleArena mir)
-    {
-        MirPlace pl = mir.Places[placeId];
-        if (pl.ProjCount == 0 || mir.Projs[pl.ProjStart].Kind != MirProjKinds.Deref) return false;
-        MirLocal root = mir.Locals[fn.LocalStart + pl.LocalId];
-        return (root.Flags & MirLocalFlags.IsTemp) != 0 && (root.Flags & MirLocalFlags.IsRefLocal) != 0 && root.ReservedPlace < 0;
-    }
-
     private static bool IsTempCarrier(int local, in MirFunc fn, in MirModuleArena mir) =>
         local >= 0 && (mir.Locals[fn.LocalStart + local].Flags & MirLocalFlags.IsTemp) != 0;
 
@@ -3021,6 +3009,27 @@ public static class OwnershipChecker
         return false;
     }
 
+    // An exclusive ancestor: `childCarrierId` is the candidate itself, or holds an exclusive loan rooted at it (a mutable place
+    // loan, a step loan on a cursor, or the origin a snapshot of an assignment target saved). A candidate the child holds only
+    // shared loans on, such as the referent of an `in` argument, is a shared ancestor: a use of the child that takes or
+    // writes through an exclusive loan still conflicts with every loan that candidate holds. Roslyn LoansInForce makes no
+    // such distinction yet (N141).
+    private static bool IsExclusiveAncestorCarrier(int childCarrierId, int candidateAncId, in Vec<CarrierLoan> curLoans)
+    {
+        if (childCarrierId == candidateAncId) return true;
+        for (int i = 0; i < curLoans.Count; i++)
+        {
+            CarrierLoan cl = curLoans[i];
+            if (cl.CarrierId != childCarrierId || cl.LoanVal.RootLocalId != candidateAncId) continue;
+            if (cl.LoanVal.Kind == LoanKinds.SnapshotOrigin || cl.LoanVal.Kind == LoanKinds.StepCursor ||
+                (cl.LoanVal.Kind == LoanKinds.Place && cl.LoanVal.IsMut != 0))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // A snapshot holds the same loan, not an independent borrow. Access
     // through the original carrier (or a reborrow of it) is still allowed;
     // direct access to the saved owner is subject to the ordinary conflict.
@@ -3046,11 +3055,16 @@ public static class OwnershipChecker
     // ancestor: all (a repoint snapshot of an ancestor: none, when `snapshotsSuspended`). The place's own local, the
     // carrier and any temp on the use's own reservation chain: none. A real ancestor: only its loans on the carrier (a
     // ref re-pointed into a borrow taken through the carrier), and all of them when one is a step loan on it (a step
-    // loan has no path).
-    private static int ClassifyLiveCarrier(int liveId, int useLocal, int carrier, bool snapshotsSuspended,
+    // loan has no path). With `exclusiveAncestorsOnly` (a use that takes or writes through an exclusive loan) only an
+    // exclusive ancestor is one; a shared-only ancestor is classified like any other carrier. A repoint snapshot is
+    // matched against every ancestor either way.
+    private static int ClassifyLiveCarrier(int liveId, int useLocal, int carrier, bool snapshotsSuspended, bool exclusiveAncestorsOnly,
         in MirFunc fn, in MirModuleArena mir, in Vec<CarrierLoan> curLoans)
     {
-        if (!IsAncestorCarrier(useLocal, liveId, in curLoans))
+        bool isAncestor = exclusiveAncestorsOnly
+            ? IsExclusiveAncestorCarrier(useLocal, liveId, in curLoans)
+            : IsAncestorCarrier(useLocal, liveId, in curLoans);
+        if (!isAncestor)
         {
             return snapshotsSuspended && IsRefRepointSnapshotOfAccess(useLocal, liveId, in fn, in mir, in curLoans)
                 ? InForceNone : InForceAll;
@@ -3082,6 +3096,10 @@ public static class OwnershipChecker
 
     private static bool IsLoanOnCarrier(Loan loan, int carrier) =>
         (loan.Kind == LoanKinds.Place || loan.Kind == LoanKinds.StepCursor) && loan.RootLocalId == carrier;
+
+    // Whether `loan` of a live carrier, classified `cls` by ClassifyLiveCarrier, is in force for a use through `carrier`.
+    private static bool IsLoanInForce(int cls, Loan loan, int carrier) =>
+        cls == InForceAll || (cls == InForceOnCarrier && IsLoanOnCarrier(loan, carrier));
 
     private static void CheckAndRecordCallActivationMove(
         int opId,
@@ -3158,7 +3176,7 @@ public static class OwnershipChecker
                 if (id != memoLive)
                 {
                     memoLive = id;
-                    memoClass = ClassifyLiveCarrier(id, place.LocalId, reservedCarrier, false, in fn, in mir, in curLoans);
+                    memoClass = ClassifyLiveCarrier(id, place.LocalId, reservedCarrier, false, false, in fn, in mir, in curLoans);
                 }
                 if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(carrier.LoanVal, reservedCarrier))) continue;
             }
@@ -3256,8 +3274,10 @@ public static class OwnershipChecker
 
         // N105: a use through a reserving temp reaches the place it reserved (Roslyn ResolveReservations).
         int carrier = throughCarrier ? ResolveReservedPath(targetPlaceId, in fn, in mir, out _, out _) : tpl.LocalId;
+        // N141: an exclusive target loan only suspends an exclusive ancestor; a shared target loan any ancestor.
         int memoLive = -1;
-        int memoClass = InForceAll;
+        int memoClassAny = InForceAll;
+        int memoClassExcl = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
@@ -3270,14 +3290,21 @@ public static class OwnershipChecker
             int activation = excludedCarrier >= 0 ? mir.Locals[fn.LocalStart + excludedCarrier].CallActivationId : -1;
             if (deferCallOperandOverlap && activation >= 0 &&
                 mir.Locals[fn.LocalStart + liveId].CallActivationId == activation) continue;
+            bool inForceAny = true;
+            bool inForceExcl = true;
             if (throughCarrier)
             {
                 if (liveId != memoLive)
                 {
                     memoLive = liveId;
-                    memoClass = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, in fn, in mir, in curLoans);
+                    memoClassAny = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, false, in fn, in mir, in curLoans);
+                    memoClassExcl = isExclusive
+                        ? ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, true, in fn, in mir, in curLoans)
+                        : memoClassAny;
                 }
-                if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(cl.LoanVal, carrier))) continue;
+                inForceAny = IsLoanInForce(memoClassAny, cl.LoanVal, carrier);
+                inForceExcl = IsLoanInForce(memoClassExcl, cl.LoanVal, carrier);
+                if (!inForceAny && !inForceExcl) continue;
             }
             Loan active = cl.LoanVal;
             if (!isExclusive && active.IsActiveMut == 0) continue;
@@ -3286,7 +3313,8 @@ public static class OwnershipChecker
             for (int t = 0; t < targetLoans.Count; t++)
             {
                 Loan tl = targetLoans[t];
-                if (tl.Kind == LoanKinds.Place &&
+                bool tlInForce = (isExclusive && tl.IsMut != 0) ? inForceExcl : inForceAny;
+                if (tl.Kind == LoanKinds.Place && tlInForce &&
                     PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
                 {
                     diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Borrow conflicts with an active borrow."u8);
@@ -3366,8 +3394,10 @@ public static class OwnershipChecker
             if (carrier != tpl.LocalId) AddLoanUnique(new Loan(LoanKinds.Place, carrier, rf0, rf1, 1), ref derefTargetLoans);
         }
 
+        // N141: an exclusive target loan only suspends an exclusive ancestor; a shared target loan any ancestor.
         int memoLive = -1;
-        int memoClass = InForceAll;
+        int memoClassAny = InForceAll;
+        int memoClassExcl = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
@@ -3376,14 +3406,19 @@ public static class OwnershipChecker
             if (isMove && (mir.Locals[fn.LocalStart + liveId].Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
             if (IgnoreRedundantGuardLoan(ignoreGuardLoan, liveId, in fn, in mir)) continue;
             if (writesWholeLocal && isMove && liveId == tpl.LocalId) continue;
+            bool inForceAny = true;
+            bool inForceExcl = true;
             if (throughCarrier)
             {
                 if (liveId != memoLive)
                 {
                     memoLive = liveId;
-                    memoClass = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, in fn, in mir, in curLoans);
+                    memoClassAny = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, false, in fn, in mir, in curLoans);
+                    memoClassExcl = ClassifyLiveCarrier(liveId, tpl.LocalId, carrier, true, true, in fn, in mir, in curLoans);
                 }
-                if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(cl.LoanVal, carrier))) continue;
+                inForceAny = IsLoanInForce(memoClassAny, cl.LoanVal, carrier);
+                inForceExcl = IsLoanInForce(memoClassExcl, cl.LoanVal, carrier);
+                if (!inForceAny && !inForceExcl) continue;
             }
 
             Loan active = cl.LoanVal;
@@ -3399,7 +3434,8 @@ public static class OwnershipChecker
                 for (int t = 0; t < derefTargetLoans.Count; t++)
                 {
                     Loan tl = derefTargetLoans[t];
-                    if (tl.Kind == LoanKinds.Place && PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
+                    bool tlInForce = tl.IsMut != 0 ? inForceExcl : inForceAny;
+                    if (tl.Kind == LoanKinds.Place && tlInForce && PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
                     {
                         if (emitDiags) diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot mutate through reference while borrowed by another live reference."u8);
                         return true;
@@ -3446,9 +3482,11 @@ public static class OwnershipChecker
 
         // N105/N124: an ancestor of the cursor keeps only the loans it holds on the cursor (a ref re-pointed into a
         // borrow taken through the cursor), and all of them when one is a step loan on it.
+        // N141: an exclusive target loan only suspends an exclusive ancestor; a shared target loan any ancestor.
         int carrier = ResolveReservedPath(cursorPlaceId, in fn, in mir, out _, out _);
         int memoLive = -1;
-        int memoClass = InForceAll;
+        int memoClassAny = InForceAll;
+        int memoClassExcl = InForceAll;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
@@ -3460,11 +3498,14 @@ public static class OwnershipChecker
             if (liveId != memoLive)
             {
                 memoLive = liveId;
-                memoClass = ClassifyLiveCarrier(liveId, cpl.LocalId, carrier, false, in fn, in mir, in curLoans);
+                memoClassAny = ClassifyLiveCarrier(liveId, cpl.LocalId, carrier, false, false, in fn, in mir, in curLoans);
+                memoClassExcl = ClassifyLiveCarrier(liveId, cpl.LocalId, carrier, false, true, in fn, in mir, in curLoans);
             }
-            if (memoClass == InForceNone || (memoClass == InForceOnCarrier && !IsLoanOnCarrier(cl.LoanVal, carrier))) continue;
+            bool inForceAny = IsLoanInForce(memoClassAny, cl.LoanVal, carrier);
+            bool inForceExcl = IsLoanInForce(memoClassExcl, cl.LoanVal, carrier);
+            if (!inForceAny && !inForceExcl) continue;
             Loan active = cl.LoanVal;
-            if (cpl.ProjCount == 0 && active.Kind == LoanKinds.StepCursor && active.RootLocalId == cpl.LocalId)
+            if (inForceExcl && cpl.ProjCount == 0 && active.Kind == LoanKinds.StepCursor && active.RootLocalId == cpl.LocalId)
             {
                 diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot mutate through cursor while pattern binding is still live."u8);
                 return;
@@ -3474,7 +3515,8 @@ public static class OwnershipChecker
                 for (int t = 0; t < targetLoans.Count; t++)
                 {
                     Loan tl = targetLoans[t];
-                    if (tl.Kind == LoanKinds.Place && PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
+                    bool tlInForce = tl.IsMut != 0 ? inForceExcl : inForceAny;
+                    if (tl.Kind == LoanKinds.Place && tlInForce && PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
                     {
                         diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot mutate through cursor while borrowed."u8);
                         return;

@@ -87,9 +87,15 @@ public sealed class Round12SelfRefCycleControlTests
     }
 }
 
-// A store whose target is reached through a ref temp that is not a two-phase reservation (the result of a ref-returning method,
-// indexer or property, or of UnwrapMut()) while its right-hand side re-points a shared ancestor into the receiver's payload.
-// The target's call or UnwrapMut temp holds active exclusive loans, which the target snapshot must not turn into reserved ones.
+// N141: a store, element store or push whose right-hand side re-points a shared ancestor (`ro`, which an `in` argument made a
+// shared-only ancestor of the receiver's ref) into the receiver's payload. The target's two-phase reservation keeps the receiver's
+// exclusive loans reserved while the right-hand side runs, so the re-point itself is accepted, and activation (the store or push)
+// is where it must be rejected: a shared-only ancestor is never suspended against an exclusive target loan, only an exclusive
+// ancestor is (its loans on the carrier are the carrier's own), so every loan `ro` now holds conflicts with the target's
+// exclusive loans. A-C: the target is behind a ref-returning call or UnwrapMut() temp; D1/D2: an element store or push through
+// a call temp's reserved receiver; E1/E2: the same through a named ref local, with no call temp at all. Sound, and pinned in
+// Round12RefCycleTests.AcceptedRows: a right-hand side that only reads the receiver (p2-* rows), and a shared `in` loan that stays
+// shared through a ref-returning call (mh04) or beside a mutable origin (mh05).
 public sealed class Round12SelfRefCycleTargetTests
 {
     // A: control flow after the target makes Stage-0 capture the call itself, so Stage-0 and the Analyzer reject, by reading.
@@ -153,6 +159,86 @@ public sealed class Round12SelfRefCycleTargetTests
         static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
         """;
 
+    // D1: an element store through a ref-returning call temp. The receiver reservation and the element reference are two-phase and
+    // the old element's buffer, which `ro` now points into, is freed by the store. Stage-0 probably accepts (N141).
+    private const string WitnessD1 = """
+        Run();
+        static void Run()
+        {
+            int a = 0;
+            Vec<Vec<int>> v = [];
+            v.Add(Mk(10));
+            v.Add(Mk(30));
+            ref readonly int ro = ref a;
+            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
+            Same(ref r2)[0] = Mk((ro = ref r2[0][0]) + 1);
+            WriteLine(ro);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
+        static ref Vec<Vec<int>> Same(ref Vec<Vec<int>> s) => ref s;
+        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        """;
+
+    // D2: a push through a ref-returning call temp, the same conflict with the receiver of a mutating method.
+    private const string WitnessD2 = """
+        Run();
+        static void Run()
+        {
+            int a = 0;
+            Vec<Vec<int>> v = [];
+            v.Add(Mk(10));
+            v.Add(Mk(30));
+            ref readonly int ro = ref a;
+            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
+            Same(ref r2).Push(Mk((ro = ref r2[0][0]) + 1));
+            WriteLine(ro);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
+        static ref Vec<Vec<int>> Same(ref Vec<Vec<int>> s) => ref s;
+        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        """;
+
+    // E1: an element store through a named ref local, with no call temp. The local dies before the right-hand side, and its
+    // two-phase reservation is all that stands between `ro` and the receiver.
+    private const string WitnessE1 = """
+        Run();
+        static void Run()
+        {
+            int a = 0;
+            Vec<Vec<int>> v = [];
+            v.Add(Mk(10));
+            v.Add(Mk(30));
+            ref readonly int ro = ref a;
+            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
+            r2[0] = Mk((ro = ref v[0][0]) + 1);
+            WriteLine(ro);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
+        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        """;
+
+    // E2: a push through a named ref local.
+    private const string WitnessE2 = """
+        Run();
+        static void Run()
+        {
+            int a = 0;
+            Vec<Vec<int>> v = [];
+            v.Add(Mk(10));
+            v.Add(Mk(30));
+            ref readonly int ro = ref a;
+            ref Vec<Vec<int>> r2 = ref ChooseV(ref v, in ro);
+            r2.Push(Mk((ro = ref v[0][0]) + 1));
+            WriteLine(ro);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Vec<Vec<int>> ChooseV(ref Vec<Vec<int>> s, in int r) => ref s;
+        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        """;
+
     [Fact]
     public async Task RefMethodTargetWithConditionalRhsRepoint_RejectsExactlyVib003()
     {
@@ -168,6 +254,18 @@ public sealed class Round12SelfRefCycleTargetTests
 
     [Fact]
     public Task RefCallTargetWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("c-refcall-rhs-repoint", WitnessC);
+
+    [Fact]
+    public Task RefCallElementStoreWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("d1-refcall-index-rhs-repoint", WitnessD1);
+
+    [Fact]
+    public Task RefCallPushWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("d2-refcall-push-rhs-repoint", WitnessD2);
+
+    [Fact]
+    public Task NamedRefElementStoreWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("e1-named-ref-index-rhs-repoint", WitnessE1);
+
+    [Fact]
+    public Task NamedRefPushWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("e2-named-ref-push-rhs-repoint", WitnessE2);
 
     // The shape is C#-valid. Only vib-self is pinned: Stage-0 and the Analyzer must agree with each other, and their verdict is
     // part of the failure message (N141 tracks the Roslyn side where it differs).

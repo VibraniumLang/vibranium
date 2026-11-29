@@ -5006,6 +5006,64 @@ public sealed class Round12RefCycleTests
             [return: LifetimeOf("s", "r")]
             static Span<int> ChooseS(Span<int> s, in int r) => s;
             """, "10\n5\n"];
+        // A call result keeps the exclusivity of each argument loan (Roslyn ComputeCallReturnLoans): the shared loan an `in`
+        // argument gave the first ref stays shared through a second ref-returning call, so reading `ro` while r3 is live is sound.
+        yield return ["mh04-refcall-hop-shared-read-before-write", """
+            Option<Node> a = None;
+            Option<Node> b = Some(new Node(1, Some(new Node(2, None))));
+            ref readonly Option<Node> ro = ref a;
+            ref Option<Node> r2 = ref Choose(ref b, in ro);
+            ref Option<Node> r3 = ref Same(ref r2);
+            if (r3.AsRef() is Some<Node>(var k)) ro = ref k.Next;
+            WriteLine(ro.IsSome);
+            r3 = None;
+            WriteLine(b.IsSome);
+            [return: LifetimeOf("s", "r")]
+            static ref Option<Node> Choose(ref Option<Node> s, in Option<Node> r) => ref s;
+            static ref Option<Node> Same(ref Option<Node> s) => ref s;
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "True\nFalse\n"];
+        // The origin of an `in` argument may itself be a mutable ref: the returned ref holds a shared loan on it, so the origin
+        // stays valid, and live, while the returned ref pushes.
+        yield return ["mh05-mut-origin-passed-in-stays-valid", """
+            int a = 7;
+            Vec<int> v = [1, 2];
+            ref int r1 = ref a;
+            ref Vec<int> r2 = ref ChooseV(ref v, in r1);
+            r2.Push(3);
+            WriteLine(r1);
+            WriteLine(v.Count);
+            [return: LifetimeOf("s", "r")]
+            static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
+            """, "7\n3\n"];
+        // N141: a right-hand side that only reads the receiver is sound: the target's two-phase reservation permits the read,
+        // whatever the target is (a ref-returning call, UnwrapMut(), an element of a ref local).
+        yield return ["p2-same-readonly-rhs", """
+            Vec<int> v = [10, 20, 30];
+            Same(ref v) = Mk(v.Count);
+            WriteLine(v.Count);
+            WriteLine(v[0]);
+            static ref Vec<int> Same(ref Vec<int> s) => ref s;
+            static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+            """, "2\n3\n"];
+        yield return ["p2-unwrapmut-readonly-rhs", """
+            Option<Node> b = Some(new Node(1, None));
+            b.UnwrapMut().V = b.IsSome ? 7 : 8;
+            if (b.AsRef() is Some<Node>(var k)) WriteLine(k.V);
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """, "7\n"];
+        yield return ["p2-index-readonly-rhs", """
+            int a = 5;
+            Vec<int> v = [1, 2, 3];
+            ref readonly int ro = ref a;
+            ref Vec<int> r2 = ref ChooseV(ref v, in ro);
+            r2[0] = Mk(v.Count);
+            WriteLine(ro);
+            WriteLine(v[0]);
+            [return: LifetimeOf("s", "r")]
+            static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
+            static int Mk(int x) => x + 100;
+            """, "5\n103\n"];
     }
 
     [Theory]
