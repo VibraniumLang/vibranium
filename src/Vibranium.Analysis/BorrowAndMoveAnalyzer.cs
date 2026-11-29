@@ -332,19 +332,27 @@ public static class BorrowAndMoveAnalyzer
         public bool IsExclusive { get; }
         public bool IsTwoPhaseReserved { get; }
 
+        // N141: a PlaceBorrow whose path is exactly the region `*carrier` denotes, so a field projection taken through the
+        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot). Every other path is
+        // only a prefix of the referent (a loan inherited through a field projection, or returned by a call or an intrinsic:
+        // `ref H r = ref GetF(ref o)` holds `o`, the referent is `o.F`), and appending `.B` to it names `o.B`, a region
+        // disjoint from the real `o.F.B`. A prefix is always compared whole, which only over-approximates.
+        public bool IsExactReferent { get; }
+
         public bool IsActiveExclusive => IsExclusive && !IsTwoPhaseReserved;
 
-        private Loan(LoanKind kind, PlacePath? path, int localId, bool isExclusive, bool isTwoPhaseReserved = false)
+        private Loan(LoanKind kind, PlacePath? path, int localId, bool isExclusive, bool isTwoPhaseReserved = false, bool isExactReferent = false)
         {
             Kind = kind;
             Path = path;
             CursorOrStackLocalId = localId;
             IsExclusive = isExclusive;
             IsTwoPhaseReserved = isExclusive && isTwoPhaseReserved;
+            IsExactReferent = kind == LoanKind.PlaceBorrow && isExactReferent;
         }
 
-        public static Loan ForPlace(PlacePath path, bool isExclusive, bool isTwoPhaseReserved = false) =>
-            new(LoanKind.PlaceBorrow, path, path.RootLocalId, isExclusive, isTwoPhaseReserved);
+        public static Loan ForPlace(PlacePath path, bool isExclusive, bool isTwoPhaseReserved = false, bool isExactReferent = false) =>
+            new(LoanKind.PlaceBorrow, path, path.RootLocalId, isExclusive, isTwoPhaseReserved, isExactReferent);
 
         public static Loan ForStep(int cursorLocalId) =>
             new(LoanKind.StepCursor, null, cursorLocalId, true);
@@ -363,7 +371,12 @@ public static class BorrowAndMoveAnalyzer
         public static Loan ForReservedOverlap(int reservationId) => new(LoanKind.ReservedOverlap, null, reservationId, isExclusive: false);
 
         public Loan AsActivated() =>
-            IsTwoPhaseReserved ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, isTwoPhaseReserved: false) : this;
+            IsTwoPhaseReserved ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, isTwoPhaseReserved: false, isExactReferent: IsExactReferent) : this;
+
+        // N141: the same loan with the path demoted to a prefix of the referent (a call or an intrinsic hands back a borrow
+        // of the region it was lent, not of the exact place the returned reference denotes).
+        public Loan AsPrefix() =>
+            IsExactReferent ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, IsTwoPhaseReserved, isExactReferent: false) : this;
 
         public bool Equals(Loan? other)
         {
@@ -371,6 +384,7 @@ public static class BorrowAndMoveAnalyzer
                 Kind != other.Kind ||
                 IsExclusive != other.IsExclusive ||
                 IsTwoPhaseReserved != other.IsTwoPhaseReserved ||
+                IsExactReferent != other.IsExactReferent ||
                 CursorOrStackLocalId != other.CursorOrStackLocalId)
             {
                 return false;
@@ -386,6 +400,7 @@ public static class BorrowAndMoveAnalyzer
             h = (h * 31) + CursorOrStackLocalId;
             h = (h * 31) + (IsExclusive ? 1 : 0);
             h = (h * 31) + (IsTwoPhaseReserved ? 1 : 0);
+            h = (h * 31) + (IsExactReferent ? 1 : 0);
             h = (h * 31) + (Path?.GetHashCode() ?? 0);
             return h;
         }
@@ -535,8 +550,6 @@ public static class BorrowAndMoveAnalyzer
         private readonly HashSet<int> _bindingSlotRefTemps = new();
         private readonly Dictionary<int, MirPlace> _initializationSnapshots = new();
         private readonly Dictionary<int, MirPlace> _twoPhaseReservations = new();
-        // N141: reservation temps whose inherited loans ComputeLoansForPlaceBorrow already narrowed by the reserved place's fields.
-        private readonly HashSet<int> _narrowedReservations = new();
         private readonly Dictionary<string, IReadOnlyList<string>> _structFieldLeaves = new(StringComparer.Ordinal);
         private readonly List<VibraniumDiagnostic> _diagnostics = new();
 
@@ -581,10 +594,6 @@ public static class BorrowAndMoveAnalyzer
                     if (Reservation(statement) is (var temp, var reserved))
                     {
                         _twoPhaseReservations[temp] = reserved;
-                        if (statement is MirStatement.BindRef { IsAssignmentTargetSnapshot: true })
-                        {
-                            _narrowedReservations.Add(temp);
-                        }
                     }
                 }
             }
@@ -2240,6 +2249,8 @@ public static class BorrowAndMoveAnalyzer
                 {
                     bool isExclusive = local.PassKind is MirPassKind.Ref or MirPassKind.Out or MirPassKind.ImplicitThisMut ||
                         _module.IsExclusiveView(local.Type);
+                    // N141: not an exact referent (the default): the path is the parameter local, `p`, with no segments, while
+                    // `*p` is `p.*`; fields taken through it keep it whole instead of extending it.
                     initial.SetLoans(i, new[] { Loan.ForPlace(PlacePath.FromPlace(MirPlace.Local(i)), isExclusive) });
                 }
             }
@@ -2768,6 +2779,10 @@ public static class BorrowAndMoveAnalyzer
                 producedLoans.UnionWith(arg0Loans);
             }
 
+            // N141: an intrinsic's reference or view denotes an element, a payload or a sub-slice of the place it borrowed (and
+            // a copied operand's loans are the operand's own), so its loans are prefixes of the referent, never exact.
+            producedLoans = AsPrefixLoans(producedLoans);
+
             if (intr.Dest is not null)
             {
                 if (emitDiagnostics && IsMutatingThroughSharedBorrow(intr.Dest, isIndirectOrMethodReceiver: false))
@@ -3036,6 +3051,8 @@ public static class BorrowAndMoveAnalyzer
                         bindingLoans.UnionWith(ComputeLoansForPlaceBorrow(ps.Place, isExclusive, currentProv));
                     }
 
+                    // N141: a binding denotes a payload inside the scrutinee place, so its loans are prefixes of the referent.
+                    bindingLoans = AsPrefixLoans(bindingLoans);
                     foreach (int id in bindingIds)
                     {
                         if (id >= 0 && id < _localCount && _isBorrowCarrier[id] && !MatchBindsIndependentCopy(scrutinee, id))
@@ -3236,9 +3253,18 @@ public static class BorrowAndMoveAnalyzer
             }
         }
 
+        // N141: a loan's IsExactReferent bit says whether its path is the exact referent of the carrier (see Loan).
+        // The borrow's own loan is rooted at the borrowed place and has one segment per projection, so it is exact.
+        // An inherited loan keeps its bit through a bare `*r` (the new carrier denotes the same region) and, for an
+        // assignment-target snapshot of `(*r).F...`, is extended by the fields only while it is exact: the result is exact when
+        // the tail is all fields. An inherited prefix is never extended (`ref H r2 = ref r1.F` holds `o` for the referent
+        // `o.F`: `o` + `.B` would name `o.B`, not `o.F.B`), and every other projection leaves the copy a prefix.
         private HashSet<Loan> ComputeLoansForPlaceBorrow(MirPlace place, bool isExclusive, ProvenanceState prov, bool isTwoPhaseReserved = false, bool isAssignmentTargetSnapshot = false)
         {
             var loans = new HashSet<Loan>();
+            bool isBareDeref = place.Projections.Count == 1 && place.Projections[0] is MirProjection.Deref;
+            bool narrowsToFields = isAssignmentTargetSnapshot && place.Projections.Count > 1 &&
+                place.Projections[0] is MirProjection.Deref;
             if (place.LocalId >= 0 && place.LocalId < _localCount && _isBorrowCarrier[place.LocalId])
             {
                 foreach (var inherited in prov.GetLoans(place.LocalId))
@@ -3246,29 +3272,41 @@ public static class BorrowAndMoveAnalyzer
                     if (inherited.Kind == LoanKind.PlaceBorrow && inherited.Path is not null)
                     {
                         var path = inherited.Path;
-                        if (isAssignmentTargetSnapshot && place.Projections.Count > 0 &&
-                            place.Projections[0] is MirProjection.Deref)
+                        bool exact = false;
+                        if (isBareDeref)
+                        {
+                            exact = inherited.IsExactReferent;
+                        }
+                        else if (narrowsToFields && inherited.IsExactReferent)
                         {
                             var segments = new List<PathSegment>(path.Segments);
+                            bool allFields = true;
                             for (int i = 1; i < place.Projections.Count; i++)
                             {
-                                segments.Add(place.Projections[i] is MirProjection.Field field
-                                    ? PathSegment.Field(field.FieldName)
-                                    : PathSegment.Wildcard);
+                                if (place.Projections[i] is MirProjection.Field field)
+                                {
+                                    segments.Add(PathSegment.Field(field.FieldName));
+                                }
+                                else
+                                {
+                                    segments.Add(PathSegment.Wildcard);
+                                    allFields = false;
+                                }
                             }
                             path = new PlacePath(path.RootLocalId, segments);
+                            exact = allFields;
                         }
                         if (!isExclusive)
                         {
-                            loans.Add(Loan.ForPlace(path, isExclusive: false));
+                            loans.Add(Loan.ForPlace(path, isExclusive: false, isExactReferent: exact));
                         }
                         else if (isTwoPhaseReserved && inherited.IsExclusive)
                         {
-                            loans.Add(Loan.ForPlace(path, isExclusive: true, isTwoPhaseReserved: true));
+                            loans.Add(Loan.ForPlace(path, isExclusive: true, isTwoPhaseReserved: true, isExactReferent: exact));
                         }
                         else
                         {
-                            loans.Add(Loan.ForPlace(path, inherited.IsExclusive));
+                            loans.Add(Loan.ForPlace(path, inherited.IsExclusive, isExactReferent: exact));
                         }
                     }
                     else
@@ -3286,50 +3324,42 @@ public static class BorrowAndMoveAnalyzer
             }
             else
             {
-                loans.Add(Loan.ForPlace(PlacePath.FromPlace(place), isExclusive, isTwoPhaseReserved));
+                loans.Add(Loan.ForPlace(PlacePath.FromPlace(place), isExclusive, isTwoPhaseReserved, isExactReferent: true));
             }
             return loans;
+        }
+
+        // N141: the loans of a carrier whose referent is a sub-place of what the loans name (a call result, an intrinsic's
+        // reference or view, a pattern binding) are prefixes: they must never be extended by a field projection.
+        private static HashSet<Loan> AsPrefixLoans(IEnumerable<Loan> loans)
+        {
+            var result = new HashSet<Loan>();
+            foreach (var loan in loans)
+            {
+                result.Add(loan.AsPrefix());
+            }
+            return result;
         }
 
         // N141: a carrier given new loans while a two-phase reservation is pending (in the right-hand side, a later argument or
         // the index of the reserved use) records each live reservation those loans overlap. The borrow was taken around the
         // reservation, not lent to it, so the reservation's activation keeps the carrier's loans in force even when the carrier
-        // is an ancestor of the reserved place (LoansInForce). A borrow made through the reservation is part of it (the guard).
-        // The reserved loans of a Deref-first reservation are narrowed by the reserved place's fields after the deref, as
-        // ComputeLoansForPlaceBorrow narrows an assignment-target snapshot: a sibling field of the reserved one is not overlapped.
-        // Only inherited loans lack those fields: a snapshot already has them (_narrowedReservations), and the reserved
-        // place's own loan (rooted at its local) carries them in its path.
-        private void RecordReservedOverlaps(int destId, HashSet<Loan> newLoans, ProvenanceState prov, HashSet<int> liveAfter)
+        // is an ancestor of the reserved place (LoansInForce). A borrow made through the reservation is part of it (the guard:
+        // a new loan rooted at the live reservation exempts the holder). The guard is safe because user code cannot name a
+        // reservation temp or derive a ref from one; only the lowering's nested reservations (a [Mut] getter's receiver) do.
+        // The reserved loans are compared whole, never extended by the reserved place's fields: a snapshot's inherited loans were
+        // narrowed when it was bound (ComputeLoansForPlaceBorrow), the reserved place's own loan carries its fields in its path,
+        // and the inherited loans of any other reservation are prefixes of the referent (`o` + `.B` would name `o.B`, not `o.F.B`).
+        private static void RecordReservedOverlaps(int destId, HashSet<Loan> newLoans, ProvenanceState prov, HashSet<int> liveAfter)
         {
             if (newLoans.Count == 0) return;
             foreach (int liveId in liveAfter)
             {
                 if (liveId == destId || newLoans.Any(loan => loan.CursorOrStackLocalId == liveId)) continue;
-                int reservedLocalId = -1;
-                List<PathSegment>? derefTail = null;
-                if (!_narrowedReservations.Contains(liveId) &&
-                    _twoPhaseReservations.TryGetValue(liveId, out var reservedPlace) &&
-                    reservedPlace.Projections.Count > 1 && reservedPlace.Projections[0] is MirProjection.Deref)
-                {
-                    reservedLocalId = reservedPlace.LocalId;
-                    derefTail = new List<PathSegment>(reservedPlace.Projections.Count - 1);
-                    for (int i = 1; i < reservedPlace.Projections.Count; i++)
-                    {
-                        derefTail.Add(reservedPlace.Projections[i] is MirProjection.Field field
-                            ? PathSegment.Field(field.FieldName)
-                            : PathSegment.Wildcard);
-                    }
-                }
                 foreach (var reserved in prov.GetLoans(liveId))
                 {
                     if (!reserved.IsTwoPhaseReserved || reserved.Path is null) continue;
                     PlacePath reservedPath = reserved.Path;
-                    if (derefTail is not null && reservedPath.RootLocalId != reservedLocalId)
-                    {
-                        var segments = new List<PathSegment>(reservedPath.Segments);
-                        segments.AddRange(derefTail);
-                        reservedPath = new PlacePath(reservedPath.RootLocalId, segments);
-                    }
                     if (newLoans.Any(loan => loan.Kind == LoanKind.PlaceBorrow && loan.Path is not null && loan.Path.Overlaps(reservedPath)))
                     {
                         newLoans.Add(Loan.ForReservedOverlap(liveId));
@@ -3431,7 +3461,9 @@ public static class BorrowAndMoveAnalyzer
                 }
             }
 
-            return result;
+            // N141: a modular call hands back a borrow of what it was lent, not of the exact place the returned reference
+            // denotes (`static ref H GetF(ref O s) => ref s.F;` holds `o` for the referent `o.F`).
+            return AsPrefixLoans(result);
         }
 
         // VIB002
@@ -3513,7 +3545,10 @@ public static class BorrowAndMoveAnalyzer
                 {
                     if (loan.Kind == LoanKind.PlaceBorrow && loan.Path is not null)
                     {
-                        if (place.Projections.Count > 0 && place.Projections[0] is MirProjection.Deref)
+                        // N141: only an exact referent is extended by the fields taken through the carrier. A prefix loan
+                        // (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`) + `.B` would name `o.B`, disjoint from the
+                        // real `o.F.B`, and miss the overlap: it stays whole, which over-approximates.
+                        if (loan.IsExactReferent && place.Projections.Count > 0 && place.Projections[0] is MirProjection.Deref)
                         {
                             var combinedSegs = new List<PathSegment>(loan.Path.Segments);
                             for (int k = 1; k < place.Projections.Count; k++)

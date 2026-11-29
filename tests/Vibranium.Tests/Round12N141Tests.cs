@@ -24,8 +24,14 @@ namespace Vibranium.Tests;
 // activation LoansInForce suspends every ancestor except for its loans on the resolved carrier, and the new loans of `ro` are
 // not on it: the store, push or [Mut] call freed the buffer `ro` points into, and the program read it afterwards.
 // Fix: a carrier that takes new loans overlapping a live reservation's reserved loans records ReservedOverlap(reservation),
-// and LoansInForce keeps such a carrier's loans in force at that reservation's activation. The reserved side is narrowed by
-// the reserved field of a Deref-first reservation, so a re-point to a sibling field stays accepted (fp1, s8).
+// and LoansInForce keeps such a carrier's loans in force at that reservation's activation.
+//
+// Exact referent (Seat 2 Opus review, P0-1 and P1-1): narrowing a reserved or stored place by the fields taken through its
+// carrier is sound only on a loan whose path IS the carrier's referent (Loan.IsExactReferent: a borrow's own place loan, and a
+// loan passed through a bare `*r`). A loan inherited through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent
+// `o.F`) or returned by a call or an intrinsic (`GetF(ref o)`) is only a prefix: `o` + `.B` named `o.B`, disjoint from the real
+// `o.F.B`, so the store freed a buffer a live holder still pointed into. w1c, w1s, w1t (an ancestor `ro` re-pointed in the
+// window) and w2, w2m, w3 (a plain holder `q`/`rm`, no `in` origin, pre-existing on the base) pin that hole shut.
 //
 // Rows are checked on Stage-0 and on the Analyzer only. They do NOT run vib-self: this branch has no self-fix-refcycle, so
 // vib-self does not yet reject (or accept) all of them. Once PR #4 and this PR have both merged, the rejected rows can move to
@@ -36,8 +42,10 @@ namespace Vibranium.Tests;
 // re-point back) in Round12RefCycleTests; the 101 pinned conservative rows and the 132 use-after-free rows can only gain VIB003.
 //
 // The rejected witnesses a-e2 are PR #4's texts (Round12SelfRefCycleTests, a7f2fbf) verbatim. d3, e3 and x1-x8 are this PR's
-// own cousins; r1 pins that an exclusive (mutable ref) origin was never a hole. fp2 and fp3 are sound programs that Roslyn
-// rejects (VIB003) because a borrow it copied through the receiver is not narrowed by field; vib-self accepts them (ruling Q5).
+// own cousins; r1 pins that an exclusive (mutable ref) origin was never a hole. s8, fp1, fp1d, fp2 and fp3 are sound programs
+// that Roslyn rejects (VIB003) because a loan it holds is a prefix of the referent (a call return, or a borrow copied through
+// the receiver) or a flow capture is not narrowed; vib-self accepts fp1-fp3 (ruling Q5). s8d is the direct-ref twin of s8 and
+// stays accepted: every loan on its chain is an exact referent.
 public sealed class Round12N141Tests
 {
     private const string V3 = """
@@ -73,6 +81,44 @@ public sealed class Round12N141Tests
     private const string SameHFn = "static ref H SameH(ref H s) => ref s;";
 
     private const string HType = "public struct H(Vec<int> a, Vec<int> b) { public Vec<int> A = a; public Vec<int> B = b; }";
+
+    private const string OType = "public struct O(H f) { public H F = f; }";
+
+    // Direct refs only (no call): every loan on the chain is an exact referent of its carrier.
+    private const string HDirect = """
+        int z = 0;
+        Vec<int> a0 = [10, 20];
+        Vec<int> b0 = [30];
+        H h = new H(a0, b0);
+        ref readonly int q = ref z;
+        ref H r1 = ref h;
+        ref H r2 = ref r1;
+        """;
+
+    // `ro` is the shared `in` origin of r1 (an ancestor of r1 and of every ref derived from it); r1 borrows the whole o.
+    private const string OBase = """
+        int z = 0;
+        Vec<int> a0 = [10, 20];
+        Vec<int> b0 = [30];
+        O o = new O(new H(a0, b0));
+        ref readonly int ro = ref z;
+        ref O r1 = ref ChooseO(ref o, in ro);
+        """;
+
+    // No `in` origin: the holder (`q` or `rm`) is a plain ref local, never an ancestor of any carrier.
+    private const string OPlain = """
+        int z = 0;
+        Vec<int> a0 = [10, 20];
+        Vec<int> b0 = [30];
+        O o = new O(new H(a0, b0));
+        """;
+
+    private const string ChooseOFn = """
+        [return: LifetimeOf("s", "r")]
+        static ref O ChooseO(ref O s, in int r) => ref s;
+        """;
+
+    private const string GetFFn = "static ref H GetF(ref O s) => ref s.F;";
 
     private static string Prog(params string[] parts) => string.Join("\n", parts);
 
@@ -204,7 +250,8 @@ public sealed class Round12N141Tests
         """;
 
     // Rejected: the shared ancestor is re-pointed into the reserved region while the reservation is pending, and is still live
-    // at the activation. Stage-0 and the Analyzer must report exactly VIB003 (one diagnostic ID, at the activation).
+    // at the activation. AssertRoslynIdsAsync checks that the distinct diagnostic ID set of Stage-0 and of the Analyzer is
+    // exactly {VIB003}; it compares neither the location nor the count, so a VIB003 reported at the re-point would pass too.
     public static IEnumerable<object[]> ReservedWindowRepointRows()
     {
         yield return ["b-unwrapmut-rhs-repoint", WitnessB];
@@ -213,8 +260,9 @@ public sealed class Round12N141Tests
         yield return ["d2-refcall-push-rhs-repoint", WitnessD2];
         yield return ["e1-named-ref-index-rhs-repoint", WitnessE1];
         yield return ["e2-named-ref-push-rhs-repoint", WitnessE2];
-        // d3, e3: the struct-field twins of d1/e1. The store frees the old h.A buffer that `ro` points into. The reserved loans of
-        // the snapshot of (*T).A and (*r2).A are already narrowed to h.A, and `ro` holds h.A (e3) or the whole h (d3).
+        // d3, e3: the struct-field twins of d1/e1. The store frees the old h.A buffer that `ro` points into. The ref comes from a
+        // call (ChooseH/SameH), so the snapshot's inherited `h` is a prefix and stays whole: it overlaps what `ro` holds, h.A (e3)
+        // or the whole h (d3).
         yield return ["d3-refcall-field-store-rhs-repoint", Prog(H2,
             "SameH(ref r2).A = Mk((ro = ref r2.A[0]) + 1);",
             "WriteLine(ro);",
@@ -260,8 +308,9 @@ public sealed class Round12N141Tests
             "WriteLine(ro);",
             ChooseHFn, MkFn,
             "public struct H(Vec<int> a, Vec<int> b) { public Vec<int> A = a; public Vec<int> B = b; [Mut] public void SetA(Vec<int> x) { A = x; } }")];
-        // x7: `ro` holds a through-receiver loan (r2.*.A, which does not overlap B) AND a direct h.B loan, so no copy-path
-        // heuristic can tell it from a sound re-point. The direct h.B loan overlaps the reserved h.B.
+        // x7: a two-source `in` LifetimeOf call re-points `ro` inside the window. `in r2.A[0]` already gives `ro` the prefix loan
+        // Place(h, shared) copied through the receiver, which overlaps the reserved h.B whole, so the row is rejected even without
+        // its direct `in h.B[0]` source; the row pins that a call with two sources is handled like a single one.
         yield return ["x7-two-source-in-call", Prog("""
             int z = 0;
             Vec<int> a0 = [10, 20];
@@ -298,12 +347,92 @@ public sealed class Round12N141Tests
             ChooseVFn), "VIB003"];
     }
 
+    // Rejected: a store through a ref whose loans are only PREFIXES of its referent (Seat 2 Opus P0-1 / P1-1 / W3). The ref is
+    // derived through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`) or returned by a call
+    // (`GetF(ref o)`). Extending `o` by the stored field `.B` named `o.B`, disjoint from the real `o.F.B` that a holder
+    // re-pointed in the window borrows, so the store freed a buffer the holder still read (a heap use-after-free natively).
+    // Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and the Analyzer: exactly {VIB003}.
+    public static IEnumerable<object[]> ExactReferentRows()
+    {
+        // w1c: the flow-capture form (a branching right-hand side). Accepted at c96394e through the reserved-side narrowing.
+        yield return ["w1c-field-hop-flow-capture", Prog(OBase,
+            "ref H r2 = ref r1.F;",
+            "bool f = true;",
+            "r2.B = f ? Mk((ro = ref o.F.B[0]) + 1) : Mk(0);",
+            "WriteLine(ro);",
+            ChooseOFn, MkFn, HType, OType)];
+        // w1s: the straight-line form, a two-hop twin of e3. The snapshot of (*r2).B was narrowed to o.B at the base too.
+        yield return ["w1s-field-hop-straight-line", Prog(OBase,
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((ro = ref o.F.B[0]) + 1);",
+            "WriteLine(ro);",
+            ChooseOFn, MkFn, HType, OType)];
+        // w1t: the same hole through a ref-returning call temp instead of a named ref local.
+        yield return ["w1t-field-hop-call-temp", Prog(OBase,
+            "SameH(ref r1.F).B = Mk((ro = ref o.F.B[0]) + 1);",
+            "WriteLine(ro);",
+            ChooseOFn, SameHFn, MkFn, HType, OType)];
+        // w2: the holder `q` has no `in` origin, so it is no ancestor and none of its loans is ever suspended. It was accepted
+        // at the base too: the target paths were {s.*, o.B, r1.*.F.B, r2.*.B} and none overlapped the o.F.B that `q` borrows.
+        yield return ["w2-non-ancestor-field-hop", Prog(OPlain,
+            "ref readonly int q = ref z;",
+            "ref O r1 = ref o;",
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((q = ref o.F.B[0]) + 1);",
+            "WriteLine(q);",
+            MkFn, HType, OType)];
+        // w2m: the mutable twin of w2. `rm` writes into the freed buffer after the store (a write-after-free).
+        yield return ["w2m-non-ancestor-field-hop-mut", Prog(OPlain,
+            "ref int rm = ref z;",
+            "ref O r1 = ref o;",
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((rm = ref o.F.B[0]) + 1);",
+            "rm = 99;",
+            "WriteLine(o.F.B[0]);",
+            MkFn, HType, OType)];
+        // w3: a ref returned by a call. GetF's loan is the whole `o` (a modular call is a prefix: its body is not seen), and
+        // `o` + `.B` named o.B again.
+        yield return ["w3-call-returned-subfield", Prog(OPlain,
+            "ref readonly int q = ref z;",
+            "ref H r2 = ref GetF(ref o);",
+            "r2.B = Mk((q = ref o.F.B[0]) + 1);",
+            "WriteLine(q);",
+            GetFFn, MkFn, HType, OType)];
+    }
+
     // Sound programs that Roslyn rejects on purpose (ruling Q5). The holder `ro` is re-pointed to a sibling of the reserved
-    // field, but the loans it copies through the receiver are whole-owner paths (ComputeLoansForPlaceBorrow narrows only an
-    // assignment-target snapshot), and those overlap the reserved field by prefix. vib-self narrows them and accepts both rows.
-    // Full inherited-path narrowing in Roslyn is out of scope; if it lands, move these two rows to SoundRows.
+    // field, but a loan involved is only a prefix of its referent, and a prefix is compared whole: it overlaps the reserved
+    // field. fp2 and fp3: the loans `ro` copies through the receiver are whole-owner paths (ComputeLoansForPlaceBorrow narrows
+    // only an assignment-target snapshot of an exact referent); vib-self narrows them and accepts both rows. s8 and fp1: the
+    // ref comes from a call (ChooseH), and a call return is a prefix by design (IsExactReferent is false across a modular
+    // call or an intrinsic): that is what keeps `GetF(ref o).B` (w3) from naming o.B. fp1d: even a direct-ref chain is
+    // rejected under a conditional right-hand side, because the flow capture of (*r2).B copies `h` unnarrowed (it is no
+    // assignment-target snapshot) and the plain holder `q` is in force at the store, where `h` overlaps its h.A.
+    // Full precision for these in Roslyn is out of scope; if it lands, move the rows to SoundRows.
     public static IEnumerable<object[]> RoslynConservativeRows()
     {
+        // s8: `ro` is re-pointed to the sibling field A of the stored B, but r2 comes from ChooseH, so its `h` is a prefix.
+        yield return ["s8-window-sibling-field-repoint", Prog(H2,
+            "r2.B = Mk((ro = ref h.A[0]) + 1);",
+            "WriteLine(ro);",
+            "WriteLine(h.B[0]);",
+            "WriteLine(h.A.Count);",
+            ChooseHFn, MkFn, HType)];
+        // fp1: s8 with a conditional right-hand side (a flow capture of (*r2).B).
+        yield return ["fp1-s8-conditional-rhs", Prog(H2,
+            "bool f = true;",
+            "r2.B = f ? Mk((ro = ref h.A[0]) + 1) : Mk(0);",
+            "WriteLine(ro);",
+            "WriteLine(h.B[0]);",
+            ChooseHFn, MkFn, HType)];
+        // fp1d: s8d with a conditional right-hand side. The straight-line twin s8d is accepted (its snapshot of (*r2).B is
+        // narrowed to h.B); the flow capture is not, so the target paths of the store hold the whole `h`.
+        yield return ["fp1d-direct-ref-conditional-rhs", Prog(HDirect,
+            "bool f = true;",
+            "r2.B = f ? Mk((q = ref h.A[0]) + 1) : Mk(0);",
+            "WriteLine(q);",
+            "WriteLine(h.B[0]);",
+            MkFn, HType)];
         // fp2: `ro` borrows the sibling field A through the receiver and keeps the owner `h` it copied. The store frees h.B only.
         yield return ["fp2-sibling-through-receiver", Prog(H2,
             "r2.B = Mk((ro = ref r2.A[0]) + 1);",
@@ -385,7 +514,8 @@ public sealed class Round12N141Tests
 
         // The window re-points that stay sound. `ro` is re-bound inside a reservation window, but never to the reserved region.
         // s5: to an unrelated local. s6: back to the `in` origin. s7: into the region and away again before the activation
-        // (the taint dies with the re-bind; Id() reads each re-point at its own call). s8: to the sibling field A of the stored B.
+        // (the taint dies with the re-bind; Id() reads each re-point at its own call). s8d (below): a plain holder `q` of the sibling
+        // field A of the stored B.
         yield return ["s5-window-repoint-unrelated", """
             int a = 0;
             int k = 3;
@@ -412,21 +542,14 @@ public sealed class Round12N141Tests
             "WriteLine(v[3]);",
             "static int Id(int x) => x;",
             ChooseVFn), "0\n4\n11\n"];
-        yield return ["s8-window-sibling-field-repoint", Prog(H2,
-            "r2.B = Mk((ro = ref h.A[0]) + 1);",
-            "WriteLine(ro);",
+        // s8d: a sibling field A of the stored B, through a chain of direct refs (no call): r1 = ref h and r2 = ref r1 are exact
+        // referents, so the snapshot of (*r2).B narrows to h.B and the plain holder `q` of h.A[0] is not in its way.
+        // (s8, the same program through ChooseH, is a conservative row: a call return is a prefix.)
+        yield return ["s8d-direct-ref-sibling-field", Prog(HDirect,
+            "r2.B = Mk((q = ref h.A[0]) + 1);",
+            "WriteLine(q);",
             "WriteLine(h.B[0]);",
-            "WriteLine(h.A.Count);",
-            ChooseHFn, MkFn, HType), "10\n11\n2\n"];
-        // fp1: s8 with a conditional right-hand side. The branching RHS makes the target a flow capture of (*r2).B, whose
-        // inherited h loan is NOT narrowed (it is no assignment-target snapshot). The reserved side is narrowed to h.B, so
-        // the re-point to h.A is not tainted.
-        yield return ["fp1-s8-conditional-rhs", Prog(H2,
-            "bool f = true;",
-            "r2.B = f ? Mk((ro = ref h.A[0]) + 1) : Mk(0);",
-            "WriteLine(ro);",
-            "WriteLine(h.B[0]);",
-            ChooseHFn, MkFn, HType), "10\n11\n"];
+            MkFn, HType), "10\n11\n"];
 
         // PR #4 mg01-mg05 and mh01-mh03, verbatim. mg02-mg05 re-reserve a reserved receiver for a [Mut] getter while the outer
         // reservation stays live for the setter: the inner reservation holds a loan rooted at the outer one, so the recorder
@@ -552,6 +675,11 @@ public sealed class Round12N141Tests
     [Theory]
     [MemberData(nameof(ReservedWindowRepointRows))]
     public Task ReservedWindowRepoint_Stage0AndAnalyzerRejectExactlyVib003(string shape, string source) =>
+        Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB003");
+
+    [Theory]
+    [MemberData(nameof(ExactReferentRows))]
+    public Task ExactReferentRows_Stage0AndAnalyzerRejectExactlyVib003(string shape, string source) =>
         Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB003");
 
     [Theory]
