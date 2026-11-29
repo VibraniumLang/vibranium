@@ -622,7 +622,7 @@ public sealed class RoslynTypeGateTests
             using S = System.Text.StringBuilder;
             using D = System.IDisposable;
             WriteLine(1);
-            struct F { public D Value; }
+            static class K { public static void Take(D value) { } }
             """);
         Assert.NotEqual(0, exit);
         Assert.DoesNotContain("error CS", output, StringComparison.Ordinal);
@@ -631,7 +631,7 @@ public sealed class RoslynTypeGateTests
         Assert.Contains($"Program.cs(1,11): error VIB000: Type 'Vibranium.NativeAttribute' {tail}", output, StringComparison.Ordinal);
         Assert.Contains($"Program.cs(2,11): error VIB000: Type 'Vibranium.NativeAttribute' {tail}", output, StringComparison.Ordinal);
         Assert.Contains($"Program.cs(3,11): error VIB000: Type 'System.Text.StringBuilder' {tail}", output, StringComparison.Ordinal);
-        Assert.Contains($"Program.cs(6,19): error VIB000: Type 'System.IDisposable' {tail}", output, StringComparison.Ordinal);
+        Assert.Contains($"Program.cs(6,42): error VIB000: Type 'System.IDisposable' {tail}", output, StringComparison.Ordinal);
     }
 
     [Theory]
