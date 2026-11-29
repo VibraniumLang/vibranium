@@ -22,6 +22,117 @@ internal sealed partial class SyntaxAndSymbolGatekeeper
     }
 
     private Dictionary<INamedTypeSymbol, AttributePermission>? _attributePermissions;
+    private HashSet<int>? _rejectedLifetimeArguments;
+
+    private AttributePermission? GetAttributePermission(INamedTypeSymbol? type)
+    {
+        var permissions = _attributePermissions ??= BuildAttributePermissions();
+        return type is not null && permissions.TryGetValue(type, out var permission) ? permission : null;
+    }
+
+    private void CheckLifetimeAttributes(SyntaxNode root, SemanticModel model)
+    {
+        // Lifetime names belong to the attribute, not to the attributed body.
+        // Declaration cuts suppress follow-on body diagnostics, not this check.
+        foreach (var node in root.DescendantNodes())
+        {
+            if (node is not AttributeSyntax attribute ||
+                attribute.Parent is AttributeListSyntax { Target.Identifier.ValueText: "assembly" or "module" })
+                continue;
+
+            try
+            {
+                var type = (model.GetSymbolInfo(attribute).Symbol as IMethodSymbol)?.ContainingType;
+                if (GetAttributePermission(type) == AttributePermission.Return)
+                    CheckLifetimeArguments(attribute, model);
+            }
+            catch (Exception ex) when (VibraniumSymbolHelpers.IsRecoverableAttributeFailure(ex))
+            {
+                _diagnostics.Add(VibraniumSymbolHelpers.AttributeBindingFailure(attribute.GetLocation()));
+            }
+        }
+    }
+
+    private AttributeArgumentSyntax? FindRejectedLifetimeArgument(SyntaxNode? node)
+    {
+        if (_rejectedLifetimeArguments is not { Count: > 0 }) return null;
+        for (; node is not null; node = node.Parent)
+        {
+            if (node is AttributeArgumentSyntax argument)
+                return _rejectedLifetimeArguments.Contains(argument.SpanStart) ? argument : null;
+        }
+        return null;
+    }
+
+    private void CheckLifetimeArguments(AttributeSyntax attribute, SemanticModel model)
+    {
+        if (attribute.ArgumentList is not { } arguments) return;
+        foreach (var argument in arguments.Arguments)
+        {
+            var expr = WithoutParentheses(argument.Expression);
+            bool isConstName = expr is IdentifierNameSyntax or MemberAccessExpressionSyntax &&
+                model.GetSymbolInfo(expr).Symbol is
+                    (IFieldSymbol { IsConst: true, Type.SpecialType: SpecialType.System_String } or
+                     ILocalSymbol { IsConst: true, Type.SpecialType: SpecialType.System_String });
+            bool isNull = IsNullLifetimeArgument(expr, model);
+            if (!isNull && (isConstName || expr.IsKind(SyntaxKind.StringLiteralExpression))) continue;
+
+            // Classify the whole argument before visiting its syntax. Only
+            // the explicit array-allocation zero-safety rule uses this mark.
+            (_rejectedLifetimeArguments ??= new HashSet<int>()).Add(argument.SpanStart);
+            var diagnostic = new VibraniumDiagnostic(
+                isNull ? VibraniumDiagnosticIds.NullOrZeroUnsafe : VibraniumDiagnosticIds.Unsupported,
+                isNull ? "A lifetime name cannot be null in Vibranium."
+                    : "LifetimeOf arguments must be string literals or constant string names in Vibranium.",
+                VibraniumSymbolHelpers.ToVibraniumSpan(argument.Expression));
+            if (declarationCuts is not { } cuts || !cuts.Rejects(diagnostic.Span))
+            {
+                _diagnostics.Add(diagnostic);
+                continue;
+            }
+
+            // The ordinary syntax walk skips a cut declaration, including its
+            // attributes. Retain only the lifetime name and null syntax VIB008s
+            // in this argument; do not bring back any cut body or VIB000 cascades.
+            // The whole-name diagnostic is independent of the nested syntax rescue.
+            if (isNull) cuts.Diagnostics.Add(diagnostic);
+            foreach (var node in argument.Expression.DescendantNodesAndSelf())
+            {
+                if (!cuts.RejectsAttributeOperand(node) &&
+                    GetDirectNullSyntaxDiagnostic(node, model) is { Id: VibraniumDiagnosticIds.NullOrZeroUnsafe } nested)
+                    cuts.Diagnostics.Add(nested);
+            }
+        }
+    }
+
+    private static ExpressionSyntax WithoutParentheses(ExpressionSyntax expr)
+    {
+        while (expr is ParenthesizedExpressionSyntax paren) expr = paren.Expression;
+        return expr;
+    }
+
+    private static bool IsNullLifetimeArgument(ExpressionSyntax expr, SemanticModel model)
+    {
+        while (true)
+        {
+            expr = WithoutParentheses(expr);
+            if (model.GetConstantValue(expr) is { HasValue: true, Value: null }) return true;
+            switch (expr)
+            {
+                case CastExpressionSyntax cast:
+                    expr = cast.Expression;
+                    continue;
+                case PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                    expr = postfix.Operand;
+                    continue;
+                case DefaultExpressionSyntax typedDefault:
+                    return model.GetTypeInfo(typedDefault).Type?.IsReferenceType == true;
+                default:
+                    return expr.Kind() is SyntaxKind.NullLiteralExpression or SyntaxKind.DefaultLiteralExpression;
+            }
+        }
+    }
+
 
     private Dictionary<INamedTypeSymbol, AttributePermission> BuildAttributePermissions()
     {
@@ -76,6 +187,18 @@ internal sealed partial class SyntaxAndSymbolGatekeeper
 
     private void CheckAttribute(AttributeSyntax attribute, SemanticModel model)
     {
+        try
+        {
+            CheckAttributeCore(attribute, model);
+        }
+        catch (Exception ex) when (VibraniumSymbolHelpers.IsRecoverableAttributeFailure(ex))
+        {
+            _diagnostics.Add(VibraniumSymbolHelpers.AttributeBindingFailure(attribute.GetLocation()));
+        }
+    }
+
+    private void CheckAttributeCore(AttributeSyntax attribute, SemanticModel model)
+    {
         // Visit applications, not just symbols' attributes: return, assembly,
         // module and field/property targets (and local/lambda sites) matter too.
         // The constructor's containing symbol is independent of spelling or alias.
@@ -98,9 +221,7 @@ internal sealed partial class SyntaxAndSymbolGatekeeper
             _ => SyntaxKind.IdentifierToken,
         };
         var type = (model.GetSymbolInfo(attribute).Symbol as IMethodSymbol)?.ContainingType;
-        var permissions = _attributePermissions ??= BuildAttributePermissions();
-        var permission = type is not null && permissions.TryGetValue(type, out var known)
-            ? known : (AttributePermission?)null;
+        var permission = GetAttributePermission(type);
         bool trustedSource = IsTrustedStdTree(attribute.SyntaxTree) || TrustedRuntimeSources.IsBootstrap(attribute.SyntaxTree);
         if (target is SyntaxKind.AssemblyKeyword or SyntaxKind.ModuleKeyword && !trustedSource)
         {

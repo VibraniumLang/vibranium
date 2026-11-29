@@ -307,7 +307,7 @@ public static class VibraniumFrontend
                 string sysKey = VibraniumSymbolHelpers.GetMethodKey(m);
                 if (!module.Signatures.ContainsKey(sysKey))
                 {
-                    module.Signatures[sysKey] = BuildSignature(m, module, nativeSym, isInternalHelper: true);
+                    module.Signatures[sysKey] = BuildSignature(m, module, diagnostics, nativeSym, isInternalHelper: true);
                 }
                 return;
             }
@@ -336,7 +336,7 @@ public static class VibraniumFrontend
             string key = VibraniumSymbolHelpers.GetMethodKey(m);
             if (!module.Signatures.ContainsKey(key))
             {
-                module.Signatures[key] = BuildSignature(m, module, nativeSymbol: null, isInternalHelper: isStdHelper);
+                module.Signatures[key] = BuildSignature(m, module, diagnostics, nativeSymbol: null, isInternalHelper: isStdHelper);
             }
 
             // Metadata-only Vibranium.Std references (e.g. Vibranium.Analyzer running on downstream .csproj) only need signatures
@@ -641,7 +641,7 @@ public static class VibraniumFrontend
         string key = VibraniumSymbolHelpers.GetMethodKey(method);
         if (!module.Signatures.TryGetValue(key, out var signature))
         {
-            signature = BuildSignature(method, module);
+            signature = BuildSignature(method, module, diagnostics);
             module.Signatures[key] = signature;
         }
 
@@ -750,13 +750,14 @@ public static class VibraniumFrontend
     internal static MirFunctionSignature BuildSignature(
         IMethodSymbol method,
         MirModule module,
+        List<VibraniumDiagnostic> diagnostics,
         string? nativeSymbol = null,
         bool isInternalHelper = false)
     {
         string key = VibraniumSymbolHelpers.GetMethodKey(method);
         string displayName = $"{method.ContainingType?.Name}.{method.Name}";
 
-        var lifetimeAllowedParams = VibraniumSymbolHelpers.GetReturnLifetimeOfParameters(method);
+        var lifetimeAllowedParams = VibraniumSymbolHelpers.GetReturnLifetimeOfParameters(method, diagnostics);
         var paramSigs = new List<MirParamSig>();
 
         bool isCtorFactory = method.MethodKind == MethodKind.Constructor && !method.IsStatic;

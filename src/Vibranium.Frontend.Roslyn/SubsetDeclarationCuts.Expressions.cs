@@ -23,13 +23,20 @@ internal sealed partial class SubsetDeclarationCuts
     internal const string RelationalPatternMessage = "Relational patterns and and-patterns are not supported in Vibranium v0.2; use a when guard or an if condition.";
 
     private readonly HashSet<string> _nativeIntegerAliases = new();
+    private readonly HashSet<SyntaxNode> _attributeCutConstructs = new();
+
+    // Declarations also enclose signature operands when only their body is
+    // cut. Track the actual attribute construct separately from that span.
+    internal bool RejectsAttributeOperand(SyntaxNode operand) => _attributeCutConstructs.Any(construct =>
+        construct.SyntaxTree == operand.SyntaxTree && construct.Span.Contains(operand.Span));
+
 
     private void CheckExpressionCuts(SyntaxNode root, SemanticModel model)
     {
         // Retain the earliest *anchor*, not the first visited node: an outer and
         // pattern is visited before a relational pattern to its left, for example.
         var first = new Dictionary<string, SyntaxToken>();
-        void Report(SyntaxToken token, string message, bool rejectDeclaration = true)
+        void Report(SyntaxToken token, string message, bool rejectDeclaration = true, SyntaxNode? construct = null)
         {
             if (!first.TryGetValue(message, out var earlier) || token.SpanStart < earlier.SpanStart)
                 first[message] = token;
@@ -37,7 +44,12 @@ internal sealed partial class SubsetDeclarationCuts
             // leaving other members and other cuts in this file independently visible.
             var declaration = token.Parent?.AncestorsAndSelf().FirstOrDefault(node =>
                 node is MemberDeclarationSyntax and not NamespaceDeclarationSyntax and not FileScopedNamespaceDeclarationSyntax);
-            if (rejectDeclaration && declaration is not null) _rejected.Add(declaration);
+            if (rejectDeclaration && declaration is not null)
+            {
+                _rejected.Add(declaration);
+                if (construct is not null && construct.AncestorsAndSelf().Any(node => node is AttributeArgumentSyntax))
+                    _attributeCutConstructs.Add(construct);
+            }
         }
 
         foreach (var node in root.DescendantNodesAndSelf())
@@ -50,7 +62,7 @@ internal sealed partial class SubsetDeclarationCuts
             {
                 var typeInfo = model.GetTypeInfo(expression);
                 if (HasNonCopySpanElement(typeInfo.Type) || HasNonCopySpanElement(typeInfo.ConvertedType))
-                    Report(expression.GetFirstToken(), NonCopySpanElementMessage);
+                    Report(expression.GetFirstToken(), NonCopySpanElementMessage, construct: expression);
             }
             if (node is ParameterSyntax parameter)
             {
@@ -80,7 +92,7 @@ internal sealed partial class SubsetDeclarationCuts
                 model.GetSymbolInfo(attributeList.Parent!).Symbol is IMethodSymbol constructor &&
                 constructor.Parameters.FirstOrDefault(p => p.Name == attributeName.Name.Identifier.ValueText) is { } attributeParameter &&
                 attributeParameter.Ordinal != attributeList.Arguments.IndexOf(attributeArgument))
-                Report(attributeName.Name.Identifier, NamedArgumentOrderMessage);
+                Report(attributeName.Name.Identifier, NamedArgumentOrderMessage, construct: attributeArgument);
 
             if (node is AssignmentExpressionSyntax assignment)
                 foreach (var target in ThisAssignmentTargets(assignment.Left)) Report(target.Token, ThisAssignmentMessage);
@@ -96,9 +108,9 @@ internal sealed partial class SubsetDeclarationCuts
 
             if (node is ConditionalExpressionSyntax conditional &&
                 (conditional.WhenTrue is RefExpressionSyntax || conditional.WhenFalse is RefExpressionSyntax))
-                Report(conditional.QuestionToken, ConditionalRefMessage);
+                Report(conditional.QuestionToken, ConditionalRefMessage, construct: conditional);
             if (node is CollectionExpressionSyntax collection && IsNestedCollection(collection))
-                Report(collection.OpenBracketToken, NestedCollectionMessage);
+                Report(collection.OpenBracketToken, NestedCollectionMessage, construct: collection);
 
             if (node is TypeSyntax or MemberAccessExpressionSyntax && IsNativeIntegerTypeName(node, model))
                 Report(node.GetFirstToken(), NativeIntegerMessage);
@@ -121,7 +133,7 @@ internal sealed partial class SubsetDeclarationCuts
             };
             if (condition is not null && model.GetConstantValue(condition).HasValue &&
                 !(node is WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax && condition.IsKind(SyntaxKind.TrueLiteralExpression)))
-                Report(condition.GetFirstToken(), ConstantConditionMessage);
+                Report(condition.GetFirstToken(), ConstantConditionMessage, construct: node);
 
             if (node is RelationalPatternSyntax relational) Report(relational.OperatorToken, RelationalPatternMessage);
             if (node is BinaryPatternSyntax binary && binary.IsKind(SyntaxKind.AndPattern)) Report(binary.OperatorToken, RelationalPatternMessage);

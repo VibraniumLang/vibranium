@@ -106,7 +106,9 @@ internal static class VibraniumSymbolHelpers
             if (attr.AttributeClass?.Name == "NativeAttribute" &&
                 attr.AttributeClass.ContainingNamespace?.ToDisplayString() == "Vibranium")
             {
-                if (attr.ConstructorArguments.Length == 1 && attr.ConstructorArguments[0].Value is string s)
+                if (attr.ConstructorArguments.Length == 1 &&
+                    attr.ConstructorArguments[0].Kind == TypedConstantKind.Primitive &&
+                    attr.ConstructorArguments[0].Value is string s)
                 {
                     return s;
                 }
@@ -720,30 +722,74 @@ internal static class VibraniumSymbolHelpers
         return false;
     }
 
-    public static HashSet<string>? GetReturnLifetimeOfParameters(IMethodSymbol method)
+    internal static bool IsRecoverableAttributeFailure(Exception exception) =>
+        exception is not (OperationCanceledException or OutOfMemoryException or StackOverflowException);
+
+    internal static VibraniumDiagnostic AttributeBindingFailure(Location? location) => new(
+        VibraniumDiagnosticIds.Unsupported,
+        "Unable to bind this attribute in Vibranium.",
+        location is null ? new VibraniumSpan(string.Empty, 0, 0, 1, 1) : ToVibraniumSpan(location));
+
+    public static HashSet<string>? GetReturnLifetimeOfParameters(IMethodSymbol method, List<VibraniumDiagnostic> diagnostics)
     {
         HashSet<string>? allowed = null;
-        foreach (var attr in method.GetReturnTypeAttributes())
+        AttributeData? current = null;
+        bool hasSourceNullName = false;
+        try
         {
-            if (attr.AttributeClass?.Name == "LifetimeOfAttribute" &&
-                attr.AttributeClass.ContainingNamespace?.ToDisplayString() == "Vibranium")
+            foreach (var attr in method.GetReturnTypeAttributes())
             {
+                current = attr;
+                if (attr.AttributeClass?.Name != "LifetimeOfAttribute" ||
+                    attr.AttributeClass.ContainingNamespace?.ToDisplayString() != "Vibranium")
+                {
+                    continue;
+                }
+
                 allowed ??= new HashSet<string>(StringComparer.Ordinal);
                 foreach (var arg in attr.ConstructorArguments)
                 {
+                    // A single null/default can bind to the whole params
+                    // string[] rather than to an element. Roslyn represents
+                    // that array with default (not empty) Values. The syntax
+                    // gate reports the null/zero-unsafe form; there is no name.
+                    if (arg.IsNull)
+                    {
+                        hasSourceNullName |= attr.ApplicationSyntaxReference is not null &&
+                            arg.Kind is TypedConstantKind.Array or TypedConstantKind.Primitive;
+                        continue;
+                    }
                     if (arg.Kind == TypedConstantKind.Array)
                     {
                         foreach (var elem in arg.Values)
                         {
-                            if (elem.Value is string s) allowed.Add(s);
+                            if (elem.Kind != TypedConstantKind.Primitive) continue;
+                            if (elem.Value is string name) allowed.Add(name);
+                            else if (elem.IsNull && attr.ApplicationSyntaxReference is not null) hasSourceNullName = true;
                         }
                     }
-                    else if (arg.Value is string single)
+                    else if (arg.Kind == TypedConstantKind.Primitive && arg.Value is string single)
                     {
                         allowed.Add(single);
                     }
                 }
             }
+        }
+        catch (Exception ex) when (IsRecoverableAttributeFailure(ex))
+        {
+            var syntax = current?.ApplicationSyntaxReference;
+            diagnostics.Add(AttributeBindingFailure(syntax is not null
+                ? Location.Create(syntax.SyntaxTree, syntax.Span)
+                : method.Locations.FirstOrDefault(location => location.IsInSource)));
+        }
+        // A null-only source annotation already has VIB008. Do not let an
+        // empty name set make otherwise valid inputs look spuriously scoped.
+        // Explicit non-null constraints and actual scoped/local owners are
+        // still checked normally; this recovery cannot make the syntax valid.
+        if (hasSourceNullName && allowed is { Count: 0 })
+        {
+            foreach (var parameter in method.Parameters) allowed.Add(parameter.Name);
+            if (!method.IsStatic) allowed.Add("this");
         }
         return allowed;
     }

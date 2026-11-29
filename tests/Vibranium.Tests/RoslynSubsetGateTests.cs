@@ -509,6 +509,13 @@ public sealed class RoslynSubsetGateTests
                 "System.Diagnostics.CodeAnalysis.UnscopedRef" => "Attribute 'System.Diagnostics.CodeAnalysis.UnscopedRefAttribute' is not supported at this location in Vibranium.",
                 _ => $"Attribute '{attributeName}' does not resolve to a supported attribute at this location in Vibranium.",
             };
+            if (csharpError == "CS1614")
+            {
+                var aliasTarget = root.DescendantNodes().OfType<UsingDirectiveSyntax>()
+                    .Single(directive => directive.Alias?.Name.Identifier.ValueText == "MutAttribute").Name!;
+                return [("Type 'System.ObsoleteAttribute' is not supported in this position in Vibranium.", aliasTarget.Span),
+                    (message, attribute.Span)];
+            }
             return [(message, attribute.Span)];
         }, csharpError);
 
@@ -518,8 +525,14 @@ public sealed class RoslynSubsetGateTests
     [InlineData("using Framework = System.Runtime.Versioning.TargetFrameworkAttribute; [assembly: Framework(\".NETCoreApp,Version=v11.0\")] WriteLine(3);", "Program.cs")]
     public Task AuthoredAssemblyMetadataHasNoSdkPropertyAdvice(string source, string fileName) =>
         CheckExactRoundTwoDiagnosticsAsync(source, root =>
-            [("Assembly-level attributes are not supported in Vibranium v0.2; remove the attribute.",
-                root.DescendantNodes().OfType<AttributeSyntax>().Single().Span)], fileName: fileName);
+        {
+            var attribute = root.DescendantNodes().OfType<AttributeSyntax>().Single();
+            const string message = "Assembly-level attributes are not supported in Vibranium v0.2; remove the attribute.";
+            var alias = root.DescendantNodes().OfType<UsingDirectiveSyntax>().SingleOrDefault();
+            return alias is null ? [(message, attribute.Span)] :
+                [("Type 'System.Runtime.Versioning.TargetFrameworkAttribute' is not supported in this position in Vibranium.", alias.Name!.Span),
+                    (message, attribute.Span)];
+        }, fileName: fileName);
 
     [Theory]
     [InlineData("field", "WriteLine(new C(7).X); [{target}: Mut] sealed class C(int x) { public int X = x; }", "Vibranium.MutAttribute")]
@@ -562,7 +575,14 @@ public sealed class RoslynSubsetGateTests
         foreach (string spelling in new[] { target, "@" + target })
         {
             await CheckExactRoundTwoDiagnosticsAsync($"[{spelling}: {attribute}] WriteLine(7);", root =>
-                [(message, root.DescendantNodes().OfType<AttributeSyntax>().Single().Span)]);
+            {
+                var application = root.DescendantNodes().OfType<AttributeSyntax>().Single();
+                if (target != "module") return [(message, application.Span)];
+
+                const string typeMessage = "Type 'System.Runtime.InteropServices.CharSet' is not supported in this position in Vibranium.";
+                var enumMember = (MemberAccessExpressionSyntax)application.ArgumentList!.Arguments.Single().Expression;
+                return [(message, application.Span), (typeMessage, enumMember.Expression.Span), (typeMessage, enumMember.Span)];
+            });
         }
     }
 

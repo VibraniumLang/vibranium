@@ -63,8 +63,7 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
 
     public void CheckTree(SyntaxTree tree, SemanticModel model)
     {
-        if (declarationCuts?.Rejects(tree.GetRoot()) == true ||
-            VibraniumSymbolHelpers.IsTrustedManagedAdapterTree(tree, _trustedManagedAdapterTrees))
+        if (VibraniumSymbolHelpers.IsTrustedManagedAdapterTree(tree, _trustedManagedAdapterTrees))
         {
             return;
         }
@@ -74,6 +73,10 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
         try
         {
             var root = tree.GetRoot();
+            _rejectedLifetimeArguments?.Clear();
+            bool checkNamedTypes = !TrustedRuntimeSources.IsBootstrap(tree);
+            CheckLifetimeAttributes(root, model);
+            if (declarationCuts?.Rejects(root) == true) return;
             CheckOpenGenericPatterns(root, model);
             // A canonical warning boundary takes precedence over another VIB000
             // at the same expression (e.g. `intValue is string` also trips the
@@ -107,6 +110,7 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
                 else if (!isDirective)
                 {
                     CheckSyntaxNode(node, model);
+                    if (checkNamedTypes) CheckNamedTypeUse(node, model);
                 }
             }
             CheckTreeOperations(root, model);
@@ -330,6 +334,7 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
             }
             else if (attrName == "StructLayoutAttribute" &&
                      attr.ConstructorArguments.Length > 0 &&
+                     attr.ConstructorArguments[0].Kind == TypedConstantKind.Enum &&
                      attr.ConstructorArguments[0].Value is int layoutKind &&
                      layoutKind == 2) // LayoutKind.Explicit
             {
@@ -920,16 +925,12 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
             }
 
             // ---- VIB008: Null, ?, !, ??, ?., non-zero-safe default / new S() / new T[n] ----
-            case LiteralExpressionSyntax lit when lit.IsKind(SyntaxKind.NullLiteralExpression):
-                Emit(VibraniumDiagnosticIds.NullOrZeroUnsafe, "Null literals are banned in Vibranium; use Option<T> (Some/None).", VibraniumSymbolHelpers.ToVibraniumSpan(lit));
+            case LiteralExpressionSyntax literal when literal.Kind() is SyntaxKind.NullLiteralExpression or SyntaxKind.DefaultLiteralExpression:
+            case PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+            case DefaultExpressionSyntax:
+                if (GetDirectNullSyntaxDiagnostic(node, model) is { } nullSyntaxDiagnostic)
+                    _diagnostics.Add(nullSyntaxDiagnostic);
                 break;
-
-            case LiteralExpressionSyntax defLit when defLit.IsKind(SyntaxKind.DefaultLiteralExpression):
-            {
-                var t = model.GetTypeInfo(defLit).ConvertedType ?? model.GetTypeInfo(defLit).Type;
-                CheckDefaultZeroSafety(t, defLit);
-                break;
-            }
 
             case LiteralExpressionSyntax strOrNumLit:
                 CheckLiteralExpression(strOrNumLit, model);
@@ -937,10 +938,6 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
 
             case NullableTypeSyntax nullableType:
                 Emit(VibraniumDiagnosticIds.NullOrZeroUnsafe, $"Nullable type '{nullableType}' is banned in Vibranium; use Option<T>.", VibraniumSymbolHelpers.ToVibraniumSpan(nullableType));
-                break;
-
-            case PostfixUnaryExpressionSyntax postfix when postfix.IsKind(SyntaxKind.SuppressNullableWarningExpression):
-                Emit(VibraniumDiagnosticIds.NullOrZeroUnsafe, "Null-forgiving postfix '!' operator is banned in Vibranium.", VibraniumSymbolHelpers.ToVibraniumSpan(postfix));
                 break;
 
             case BinaryExpressionSyntax bin when bin.IsKind(SyntaxKind.CoalesceExpression):
@@ -1002,13 +999,6 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
             case ConditionalAccessExpressionSyntax condAccess:
                 Emit(VibraniumDiagnosticIds.NullOrZeroUnsafe, "Null-conditional '?.' / '?[]' operator is banned in Vibranium.", VibraniumSymbolHelpers.ToVibraniumSpan(condAccess));
                 break;
-
-            case DefaultExpressionSyntax defExpr:
-            {
-                var t = model.GetTypeInfo(defExpr).ConvertedType ?? model.GetTypeInfo(defExpr).Type;
-                CheckDefaultZeroSafety(t, defExpr);
-                break;
-            }
 
             case BaseObjectCreationExpressionSyntax objCreation:
                 CheckObjectCreation(objCreation, model);
@@ -1210,12 +1200,6 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
 
     private void CheckLiteralExpression(LiteralExpressionSyntax lit, SemanticModel model)
     {
-        if (lit.IsKind(SyntaxKind.DefaultLiteralExpression))
-        {
-            var t = model.GetTypeInfo(lit).ConvertedType ?? model.GetTypeInfo(lit).Type;
-            CheckDefaultZeroSafety(t, lit);
-            return;
-        }
 
         var typeInfo = model.GetTypeInfo(lit);
         if (typeInfo.Type?.SpecialType == SpecialType.System_Decimal)
@@ -1541,29 +1525,44 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
         }
     }
 
-    private void CheckDefaultZeroSafety(ITypeSymbol? type, SyntaxNode node)
+    private VibraniumDiagnostic? GetDirectNullSyntaxDiagnostic(SyntaxNode node, SemanticModel model)
     {
-        if (type is null || type.TypeKind == TypeKind.Error)
+        switch (node.Kind())
         {
-            return;
+            case SyntaxKind.NullLiteralExpression:
+                return new VibraniumDiagnostic(VibraniumDiagnosticIds.NullOrZeroUnsafe,
+                    "Null literals are banned in Vibranium; use Option<T> (Some/None).", VibraniumSymbolHelpers.ToVibraniumSpan(node));
+            case SyntaxKind.SuppressNullableWarningExpression:
+                return new VibraniumDiagnostic(VibraniumDiagnosticIds.NullOrZeroUnsafe,
+                    "Null-forgiving postfix '!' operator is banned in Vibranium.", VibraniumSymbolHelpers.ToVibraniumSpan(node));
+            case SyntaxKind.DefaultLiteralExpression:
+            case SyntaxKind.DefaultExpression:
+                var info = model.GetTypeInfo(node);
+                return GetDefaultZeroSafetyDiagnostic(info.ConvertedType ?? info.Type, node);
+            default:
+                return null;
         }
+    }
+
+    private VibraniumDiagnostic? GetDefaultZeroSafetyDiagnostic(ITypeSymbol? type, SyntaxNode node)
+    {
+        if (type is null || type.TypeKind == TypeKind.Error) return null;
         if (VibraniumSymbolHelpers.IsClosedUtf8ViewType(type))
         {
-            Emit(VibraniumDiagnosticIds.Unsupported, $"'default' value of closed UTF-8 foreach view '{type.Name}' is banned in Vibranium.", VibraniumSymbolHelpers.ToVibraniumSpan(node));
-            return;
+            return new VibraniumDiagnostic(VibraniumDiagnosticIds.Unsupported,
+                $"'default' value of closed UTF-8 foreach view '{type.Name}' is banned in Vibranium.",
+                VibraniumSymbolHelpers.ToVibraniumSpan(node));
         }
         if (VibraniumSymbolHelpers.IsSystemIndexOrRangeType(type))
         {
-            Emit(VibraniumDiagnosticIds.Unsupported, $"Standalone '{type.Name}' values are not supported in Vibranium.", VibraniumSymbolHelpers.ToVibraniumSpan(node));
-            return;
+            return new VibraniumDiagnostic(VibraniumDiagnosticIds.Unsupported,
+                $"Standalone '{type.Name}' values are not supported in Vibranium.", VibraniumSymbolHelpers.ToVibraniumSpan(node));
         }
-        if (!VibraniumSymbolHelpers.IsZeroSafeTypeSymbol(type, _compilation))
-        {
-            Emit(
-                VibraniumDiagnosticIds.NullOrZeroUnsafe,
+        return VibraniumSymbolHelpers.IsZeroSafeTypeSymbol(type, _compilation)
+            ? null
+            : new VibraniumDiagnostic(VibraniumDiagnosticIds.NullOrZeroUnsafe,
                 $"'default' initialization of non-zero-safe type '{type.ToDisplayString()}' is banned in Vibranium.",
                 VibraniumSymbolHelpers.ToVibraniumSpan(node));
-        }
     }
 
     private void CheckObjectCreation(BaseObjectCreationExpressionSyntax objCreation, SemanticModel model)
@@ -1669,7 +1668,11 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
                 return;
             }
 
-            if (!VibraniumSymbolHelpers.IsZeroSafeTypeSymbol(elemType, _compilation))
+            // An invalid LifetimeOf argument already gets VIB000 for the array
+            // expression. Do not add zero-initialization VIB008 for the array;
+            // its elements still undergo normal null/default/! checks.
+            if (FindRejectedLifetimeArgument(arrayCreation) is null &&
+                !VibraniumSymbolHelpers.IsZeroSafeTypeSymbol(elemType, _compilation))
             {
                 Emit(
                     VibraniumDiagnosticIds.NullOrZeroUnsafe,
@@ -1727,6 +1730,14 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
     private void CheckArrayType(ArrayTypeSyntax arrayType, SemanticModel model)
     {
         var elemType = model.GetTypeInfo(arrayType.ElementType).Type;
+        // A cast/default spelling of the null params string[] is the same
+        // null lifetime name, not a second managed-array declaration/use.
+        if (arrayType.Parent is CastExpressionSyntax or DefaultExpressionSyntax &&
+            arrayType.RankSpecifiers.Count == 1 && arrayType.RankSpecifiers[0].Rank == 1 &&
+            elemType?.SpecialType == SpecialType.System_String &&
+            FindRejectedLifetimeArgument(arrayType) is { } argument && IsNullLifetimeArgument(argument.Expression, model))
+            return;
+
         if (elemType is not null && VibraniumSymbolHelpers.IsLinearResourceSymbol(elemType))
         {
             Emit(
