@@ -80,11 +80,16 @@ public struct FuncLowerCtx
     public int OwnerTypeId;
     public int ReturnTypeId;
     public bool IsCtor;
+    public bool EnclosingMemberIsInstance;
     public bool ReturnsByRef;
     public bool ReturnRefMut;
     public bool EnqueueUncalledLocalFuncs;
     public bool CheckSourcePatternWarnings;
     public bool HasGenericPatternCut;
+    public bool IsOpenGenericBind;
+    public bool HadOpenBindError;
+
+    public readonly bool IsClosedGenericReplay => !IsOpenGenericBind && TpNames.Count > 0;
     public int ThisLocalId;
 
     public Vec<int> TpNames;
@@ -421,102 +426,222 @@ public static class FuncLowerer
             }
         }
 
-        // Source patterns on T must be checked before monomorphization can
-        // turn implicit runtime type tests into invalid numeric comparisons.
-        var genericPatternCuts = new Vec<int>();
-        CheckUninstantiatedOpenGenerics(in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, ref genericPatternCuts);
+        bctx.OpenGenericBindState.Resize(ast.Funcs.Count, OpenGenericBindStates.Unbound);
+        CheckUninstantiatedOpenGenerics(in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
 
         while (bctx.NextFuncWorkCursor < bctx.FuncWorkQueue.Count)
         {
             int instId = bctx.FuncWorkQueue[bctx.NextFuncWorkCursor];
             bctx.NextFuncWorkCursor += 1;
 
-            if (mir.FuncInstances[instId].MirFuncIdx >= 0) continue;
-            bool sourcePatternCut = false;
-            for (int i = 0; i < genericPatternCuts.Count; i++)
-            {
-                if (genericPatternCuts[i] == mir.FuncInstances[instId].FuncDeclId) sourcePatternCut = true;
-            }
-            if (sourcePatternCut) continue;
-            _ = LowerFunctionInstance(instId, emitToModule: true, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            FuncInstance inst = mir.FuncInstances[instId];
+            if (inst.MirFuncIdx >= 0 || bctx.OpenGenericBindState[inst.FuncDeclId] == OpenGenericBindStates.Failed) continue;
+            _ = LowerFunctionInstance(instId, true, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out _, out _);
             DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         }
-
     }
 
     private static void CheckUninstantiatedOpenGenerics(
-        in AstArena ast,
-        in TokenArena ta,
-        ref Interner names,
-        ref BinderCtx bctx,
-        ref TypeTable types,
-        ref MirModuleArena mir,
-        ref DiagnosticBag diags,
-        ref Vec<int> genericPatternCuts)
+        in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx,
+        ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
     {
-        for (int t = 0; t < ast.Types.Count; t++)
-        {
-            TypeDecl td = ast.Types[t];
-            if (!bctx.CompilingStdItself && td.UnitKind == UnitKinds.Std) continue;
-            if (td.Kind == TypeDeclKinds.Enum) continue;
-
-            for (int m = 0; m < td.FuncCount; m++)
-            {
-                int fId = td.FuncStart + m;
-                FuncDecl fd = ast.Funcs[fId];
-                if (fd.BodyNode < 0) continue;
-                if (td.TypeParamCount == 0 && fd.TypeParamCount == 0) continue;
-
-
-
-                var ownerArgs = new Vec<int>(td.TypeParamCount);
-                for (int i = 0; i < td.TypeParamCount; i++)
-                {
-                    int tpName = ast.Extra[td.TypeParamStart + i];
-                    ownerArgs.Push(types.MakeTypeParam(tpName, names.Text(tpName), ast.Extra[td.TypeParamFlagsStart + i]));
-                }
-                int ownerTid = -1;
-                if ((td.Flags & DeclFlags.Static) == 0 || td.TypeParamCount > 0)
-                {
-                    int tk = td.Kind == TypeDeclKinds.Class ? TypeKinds.Class : TypeKinds.Struct;
-                    ownerTid = types.MakeUserType(tk, t, names.Text(td.NameId), ownerArgs.AsReadOnlySpan());
-                }
-
-                var mArgs = new Vec<int>(fd.TypeParamCount);
-                for (int i = 0; i < fd.TypeParamCount; i++)
-                {
-                    int tpName = ast.Extra[fd.TypeParamStart + i];
-                    mArgs.Push(types.MakeTypeParam(tpName, names.Text(tpName), ast.Extra[fd.TypeParamFlagsStart + i]));
-                }
-
-                DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-                int openInstId = DeclBinder.EnsureFuncInstance(fId, ownerTid, mArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-                if (openInstId >= 0)
-                {
-                    if (LowerFunctionInstance(openInstId, emitToModule: false, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags))
-                        genericPatternCuts.Push(fId);
-                }
-            }
-        }
-
+        var empty = new Vec<int>();
         for (int f = 0; f < ast.Funcs.Count; f++)
         {
             FuncDecl fd = ast.Funcs[f];
-            if ((fd.Flags & DeclFlags.IsLocalFunc) == 0 || fd.BodyNode < 0 || fd.TypeParamCount == 0) continue;
-            if (!bctx.CompilingStdItself && fd.OwnerDeclId >= 0 && ast.Types[fd.OwnerDeclId].UnitKind == UnitKinds.Std) continue;
-            var mArgs = new Vec<int>(fd.TypeParamCount);
-            for (int i = 0; i < fd.TypeParamCount; i++)
+            if (fd.BodyNode < 0) continue;
+            int unitKind = fd.OwnerDeclId >= 0 ? ast.Types[fd.OwnerDeclId].UnitKind :
+                (fd.SourceId >= 0 && fd.SourceId < ast.SourceUnitKinds.Count ? ast.SourceUnitKinds[fd.SourceId] : UnitKinds.App);
+            if (!bctx.CompilingStdItself && unitKind == UnitKinds.Std) continue;
+
+            if ((fd.Flags & DeclFlags.IsLocalFunc) != 0)
             {
-                int mTpName = ast.Extra[fd.TypeParamStart + i];
-                mArgs.Push(types.MakeTypeParam(mTpName, names.Text(mTpName), ast.Extra[fd.TypeParamFlagsStart + i]));
+                // A closed, non-capturing local must be validated even if its parent is never instantiated.
+                if (fd.TypeParamCount == 0)
+                {
+                    _ = DeclBinder.EnsureFuncInstance(f, -1, empty.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+                    continue;
+                }
             }
-            int openInstId = DeclBinder.EnsureFuncInstance(f, -1, mArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-            if (openInstId >= 0)
+            else if (fd.TypeParamCount == 0 && (fd.OwnerDeclId < 0 || ast.Types[fd.OwnerDeclId].TypeParamCount == 0))
             {
-                if (LowerFunctionInstance(openInstId, emitToModule: false, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags))
-                    genericPatternCuts.Push(f);
+                continue;
+            }
+            _ = EnsureOpenGenericBound(f, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
+    }
+
+    private static byte EnsureOpenGenericBound(
+        int funcDeclId, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx,
+        ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
+    {
+        byte state = bctx.OpenGenericBindState[funcDeclId];
+        if (state != OpenGenericBindStates.Unbound) return state;
+        bctx.OpenGenericBindState[funcDeclId] = OpenGenericBindStates.Binding;
+        int diagCountBefore = diags.Items.Count;
+        FuncDecl fd = ast.Funcs[funcDeclId];
+        int ownerTid = -1;
+        if ((fd.Flags & DeclFlags.IsLocalFunc) == 0 && fd.OwnerDeclId >= 0)
+        {
+            TypeDecl td = ast.Types[fd.OwnerDeclId];
+            if ((td.Flags & DeclFlags.Static) == 0 || td.TypeParamCount > 0)
+            {
+                var ownerArgs = new Vec<int>(td.TypeParamCount);
+                for (int i = 0; i < td.TypeParamCount; i++)
+                {
+                    int tName = ast.Extra[td.TypeParamStart + i];
+                    int flags = ast.Extra[td.TypeParamFlagsStart + i];
+                    ownerArgs.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.Type, fd.OwnerDeclId, i, tName, flags));
+                }
+                int kind = td.Kind == TypeDeclKinds.Class ? TypeKinds.Class : TypeKinds.Struct;
+                ownerTid = types.MakeUserType(kind, fd.OwnerDeclId, names.Text(td.NameId), ownerArgs.AsReadOnlySpan());
             }
         }
+
+        var methodArgs = new Vec<int>(fd.TypeParamCount);
+        for (int i = 0; i < fd.TypeParamCount; i++)
+        {
+            int tName = ast.Extra[fd.TypeParamStart + i];
+            int flags = ast.Extra[fd.TypeParamFlagsStart + i];
+            methodArgs.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.Func, funcDeclId, i, tName, flags));
+        }
+        DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        int openInstId = DeclBinder.EnsureFuncInstance(funcDeclId, ownerTid, methodArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        bool hasPreLowerDiag = diags.Items.Count > diagCountBefore;
+        state = OpenGenericBindStates.Failed;
+        if (openInstId >= 0)
+        {
+            bool patternCut = LowerFunctionInstance(openInstId, false, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool hadOpenBindError, out bool hadPreOwnershipDiag);
+            if (!hasPreLowerDiag && !patternCut && !hadOpenBindError && !hadPreOwnershipDiag) state = OpenGenericBindStates.Complete;
+        }
+        bctx.OpenGenericBindState[funcDeclId] = state;
+        return state;
+    }
+
+    private static long PackBindKey(int funcDeclId, int nodeId) => ((long)funcDeclId << 32) | (uint)nodeId;
+
+    private static bool TryGetGenericBind(int nodeId, in FuncLowerCtx fctx, in BinderCtx bctx, out GenericBindEntry entry)
+    {
+        int at = bctx.GenericBindByKey.Find(PackBindKey(fctx.FuncDeclId, nodeId));
+        entry = at >= 0 ? bctx.GenericBindEntries[bctx.GenericBindByKey.ValueAt(at)] : default(GenericBindEntry);
+        return at >= 0;
+    }
+
+    private static GenericBindEntry SimpleGenericBind(int kind, int target, int owner, int ret, int flags) =>
+        new GenericBindEntry(kind, target, -1, -1, owner, ret, 0, 0, flags);
+
+    private static void RecordGenericBind(int nodeId, GenericBindEntry entry, ReadOnlySpan<int> methodTypeArgs,
+        ref FuncLowerCtx fctx, ref BinderCtx bctx, ref DiagnosticBag diags, Token tok)
+    {
+        if (!fctx.IsOpenGenericBind || fctx.InferDepth != 0) return;
+        if (entry.Kind == GenericBindKinds.Error) fctx.HadOpenBindError = true;
+        if (TryGetGenericBind(nodeId, in fctx, in bctx, out GenericBindEntry previous))
+        {
+            bool equal = previous.Kind == entry.Kind && previous.TargetA == entry.TargetA && previous.TargetB == entry.TargetB &&
+                previous.ImplicitLenMemberId == entry.ImplicitLenMemberId && previous.OpenOwnerTypeId == entry.OpenOwnerTypeId &&
+                previous.OpenRetTypeId == entry.OpenRetTypeId && previous.Flags == entry.Flags && previous.TypeArgCount == methodTypeArgs.Length;
+            for (int i = 0; equal && i < methodTypeArgs.Length; i++)
+            {
+                equal = bctx.GenericBindTypeArgs[previous.TypeArgStart + i] == methodTypeArgs[i];
+            }
+            if (!equal)
+            {
+                fctx.HadOpenBindError = true;
+                diags.ReportTok(VibCodes.Unsupported, tok, "Internal error: conflicting open generic binding records."u8);
+            }
+            return;
+        }
+        int start = bctx.GenericBindTypeArgs.Count;
+        bctx.GenericBindTypeArgs.Extend(methodTypeArgs);
+        _ = bctx.GenericBindByKey.Set(PackBindKey(fctx.FuncDeclId, nodeId), bctx.GenericBindEntries.Count);
+        bctx.GenericBindEntries.Push(new GenericBindEntry(entry.Kind, entry.TargetA, entry.TargetB, entry.ImplicitLenMemberId,
+            entry.OpenOwnerTypeId, entry.OpenRetTypeId, start, methodTypeArgs.Length, entry.Flags));
+    }
+
+    private static void RecordGenericBind(int nodeId, GenericBindEntry entry,
+        ref FuncLowerCtx fctx, ref BinderCtx bctx, ref DiagnosticBag diags, Token tok)
+    {
+        var empty = new Vec<int>();
+        RecordGenericBind(nodeId, entry, empty.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, tok);
+    }
+
+    private static bool RequireGenericBind(int nodeId, in FuncLowerCtx fctx, in BinderCtx bctx, ref DiagnosticBag diags, Token tok, out GenericBindEntry entry)
+    {
+        if (TryGetGenericBind(nodeId, in fctx, in bctx, out entry)) return true;
+        diags.ReportTok(VibCodes.Unsupported, tok, "Internal error: missing open generic binding record."u8);
+        return false;
+    }
+
+    private static int SubstituteOpenType(int openTypeId, in FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
+        in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, int tokIdx)
+    {
+        if (openTypeId < 0 || openTypeId == TypeIds.Error || !types.ContainsTypeParam(openTypeId)) return openTypeId;
+        TypeInfo ti = types.Items[openTypeId];
+        if (ti.Kind == TypeKinds.TypeParam)
+        {
+            TypeParamInfo tp = types.TypeParams[ti.A];
+            int ownerDeclId = fctx.OwnerTypeId >= 0 ? types.Items[fctx.OwnerTypeId].A : -1;
+            int ownerTpCount = ownerDeclId >= 0 ? ast.Types[ownerDeclId].TypeParamCount : 0;
+            if (tp.OwnerKind == TypeParamOwnerKinds.Type && tp.OwnerId == ownerDeclId && tp.Ordinal < ownerTpCount)
+                return fctx.TpVals[tp.Ordinal];
+            int methodIndex = ownerTpCount + tp.Ordinal;
+            if (tp.OwnerKind == TypeParamOwnerKinds.Func && tp.OwnerId == fctx.FuncDeclId && methodIndex < fctx.TpVals.Count)
+                return fctx.TpVals[methodIndex];
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Internal error: foreign type parameter in an open generic binding."u8);
+            return TypeIds.Error;
+        }
+        if (ti.Kind == TypeKinds.Class || ti.Kind == TypeKinds.Struct)
+        {
+            var args = new Vec<int>(ti.C);
+            for (int i = 0; i < ti.C; i++)
+            {
+                int arg = SubstituteOpenType(types.TypeArgs[ti.B + i], in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+                if (arg == TypeIds.Error) return TypeIds.Error;
+                if (types.GetNestingDepth(arg) >= DeclBinder.MaxGenericDepth)
+                {
+                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Polymorphic recursion or excessive generic type nesting is banned in Vibranium."u8);
+                    return TypeIds.Error;
+                }
+                args.Push(arg);
+            }
+            int tid = types.MakeUserType(ti.Kind, ti.A, names.Text(ast.Types[ti.A].NameId), args.AsReadOnlySpan());
+            DeclBinder.PopulateTypeFieldsOnly(tid, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            return tid;
+        }
+        int inner = SubstituteOpenType(ti.A, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+        if (inner == TypeIds.Error) return TypeIds.Error;
+        switch (ti.Kind)
+        {
+            case TypeKinds.Option: return types.MakeOption(inner);
+            case TypeKinds.OptionRef: return types.MakeOptionRef(inner);
+            case TypeKinds.OptionMut: return types.MakeOptionMut(inner);
+            case TypeKinds.SomeWrap: return types.MakeSomeWrap(inner);
+            case TypeKinds.OkWrap: return types.MakeOkWrap(inner);
+            case TypeKinds.ErrWrap: return types.MakeErrWrap(inner);
+            case TypeKinds.Vec: return types.MakeVec(inner);
+            case TypeKinds.Span:
+            case TypeKinds.ReadOnlySpan: return types.MakeSpan(inner, ti.Kind == TypeKinds.ReadOnlySpan);
+            case TypeKinds.Ref:
+            case TypeKinds.RefReadOnly: return types.MakeRef(inner, ti.Kind == TypeKinds.Ref);
+            case TypeKinds.Result:
+            {
+                int err = SubstituteOpenType(ti.B, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+                return err == TypeIds.Error ? TypeIds.Error : types.MakeResult(inner, err);
+            }
+            default: return TypeIds.Error;
+        }
+    }
+
+    private static Vec<int> SubstituteOpenMethodArgs(GenericBindEntry entry, in FuncLowerCtx fctx,
+        in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, int tokIdx)
+    {
+        var args = new Vec<int>(entry.TypeArgCount);
+        for (int i = 0; i < entry.TypeArgCount; i++)
+        {
+            int open = bctx.GenericBindTypeArgs[entry.TypeArgStart + i];
+            args.Push(SubstituteOpenType(open, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx));
+        }
+        return args;
     }
 
     private static void CollectEnclosingLocalFuncsAndOwner(
@@ -524,10 +649,12 @@ public static class FuncLowerer
         in AstArena ast,
         ref Vec<int> outVisible,
         out int outOwnerDeclId,
-        out int outUncheckedDepth)
+        out int outUncheckedDepth,
+        out bool outEnclosingMemberIsInstance)
     {
         outOwnerDeclId = -1;
         outUncheckedDepth = 0;
+        outEnclosingMemberIsInstance = false;
         for (int pFn = 0; pFn < ast.Funcs.Count; pFn++)
         {
             FuncDecl pfd = ast.Funcs[pFn];
@@ -544,6 +671,7 @@ public static class FuncLowerer
             if (directHit)
             {
                 outOwnerDeclId = pfd.OwnerDeclId;
+                outEnclosingMemberIsInstance = pfd.OwnerDeclId >= 0 && (pfd.Flags & DeclFlags.Static) == 0;
                 return;
             }
             for (int k = 0; k < pfd.LocalFuncCount; k++)
@@ -553,6 +681,7 @@ public static class FuncLowerer
                 if (TryCollectEnclosingLocalFuncChain(ast.Funcs[lfId].BodyNode, targetLfId, in ast, ref outVisible, ref uDepth))
                 {
                     outOwnerDeclId = pfd.OwnerDeclId;
+                    outEnclosingMemberIsInstance = pfd.OwnerDeclId >= 0 && (pfd.Flags & DeclFlags.Static) == 0;
                     outUncheckedDepth = uDepth;
                     return;
                 }
@@ -561,6 +690,7 @@ public static class FuncLowerer
             if (TryCollectEnclosingLocalFuncChain(pfd.BodyNode, targetLfId, in ast, ref outVisible, ref bodyUDepth))
             {
                 outOwnerDeclId = pfd.OwnerDeclId;
+                outEnclosingMemberIsInstance = pfd.OwnerDeclId >= 0 && (pfd.Flags & DeclFlags.Static) == 0;
                 outUncheckedDepth = bodyUDepth;
                 return;
             }
@@ -710,8 +840,11 @@ public static class FuncLowerer
         ref BinderCtx bctx,
         ref TypeTable types,
         ref MirModuleArena mir,
-        ref DiagnosticBag diags)
+        ref DiagnosticBag diags, out bool hadOpenBindError, out bool hadPreOwnershipDiag)
     {
+        int diagsAtEntry = diags.Items.Count;
+        hadOpenBindError = false;
+        hadPreOwnershipDiag = false;
         FuncInstance inst = mir.FuncInstances[instId];
         FuncDecl fd = ast.Funcs[inst.FuncDeclId];
         SourceLexicalScopeChecker.CheckFunction(inst.FuncDeclId, in ast, in ta, in names, ref diags);
@@ -738,19 +871,25 @@ public static class FuncLowerer
             fctx.TpVals.Push(mir.MethodTypeArgs[inst.MethodTypeArgStart + i]);
         }
 
+        fctx.IsOpenGenericBind = !emitToModule;
+        if (fctx.IsClosedGenericReplay && EnsureOpenGenericBound(inst.FuncDeclId, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags) != OpenGenericBindStates.Complete)
+            return true;
+
         // Closed specializations cannot prove facts about an original source T.
         // The independently lowered open instance checks source diagnostics once.
         fctx.CheckSourcePatternWarnings = !emitToModule || fctx.TpNames.Count == 0;
 
         // Visible local functions (from current function, enclosing blocks, and top-level Main if applicable)
         fctx.EnclosingOwnerDeclId = fd.OwnerDeclId;
+        fctx.EnclosingMemberIsInstance = fd.OwnerDeclId >= 0 && (fd.Flags & DeclFlags.Static) == 0;
         if ((fd.Flags & DeclFlags.IsLocalFunc) != 0)
         {
-            CollectEnclosingLocalFuncsAndOwner(inst.FuncDeclId, in ast, ref fctx.VisibleLocalFuncs, out int encOwnerDecl, out int encUncheckedDepth);
+            CollectEnclosingLocalFuncsAndOwner(inst.FuncDeclId, in ast, ref fctx.VisibleLocalFuncs, out int encOwnerDecl, out int encUncheckedDepth, out bool encMemberIsInstance);
             if (fctx.EnclosingOwnerDeclId < 0)
             {
                 fctx.EnclosingOwnerDeclId = encOwnerDecl;
             }
+            fctx.EnclosingMemberIsInstance = encMemberIsInstance;
             fctx.UncheckedDepth = encUncheckedDepth;
         }
         bool enqueueUncalledLocalFuncs = emitToModule &&
@@ -901,6 +1040,8 @@ public static class FuncLowerer
 
         var mirFn = new MirFunc(instId, locStart, fctx.Locals.Count, blkStart, fctx.BlockHead.Count, fctx.StackSpanCounter, fd.TokIdx);
         SourceValidityChecker.CheckFunction(in mirFn, in fctx, in ast, in ta, in types, in mir, ref diags);
+        int diagsBeforeOwnership = diags.Items.Count;
+        hadPreOwnershipDiag = diagsBeforeOwnership > diagsAtEntry;
         if (emitToModule)
         {
             int fnIdx = mir.Funcs.Count;
@@ -914,6 +1055,7 @@ public static class FuncLowerer
             // Check open-generic temporary function directly for VIB001..VIB008
             OwnershipChecker.CheckFunction(in mirFn, in ast, in ta, in names, in types, in mir, ref diags);
         }
+        hadOpenBindError = fctx.HadOpenBindError;
         return fctx.HasGenericPatternCut;
     }
 
@@ -5866,11 +6008,23 @@ public static class FuncLowerer
         if (n.Kind == AstKind.ExprCall)
         {
             AstNode callee = ast.Nodes[n.A];
+            int guard = 0;
+            int recvType = TypeIds.Error;
+            if (fctx.IsClosedGenericReplay)
+            {
+                if (RequireGenericBind(condExprId, in fctx, in bctx, ref diags, ta.Tokens[n.TokIdx], out GenericBindEntry entry) && entry.Kind == GenericBindKinds.CoreIntrinsic)
+                    guard = entry.TargetA;
+            }
+            else if (callee.Kind == AstKind.ExprMember && callee.D == 0 && (Bytes.Eq(names.Text(callee.B), "IsErr"u8) || Bytes.Eq(names.Text(callee.B), "IsNone"u8)))
+            {
+                recvType = InferReceiverType(callee.A, out bool declares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                guard = TryMatchCoreGuardCall(in callee, recvType, declares, n.B, n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                if (guard != 0) RecordGenericBind(condExprId, SimpleGenericBind(GenericBindKinds.CoreIntrinsic, guard, recvType, TypeIds.Bool, 0),
+                    ref fctx, ref bctx, ref diags, ta.Tokens[n.TokIdx]);
+            }
             if (callee.Kind == AstKind.ExprMember)
             {
-                bool isErrGuard = Bytes.Eq(names.Text(callee.B), "IsErr"u8);
-                bool isNoneGuard = Bytes.Eq(names.Text(callee.B), "IsNone"u8);
-                if (isErrGuard && n.C == 2)
+                if (guard == CoreIntrinsicKinds.ResultIsErrGuard)
                 {
                     AstNode raw0 = ast.Nodes[ast.Extra[n.B + 0]];
                     AstNode raw1 = ast.Nodes[ast.Extra[n.B + 1]];
@@ -5905,7 +6059,7 @@ public static class FuncLowerer
                         }
                     }
                 }
-                if (isNoneGuard && n.C == 1 && CheckSingleNamedArg(ast.Nodes[ast.Extra[n.B + 0]], "value"u8, in names))
+                if (guard == CoreIntrinsicKinds.OptionIsNoneGuard)
                 {
                     int optOp = LowerExprAsOperand(callee.A, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     int optType = mir.Operands[optOp].TypeId;
@@ -5929,6 +6083,8 @@ public static class FuncLowerer
         // Conditional `c ? e1 : e2` in boolean condition context
         if (n.Kind == AstKind.ExprCond)
         {
+            if (fctx.IsClosedGenericReplay) _ = ReplayBranchNatural(condExprId, n.TokIdx, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            else RecordBranchNatural(condExprId, n.TokIdx, TypeIds.Bool, ref fctx, in ta, ref bctx, ref diags);
             int armTrueBlk = fctx.NewBlock();
             int armFalseBlk = fctx.NewBlock();
             LowerCondBranch(n.A, armTrueBlk, armFalseBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope, allowTopLevelIfGuard: false);
@@ -7312,6 +7468,14 @@ public static class FuncLowerer
                     : TypeIds.Error;
             case AstKind.ExprNew:
             {
+                if (fctx.IsClosedGenericReplay)
+                {
+                    if (!RequireGenericBind(exprId, in fctx, in bctx, ref diags, ta.Tokens[n.TokIdx], out GenericBindEntry entry) || entry.Kind == GenericBindKinds.Error)
+                        return TypeIds.Error;
+                    int owner = SubstituteOpenType(entry.OpenOwnerTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, n.TokIdx);
+                    ReplayCallArgDeclarations(entry, owner, n.B, n.C, n.TokIdx, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                    return n.A < 0 ? TypeIds.Error : owner;
+                }
                 int newType = n.A >= 0
                     ? DeclBinder.ResolveTypeNode(n.A, fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false)
                     : TypeIds.Error;
@@ -7362,8 +7526,10 @@ public static class FuncLowerer
                     int sPropGet = FindMethodInType(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0)
                     {
-                        var empty = new Vec<int>();
-                        return DeclBinder.ResolveTypeNode(ast.Funcs[sPropGet].RetTypeNode, empty.AsReadOnlySpan(), empty.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
+                        var subNames = new Vec<int>();
+                        var subVals = new Vec<int>();
+                        if (d == curOwnerDecl && fctx.OwnerTypeId >= 0) BuildOwnerTypeSubst(fctx.OwnerTypeId, in ast, in types, ref subNames, ref subVals);
+                        return DeclBinder.ResolveTypeNode(ast.Funcs[sPropGet].RetTypeNode, subNames.AsReadOnlySpan(), subVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                     }
                 }
                 if (TryResolveUsingStaticValueMember(n.A, n.TokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usKind, out int usOwnerDecl, out int usOwnerTid, out int usFieldIdx, out int usPropGet, out _, out _, out int usBTypeId, out _, out _))
@@ -7406,6 +7572,11 @@ public static class FuncLowerer
                     if (ti.Kind == TypeKinds.Span || ti.Kind == TypeKinds.ReadOnlySpan) return t;
                     if (ti.Kind == TypeKinds.Struct || ti.Kind == TypeKinds.Class)
                     {
+                        if (fctx.IsClosedGenericReplay)
+                        {
+                            if (!RequireGenericBind(exprId, in fctx, in bctx, ref diags, ta.Tokens[n.TokIdx], out GenericBindEntry entry)) return TypeIds.Error;
+                            return SubstituteOpenType(entry.OpenRetTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, n.TokIdx);
+                        }
                         int slMethod = FindUserSliceTwoIntMethod(t, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                         if (slMethod >= 0)
                         {
@@ -7423,7 +7594,7 @@ public static class FuncLowerer
                 }
                 if (ti.Kind == TypeKinds.Struct || ti.Kind == TypeKinds.Class)
                 {
-                    if (TryResolveUserIndexer(t, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, out int elemTid, out _, out _))
+                    if (TryResolveUserIndexer(exprId, t, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, out int elemTid, out _, out _, out _))
                     {
                         return elemTid;
                     }
@@ -7511,7 +7682,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprCall:
             {
-                return InferCallReturnType(in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                return InferCallReturnType(exprId, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             }
             case AstKind.ExprUnary:
             {
@@ -7616,6 +7787,11 @@ public static class FuncLowerer
                 int slot = fctx.BranchFactsFor(exprId, 2);
                 fctx.RecordBranchArm(slot, t1, scopeStart, trueScopeEnd);
                 fctx.RecordBranchArm(slot + 1, t2, scopeStart, falseScopeEnd);
+                if (fctx.IsClosedGenericReplay)
+                {
+                    int recorded = ReplayBranchNatural(exprId, n.TokIdx, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                    return recorded >= 0 ? recorded : TypeIds.Error;
+                }
                 int natural = NaturalConditionalType(t1, n.B, t2, n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                 return natural >= 0 ? natural : TypeIds.Error;
             }
@@ -7669,6 +7845,7 @@ public static class FuncLowerer
     }
 
     private static int InferCallReturnType(
+        int callExprId,
         in AstNode callNode,
         ref FuncLowerCtx fctx,
         in AstArena ast,
@@ -7681,6 +7858,18 @@ public static class FuncLowerer
         AstNode callee = ast.Nodes[callNode.A];
         int argCount = callNode.C;
 
+        if (fctx.IsClosedGenericReplay)
+        {
+            if (!RequireGenericBind(callExprId, in fctx, in bctx, ref diags, ta.Tokens[callNode.TokIdx], out GenericBindEntry entry) || entry.Kind == GenericBindKinds.Error)
+                return TypeIds.Error;
+            if (callee.Kind == AstKind.ExprMember && entry.Kind != GenericBindKinds.PreludeIntrinsic &&
+                (entry.Flags & (GenericBindFlags.IsStaticCall | GenericBindFlags.IsStaticCoreIntrinsic)) == 0)
+                _ = InferExprType(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            int owner = SubstituteOpenType(entry.OpenOwnerTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, callNode.TokIdx);
+            ReplayCallArgDeclarations(entry, owner, callNode.B, argCount, callNode.TokIdx, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            return SubstituteOpenType(entry.OpenRetTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, callNode.TokIdx);
+        }
+
         if (callee.Kind == AstKind.ExprIdent)
         {
             // 1. Visible local functions (method group hides outer scopes)
@@ -7688,7 +7877,7 @@ public static class FuncLowerer
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
                 int lfId = fctx.VisibleLocalFuncs[i];
-                if (ast.Funcs[lfId].NameId == callee.A) lfCands.Push(lfId);
+                if (ast.Funcs[lfId].NameId == callee.A && MatchesLookupArity(ast.Funcs[lfId].TypeParamCount, callee.C)) lfCands.Push(lfId);
             }
             if (lfCands.Count > 0)
             {
@@ -7699,7 +7888,7 @@ public static class FuncLowerer
             // 2. Enclosing type methods (walk innermost outward; any accessible method group hides outer scopes & using static)
             for (int d = fctx.EnclosingOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
-                bool hasAnyByName = HasAccessibleMethodNamed(d, callee.A, ref fctx, in ast, in bctx);
+                bool hasAnyByName = HasAccessibleMethodNamed(d, callee.A, callee.C, ref fctx, in ast, in bctx);
                 if (!hasAnyByName) continue;
 
                 bool isInnermost = d == fctx.EnclosingOwnerDeclId;
@@ -7707,10 +7896,12 @@ public static class FuncLowerer
                 if (!canResolveOnD) return TypeIds.Error;
 
                 var encCands = new Vec<int>();
-                CollectTypeMethodCandidates(d, callee.A, allowInstance: isInnermost && (fctx.ThisLocalId >= 0 || fctx.IsCtor), allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref encCands);
+                CollectTypeMethodCandidates(d, callee.A, allowInstance: fctx.EnclosingMemberIsInstance && (isInnermost || !fctx.InFieldInitializer), allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref encCands);
                 int encOwnerTid = isInnermost ? fctx.OwnerTypeId : -1;
                 int bestEnc = ResolveBestOverload(encCands.AsReadOnlySpan(), encOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int encRetT);
-                return bestEnc >= 0 ? encRetT : TypeIds.Error;
+                if (bestEnc < 0) return TypeIds.Error;
+                bool encIsInst = (ast.Funcs[bestEnc].Flags & DeclFlags.Static) == 0;
+                return encIsInst && (!isInnermost || (fctx.ThisLocalId < 0 && !fctx.IsCtor)) ? TypeIds.Error : encRetT;
             }
 
             // 3. Imported `using static` tiers (inner namespaces outward, then compilation-unit + ConsoleIo + Prelude)
@@ -7761,7 +7952,7 @@ public static class FuncLowerer
                             inner = DeclBinder.ResolveTypeNode(ast.Extra[callee.C], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                         }
                         else inner = InferExprType(ast.Nodes[ast.Extra[callNode.B]].B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                        return types.MakeSomeWrap(inner);
+                        return IsValidPreludeWrapTypeArg(callee.B, inner, in bctx, in types) ? types.MakeSomeWrap(inner) : TypeIds.Error;
                     }
                     if (callee.B == bctx.IdOk)
                     {
@@ -7775,7 +7966,7 @@ public static class FuncLowerer
                                 okInner = DeclBinder.ResolveTypeNode(ast.Extra[callee.C], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                             }
                             else okInner = InferExprType(ast.Nodes[ast.Extra[callNode.B]].B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                            return types.MakeOkWrap(okInner);
+                            return IsValidPreludeWrapTypeArg(callee.B, okInner, in bctx, in types) ? types.MakeOkWrap(okInner) : TypeIds.Error;
                         }
                     }
                     if (callee.B == bctx.IdErr && argCount == 1)
@@ -7787,7 +7978,7 @@ public static class FuncLowerer
                             errInner = DeclBinder.ResolveTypeNode(ast.Extra[callee.C], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                         }
                         else errInner = InferExprType(ast.Nodes[ast.Extra[callNode.B]].B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                        return types.MakeErrWrap(errInner);
+                        return IsValidPreludeWrapTypeArg(callee.B, errInner, in bctx, in types) ? types.MakeErrWrap(errInner) : TypeIds.Error;
                     }
                     if (callee.B == bctx.IdMove && argCount == 1)
                     {
@@ -7835,116 +8026,14 @@ public static class FuncLowerer
             }
 
             int recvT = InferExprType(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            TypeInfo rti = types.Items[recvT];
-            ReadOnlySpan<byte> mName = names.Text(callee.B);
-
-            if (recvT == TypeIds.Str && callee.B == bctx.IdAsUtf8 && argCount == 0)
-            {
-                return types.MakeSpan(TypeIds.U8, isReadOnly: true);
-            }
-            if (recvT == TypeIds.Str && callee.B == bctx.IdLines && argCount == 0)
-            {
-                return TypeIds.Utf8Lines;
-            }
-            if ((rti.Kind == TypeKinds.Span || rti.Kind == TypeKinds.ReadOnlySpan) &&
-                rti.A == TypeIds.U8 && callee.B == bctx.IdLines && argCount == 0)
-            {
-                return TypeIds.Utf8Lines;
-            }
-            if (rti.Kind == TypeKinds.Option)
-            {
-                if (Bytes.Eq(mName, "AsRef"u8)) return types.MakeOptionRef(rti.A);
-                if (Bytes.Eq(mName, "AsMut"u8)) return types.MakeOptionMut(rti.A);
-                if (Bytes.Eq(mName, "Take"u8) || Bytes.Eq(mName, "Replace"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return recvT;
-                }
-                if (Bytes.Eq(mName, "Unwrap"u8) || Bytes.Eq(mName, "UnwrapOr"u8) || Bytes.Eq(mName, "UnwrapMut"u8) ||
-                    Bytes.Eq(mName, "Expect"u8) || Bytes.Eq(mName, "UnwrapOrDefault"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return rti.A;
-                }
-                if (Bytes.Eq(mName, "IsNone"u8))
-                {
-                    if (argCount == 1)
-                    {
-                        AstNode na0 = ast.Nodes[ast.Extra[callNode.B]];
-                        if (CallArgBits.Mode(in na0) == PassMode.Out) PushSpeculativeOutArg(in na0, rti.A, ref fctx);
-                    }
-                    return TypeIds.Bool;
-                }
-            }
-            if (rti.Kind == TypeKinds.OptionMut)
-            {
-                if (Bytes.Eq(mName, "AsRef"u8)) return types.MakeOptionRef(rti.A);
-                if (Bytes.Eq(mName, "Take"u8) || Bytes.Eq(mName, "Replace"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return types.MakeOption(rti.A);
-                }
-                if (Bytes.Eq(mName, "Set"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return TypeIds.Void;
-                }
-            }
-            if (rti.Kind == TypeKinds.Result)
-            {
-                if (Bytes.Eq(mName, "Unwrap"u8) || Bytes.Eq(mName, "UnwrapOr"u8) ||
-                    Bytes.Eq(mName, "Expect"u8) || Bytes.Eq(mName, "UnwrapOrDefault"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return rti.A;
-                }
-                if (Bytes.Eq(mName, "IsErr"u8))
-                {
-                    if (argCount == 2)
-                    {
-                        AstNode ra0 = ast.Nodes[ast.Extra[callNode.B + 0]];
-                        AstNode ra1 = ast.Nodes[ast.Extra[callNode.B + 1]];
-                        if (TryMapTwoNamedArgs(in ra0, in ra1, "ok"u8, "err"u8, in names, out int okIdx, out int errIdx))
-                        {
-                            AstNode okArg = okIdx == 0 ? ra0 : ra1;
-                            AstNode errArg = errIdx == 0 ? ra0 : ra1;
-                            if (CallArgBits.Mode(in okArg) == PassMode.Out) PushSpeculativeOutArg(in okArg, rti.A, ref fctx);
-                            if (CallArgBits.Mode(in errArg) == PassMode.Out) PushSpeculativeOutArg(in errArg, types.MakeErrWrap(rti.B), ref fctx);
-                        }
-                    }
-                    return TypeIds.Bool;
-                }
-            }
-            if (rti.Kind == TypeKinds.Vec)
-            {
-                if (Bytes.Eq(mName, "Pop"u8)) return types.MakeOption(rti.A);
-                if (Bytes.Eq(mName, "Slice"u8) || Bytes.Eq(mName, "AsSpan"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return types.MakeSpan(rti.A, isReadOnly: false);
-                }
-                if (Bytes.Eq(mName, "ReadOnlySlice"u8) || Bytes.Eq(mName, "AsReadOnlySpan"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return types.MakeSpan(rti.A, isReadOnly: true);
-                }
-                if (Bytes.Eq(mName, "Push"u8) || Bytes.Eq(mName, "Add"u8) || Bytes.Eq(mName, "Clear"u8) ||
-                    Bytes.Eq(mName, "Truncate"u8) || Bytes.Eq(mName, "Reserve"u8) || Bytes.Eq(mName, "Extend"u8) ||
-                    Bytes.Eq(mName, "Resize"u8))
-                {
-                    InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    return TypeIds.Void;
-                }
-            }
-            if ((rti.Kind == TypeKinds.Span || rti.Kind == TypeKinds.ReadOnlySpan) && Bytes.Eq(mName, "Slice"u8) && (argCount == 1 || argCount == 2))
-            {
-                InferArgumentDeclarations(callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                return recvT;
-            }
-            int bestMethod = ResolveMemberMethodCall(in callee, callNode.TokIdx, recvT, callNode.B, argCount, true, false,
-                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool isExtension, out bool amb, out int retT);
-            if (amb && !isExtension) return TypeIds.Error;
-            if (bestMethod >= 0) return retT;
+            if (MatchCoreInstance(in callee, recvT, false, callNode.B, argCount,
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int coreRet) != 0) return coreRet;
+            if (TryMatchCoreGuardCall(in callee, recvT, false, callNode.B, argCount,
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) != 0) return TypeIds.Bool;
+            _ = ResolveMemberMethodCall(in callee, callNode.TokIdx, recvT, callNode.B, argCount, true, false,
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int winner, out int retT, out _);
+            if (winner == OverloadWinnerKinds.User || winner == OverloadWinnerKinds.SyntheticCoreExt) return retT;
+            if (winner == OverloadWinnerKinds.Ambiguous) return TypeIds.Error;
         }
         return TypeIds.Void;
     }
@@ -7980,6 +8069,7 @@ public static class FuncLowerer
     // declares are in scope in the index arguments, and one argument's are in
     // scope in the next (C# scope, N110).
     private static bool TryResolveUserIndexer(
+        int idxExprId,
         int ownerTypeId,
         in AstNode idxNode,
         ref FuncLowerCtx fctx,
@@ -7993,14 +8083,46 @@ public static class FuncLowerer
         out int setterDeclId,
         out int elemTypeId,
         out bool isFromEndImplicit,
-        out bool isAmbiguous)
+        out bool isAmbiguous,
+        out int lenGetterId)
     {
         bool atRoot = fctx.InferDepth == 0;
+        lenGetterId = -1;
+        if (fctx.IsClosedGenericReplay && (types.Items[ownerTypeId].Kind == TypeKinds.Class || types.Items[ownerTypeId].Kind == TypeKinds.Struct))
+        {
+            getterDeclId = -1;
+            setterDeclId = -1;
+            elemTypeId = TypeIds.Error;
+            isFromEndImplicit = false;
+            isAmbiguous = false;
+            if (!RequireGenericBind(idxExprId, in fctx, in bctx, ref diags, ta.Tokens[idxNode.TokIdx], out GenericBindEntry entry) || entry.Kind != GenericBindKinds.Indexer)
+                return false;
+            getterDeclId = entry.TargetA;
+            setterDeclId = entry.TargetB;
+            isFromEndImplicit = (entry.Flags & GenericBindFlags.IndexerFromEnd) != 0;
+            lenGetterId = entry.ImplicitLenMemberId;
+            if (!atRoot)
+            {
+                if (isFromEndImplicit) InferOperandDeclarations(idxNode.D, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                else InferArgumentDeclarations(idxNode.B, idxNode.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            }
+            elemTypeId = SubstituteOpenType(entry.OpenRetTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, idxNode.TokIdx);
+            return true;
+        }
         fctx.InferDepth += 1;
         if (atRoot) _ = InferExprType(idxNode.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         bool found = TryResolveUserIndexerCore(ownerTypeId, in idxNode, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
             out getterDeclId, out setterDeclId, out elemTypeId, out isFromEndImplicit, out isAmbiguous);
         fctx.LeaveSpeculativeInfer();
+        if (found && isFromEndImplicit)
+            _ = HasUserIntLengthOrCount(ownerTypeId, ref fctx, in ast, in ta, in names, ref bctx, ref types, out lenGetterId);
+        if (found && atRoot)
+        {
+            int flags = isFromEndImplicit ? GenericBindFlags.IndexerFromEnd : 0;
+            var entry = new GenericBindEntry(GenericBindKinds.Indexer, getterDeclId, setterDeclId, lenGetterId,
+                ownerTypeId, elemTypeId, 0, 0, flags);
+            RecordGenericBind(idxExprId, entry, ref fctx, ref bctx, ref diags, ta.Tokens[idxNode.TokIdx]);
+        }
         return found;
     }
 
@@ -8112,13 +8234,15 @@ public static class FuncLowerer
             var candPTypes = new Vec<int>(stride);
             var candPModes = new Vec<int>(stride);
             var candPTypeNodes = new Vec<int>(stride);
+            var unusedMArgs = new Vec<int>();
 
             bool okCand;
             int candRetT;
             bool candUsesDef;
             if (fromEndSyntax)
             {
-                okCand = TryEvaluateFromEndIndexerCandidate(repId, exclTrailing, ownerTypeId, in ast, in ta, in names, ref bctx, ref types, ref diags, ref candPTypes, ref candPModes, ref candPTypeNodes, out candRetT, out candUsesDef);
+                candUsesDef = false;
+                okCand = TryEvaluateFromEndIndexerCandidate(repId, exclTrailing, ownerTypeId, in ast, in ta, in names, ref bctx, ref types, ref diags, ref candPTypes, ref candPModes, ref candPTypeNodes, out candRetT);
             }
             else
             {
@@ -8143,6 +8267,7 @@ public static class FuncLowerer
                     ref candPTypeNodes,
                     out candRetT,
                     out candUsesDef,
+                    ref unusedMArgs,
                     exclTrailing);
             }
 
@@ -8223,6 +8348,9 @@ public static class FuncLowerer
         return true;
     }
 
+    // Roslyn's IsValidImplicitIndexIndexer (Binder_Expressions.cs): the indexer's ORIGINAL definition has exactly one
+    // by-value parameter declared `int`. `this[T]`, `this[long]`, `this[in int]` and `this[int, int j = 0]` never qualify,
+    // whatever T is bound to. The element type is still the closed return type.
     private static bool TryEvaluateFromEndIndexerCandidate(
         int repFuncDeclId,
         int excludeTrailing,
@@ -8236,47 +8364,61 @@ public static class FuncLowerer
         ref Vec<int> outParamTypes,
         ref Vec<int> outParamModes,
         ref Vec<int> outParamTypeNodes,
-        out int resolvedRetType,
-        out bool usesDefaults)
+        out int resolvedRetType)
     {
         resolvedRetType = TypeIds.I32;
-        usesDefaults = false;
         FuncDecl fd = ast.Funcs[repFuncDeclId];
         int formalCount = fd.ParamCount - excludeTrailing;
-        if (formalCount < 1) return false;
-        for (int p = 1; p < formalCount; p++)
-        {
-            if (ast.Params[fd.ParamStart + p].DefaultExpr < 0) return false;
-            usesDefaults = true;
-        }
-        var tpNames = new Vec<int>();
-        var tpVals = new Vec<int>();
-        BuildOwnerTypeSubst(ownerTypeId, in ast, in types, ref tpNames, ref tpVals);
+        if (formalCount != 1) return false;
 
         ParamDecl p0 = ast.Params[fd.ParamStart];
-        if (p0.Mode != PassMode.ByValue && p0.Mode != PassMode.In) return false;
-        int p0Type = DeclBinder.ResolveTypeNode(p0.TypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-        if (p0.Mode == PassMode.In)
-        {
-            if (p0Type != TypeIds.I32) return false;
-        }
-        else if (p0Type != TypeIds.I32 && !CanImplicitNumericWiden(TypeIds.I32, p0Type))
-        {
-            return false;
-        }
+        if (p0.Mode != PassMode.ByValue) return false;
+        if (!IsDeclaredInt32(p0.TypeNode, ownerTypeId, in ast, in ta, in names, ref bctx, ref types)) return false;
 
         outParamTypes.Push(-1);
         outParamModes.Push((int)PassMode.ByValue);
         outParamTypeNodes.Push(-1);
-        outParamTypes.Push(p0Type);
-        outParamModes.Push((int)p0.Mode);
+        outParamTypes.Push(TypeIds.I32);
+        outParamModes.Push((int)PassMode.ByValue);
         outParamTypeNodes.Push(p0.TypeNode);
 
+        var tpNames = new Vec<int>();
+        var tpVals = new Vec<int>();
+        BuildOwnerTypeSubst(ownerTypeId, in ast, in types, ref tpNames, ref tpVals);
         int elemNode = excludeTrailing > 0
             ? ast.Params[fd.ParamStart + fd.ParamCount - 1].TypeNode
             : fd.RetTypeNode;
         resolvedRetType = DeclBinder.ResolveTypeNode(elemNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
         return true;
+    }
+
+    // True only when the type node is spelled `int` (or an alias of it). Roslyn decides the Countable / Sliceable /
+    // implicit-Index patterns on the member's original, unsubstituted definition, so a type written as an owner type
+    // parameter `T` is never `int`, even in `W<int>`. Each owner type parameter name is bound to the error type so
+    // that it also wins over a same-named alias or type; the speculative resolution reports no diagnostic.
+    private static bool IsDeclaredInt32(
+        int typeNode,
+        int ownerTypeId,
+        in AstArena ast,
+        in TokenArena ta,
+        in Interner names,
+        ref BinderCtx bctx,
+        ref TypeTable types)
+    {
+        var tpNames = new Vec<int>();
+        var tpVals = new Vec<int>();
+        TypeInfo ti = types.Items[ownerTypeId];
+        if (ti.Kind == TypeKinds.Struct || ti.Kind == TypeKinds.Class)
+        {
+            TypeDecl td = ast.Types[ti.A];
+            for (int i = 0; i < td.TypeParamCount; i++)
+            {
+                tpNames.Push(ast.Extra[td.TypeParamStart + i]);
+                tpVals.Push(TypeIds.Error);
+            }
+        }
+        var scratch = new DiagnosticBag(0);
+        return DeclBinder.ResolveTypeNode(typeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true) == TypeIds.I32;
     }
 
     private static bool IsSameOrNestedInsideType(int innerDeclId, int outerDeclId, in AstArena ast)
@@ -8288,7 +8430,9 @@ public static class FuncLowerer
         return false;
     }
 
-    private static bool HasAccessibleMethodNamed(int declId, int nameId, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
+    private static bool MatchesLookupArity(int declTypeParamCount, int explicitTaCount) => explicitTaCount == 0 || declTypeParamCount == explicitTaCount;
+
+    private static bool HasAccessibleMethodNamed(int declId, int nameId, int explicitTaCount, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
     {
         if (declId < 0 || nameId < 0) return false;
         TypeDecl td = ast.Types[declId];
@@ -8296,7 +8440,7 @@ public static class FuncLowerer
         {
             int fId = td.FuncStart + m;
             FuncDecl fd = ast.Funcs[fId];
-            if ((fd.Flags & DeclFlags.IsCtor) != 0 || fd.NameId != nameId) continue;
+            if ((fd.Flags & DeclFlags.IsCtor) != 0 || fd.NameId != nameId || !MatchesLookupArity(fd.TypeParamCount, explicitTaCount)) continue;
             if (IsAccessibleFuncFromCaller(fId, ref fctx, in ast, in bctx)) return true;
         }
         return false;
@@ -9160,7 +9304,30 @@ public static class FuncLowerer
         out int bestOwnerTypeId,
         out bool isAmbiguous,
         out int resolvedRetTypeId)
+        => TryResolveUsingStaticMethodCall(calleeNameId, explicitTaStart, explicitTaCount, callArgStart, callArgCount, tokIdx,
+            ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bestFuncDeclOrIntrinsic, out bestOwnerTypeId, out isAmbiguous, out resolvedRetTypeId, out _);
+
+    private static bool TryResolveUsingStaticMethodCall(
+        int calleeNameId,
+        int explicitTaStart,
+        int explicitTaCount,
+        int callArgStart,
+        int callArgCount,
+        int tokIdx,
+        ref FuncLowerCtx fctx,
+        in AstArena ast,
+        in TokenArena ta,
+        in Interner names,
+        ref BinderCtx bctx,
+        ref TypeTable types,
+        ref DiagnosticBag diags,
+        out int bestFuncDeclOrIntrinsic,
+        out int bestOwnerTypeId,
+        out bool isAmbiguous,
+        out int resolvedRetTypeId,
+        out Vec<int> winningMethodTypeArgs)
     {
+        winningMethodTypeArgs = new Vec<int>();
         bestFuncDeclOrIntrinsic = -1;
         bestOwnerTypeId = -1;
         isAmbiguous = false;
@@ -9169,10 +9336,7 @@ public static class FuncLowerer
         GetActiveUsingSlice(-1, tokIdx, in fctx, in ast, in ta, out int callerUnit, out int curNs, out _, out int uStart, out int uCount);
         if (callerUnit != UnitKinds.App) return false;
 
-        int savedBest = -1;
-        int savedOwnerTid = -1;
-        int savedRetT = TypeIds.Void;
-        var savedOutTypes = new Vec<int>();
+        var inferredOutTypes = new Vec<int>();
         var exprs = new Vec<int>();
         var argTypes = new Vec<int>();
         var modes = new Vec<int>();
@@ -9180,6 +9344,8 @@ public static class FuncLowerer
         bool seenPrelude = false;
         bool factsReady = false;
         bool preludeName = IsOverloadablePreludeName(calleeNameId, in bctx);
+        bool preludeArityMatch = explicitTaCount == 0 || (explicitTaCount == 1 &&
+            (calleeNameId == bctx.IdSome || calleeNameId == bctx.IdOk || calleeNameId == bctx.IdErr || calleeNameId == bctx.IdMove));
         int step = 0;
         while (DeclBinder.TryStepEnclosingNamespace(curNs, ref step, in ast, in names, out int nsCursor))
         {
@@ -9245,45 +9411,31 @@ public static class FuncLowerer
                 }
             }
 
-            bool includePrelude = preludeName && (tierHasPrelude || (nsCursor == -1 && !seenPrelude));
+            bool includePrelude = preludeName && preludeArityMatch && (tierHasPrelude || (nsCursor == -1 && !seenPrelude));
             if (tierHasPrelude) seenPrelude = true;
-            if (tierCands.Count == 0 && !includePrelude) continue;
+            bool tierHasArityMatch = false;
+            for (int c = 0; c < tierCands.Count; c++)
+            {
+                if (MatchesLookupArity(ast.Funcs[tierCands[c]].TypeParamCount, explicitTaCount)) { tierHasArityMatch = true; break; }
+            }
+            if (!tierHasArityMatch && !includePrelude) continue;
             if (!factsReady)
             {
                 fctx.InferDepth += 1;
-                InferCallArgFacts(callArgStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out exprs, out argTypes, out modes);
+                InferCallArgFacts(callArgStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, ref exprs, ref argTypes, ref modes);
                 factsReady = true;
             }
-            int varMark = fctx.Vars.Count;
-            int diagMark = diags.Items.Count;
-            int best = ResolveBestOverloadWithPrecomputedArgs(tierCands.AsReadOnlySpan(), tierOwnerTids.AsReadOnlySpan(), -1, -1,
+            bestFuncDeclOrIntrinsic = ResolveBestOverloadWithPrecomputedArgs(tierCands.AsReadOnlySpan(), tierOwnerTids.AsReadOnlySpan(), -1, -1,
                 explicitTaStart, explicitTaCount, callArgStart, exprs.AsReadOnlySpan(), argTypes.AsReadOnlySpan(), modes.AsReadOnlySpan(),
-                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out int retType, out int ownerType,
-                out bool anyApplicableHasTypeParam, out Vec<int> outTypes, includePrelude, calleeNameId);
-            if (savedBest != -1)
-            {
-                fctx.Vars.Truncate(varMark);
-                diags.Items.Truncate(diagMark);
-                isAmbiguous = anyApplicableHasTypeParam && (isAmbiguous || (best != -1 && (best != savedBest || ownerType != savedOwnerTid)));
-                if (isAmbiguous) break;
-                continue;
-            }
-            if (isAmbiguous) break;
-            if (best == -1) continue;
-            savedBest = best;
-            savedOwnerTid = ownerType;
-            savedRetT = retType;
-            savedOutTypes = outTypes;
-            if (fctx.TpNames.Count == 0 || nsCursor == -1) break;
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int winnerKind, out resolvedRetTypeId, out bestOwnerTypeId,
+                out winningMethodTypeArgs, ref inferredOutTypes, includePrelude, calleeNameId);
+            isAmbiguous = winnerKind == OverloadWinnerKinds.Ambiguous;
+            break;
         }
 
-        if (factsReady) fctx.LeaveSpeculativeInfer();
-        if (isAmbiguous) return true;
-        if (savedBest == -1) return false;
-        bestFuncDeclOrIntrinsic = savedBest;
-        bestOwnerTypeId = savedOwnerTid;
-        resolvedRetTypeId = savedRetT;
-        BindInferredOutArgs(callArgStart, callArgCount, savedOutTypes.AsReadOnlySpan(), ref fctx, in ast);
+        if (!factsReady) return false;
+        fctx.LeaveSpeculativeInfer();
+        if (bestFuncDeclOrIntrinsic != -1) BindInferredOutArgs(callArgStart, callArgCount, inferredOutTypes.AsReadOnlySpan(), ref fctx, in ast);
         return true;
     }
 
@@ -9352,6 +9504,19 @@ public static class FuncLowerer
     // Best common type is one of the typed arm expressions, not an invented
     // Option/Result lift or the enclosing assignment's target. Compare each
     // viable candidate against the others by standard implicit conversion.
+    private static void RecordBranchNatural(int exprId, int tokIdx, int natural, ref FuncLowerCtx fctx, in TokenArena ta, ref BinderCtx bctx, ref DiagnosticBag diags)
+    {
+        RecordGenericBind(exprId, SimpleGenericBind(GenericBindKinds.BranchNatural, -1, -1, natural == TypeIds.Error ? -1 : natural, 0),
+            ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+    }
+
+    private static int ReplayBranchNatural(int exprId, int tokIdx, in FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
+        in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        if (!RequireGenericBind(exprId, in fctx, in bctx, ref diags, ta.Tokens[tokIdx], out GenericBindEntry entry)) return -1;
+        return SubstituteOpenType(entry.OpenRetTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+    }
+
     private static int InferSwitchNaturalType(int exprId, in AstNode n, ref FuncLowerCtx fctx, in AstArena ast,
         in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
     {
@@ -9373,6 +9538,11 @@ public static class FuncLowerer
             bool seen = false;
             for (int j = 0; j < candidates.Count; j++) if (candidates[j] == at) seen = true;
             if (!seen) candidates.Push(at);
+        }
+        if (fctx.IsClosedGenericReplay)
+        {
+            fctx.LeaveSpeculativeInfer();
+            return ReplayBranchNatural(exprId, n.TokIdx, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         }
         int best = -1;
         bool ambiguous = false;
@@ -9579,6 +9749,8 @@ public static class FuncLowerer
     }
 
 
+    // Roslyn's HasValidLengthOrCountGetter (Binder_Expressions.cs): a non-static property whose getter's ORIGINAL
+    // definition returns `int` by value. A getter declared `T` never qualifies, even in `W<int>`.
     private static bool HasUserIntLengthOrCount(
         int ownerTypeId,
         ref FuncLowerCtx fctx,
@@ -9587,47 +9759,23 @@ public static class FuncLowerer
         in Interner names,
         ref BinderCtx bctx,
         ref TypeTable types,
-        ref DiagnosticBag diags,
-        out int getterFuncDeclId,
-        out int fieldIdx)
+        out int getterFuncDeclId)
     {
         getterFuncDeclId = -1;
-        fieldIdx = -1;
         TypeInfo ti = types.Items[ownerTypeId];
         if (ti.Kind != TypeKinds.Struct && ti.Kind != TypeKinds.Class) return false;
 
-        var subNames = new Vec<int>();
-        var subVals = new Vec<int>();
-        BuildOwnerTypeSubst(ownerTypeId, in ast, in types, ref subNames, ref subVals);
-
-        // Prefer `Length`, then `Count`
+        // C# Countable pattern: prefer accessible instance `int Length` property, then `int Count` property (never a field).
         for (int pass = 0; pass < 2; pass++)
         {
             int propGetId = pass == 0 ? bctx.IdGetLength : bctx.IdGetCount;
-            int fldNameId = pass == 0 ? bctx.IdLength : bctx.IdCount;
-
             int gId = FindMethodInType(ti.A, propGetId, 0, isStatic: false, in ast);
-            if (gId >= 0 && IsAccessibleFuncFromCaller(gId, ref fctx, in ast, in bctx))
+            if (gId >= 0 && IsAccessibleFuncFromCaller(gId, ref fctx, in ast, in bctx) &&
+                (ast.Funcs[gId].Flags & DeclFlags.ReturnsByRef) == 0 &&
+                IsDeclaredInt32(ast.Funcs[gId].RetTypeNode, ownerTypeId, in ast, in ta, in names, ref bctx, ref types))
             {
-                int retT = DeclBinder.ResolveTypeNode(ast.Funcs[gId].RetTypeNode, subNames.AsReadOnlySpan(), subVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                if (retT == TypeIds.I32)
-                {
-                    getterFuncDeclId = gId;
-                    return true;
-                }
-            }
-
-            int fIdx = FindInstanceFieldIndex(ownerTypeId, fldNameId, in types);
-            if (fIdx >= 0 && types.Fields[ti.FieldStart + fIdx].TypeId == TypeIds.I32)
-            {
-                int fFlags = types.Fields[ti.FieldStart + fIdx].Flags;
-                int callerOwner = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
-                bool sameType = IsSameOrNestedInsideType(callerOwner, ti.A, in ast);
-                if (sameType || (fFlags & (DeclFlags.Public | DeclFlags.Internal)) != 0)
-                {
-                    fieldIdx = fIdx;
-                    return true;
-                }
+                getterFuncDeclId = gId;
+                return true;
             }
         }
         return false;
@@ -9636,6 +9784,7 @@ public static class FuncLowerer
     private static int LowerUserLengthOrCountOnce(
         int recvPlaceId,
         int ownerTypeId,
+        int getterId,
         ref int cachedTotalOp,
         int tokIdx,
         ref FuncLowerCtx fctx,
@@ -9648,35 +9797,18 @@ public static class FuncLowerer
         ref DiagnosticBag diags)
     {
         if (cachedTotalOp >= 0) return cachedTotalOp;
-        if (!HasUserIntLengthOrCount(ownerTypeId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int getterId, out int fieldIdx))
+        if (getterId < 0)
         {
-            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Implicit Index ('^') / Range ('..') requires an accessible 'int Length' or 'int Count' member."u8);
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Implicit Index ('^') / Range ('..') requires an accessible 'int Length' or 'int Count' property."u8);
             cachedTotalOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.I32, tokIdx));
             return cachedTotalOp;
         }
-        if (getterId >= 0)
-        {
-            var emptyM = new Vec<int>();
-            int gInst = DeclBinder.EnsureFuncInstance(getterId, ownerTypeId, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-            int callRecvPl = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode == PassMode.ThisMut
-                ? ReserveReceiverPlace(recvPlaceId, ownerTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir)
-                : recvPlaceId;
-            cachedTotalOp = EmitZeroArgInstanceCall(gInst, callRecvPl, ownerTypeId, tokIdx, ref fctx, in types, ref mir);
-            return cachedTotalOp;
-        }
-        TypeInfo ti = types.Items[ownerTypeId];
-        MirPlace basePl = mir.Places[recvPlaceId];
-        var projs = new Vec<MirProj>(basePl.ProjCount + 1);
-        for (int i = 0; i < basePl.ProjCount; i++) projs.Push(mir.Projs[basePl.ProjStart + i]);
-        int pFlags = ti.Kind == TypeKinds.Class ? 1 : 0;
-        if ((types.Fields[ti.FieldStart + fieldIdx].Flags & DeclFlags.Readonly) != 0) pFlags |= 2;
-        projs.Push(new MirProj(MirProjKinds.Field, fieldIdx, TypeIds.I32, -1, pFlags));
-        int fldPl = mir.AddPlace(basePl.LocalId, projs.AsReadOnlySpan(), TypeIds.I32);
-        int totTmp = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
-        int totPl = mir.AddPlaceLocal(totTmp, TypeIds.I32);
-        int fldOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, fldPl, 0, TypeIds.I32, tokIdx));
-        fctx.Emit(new MirInst(MirOp.AssignUse, totPl, -1, 0, TypeIds.I32, fldOp, 0, 0, 0, tokIdx));
-        cachedTotalOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, totPl, 0, TypeIds.I32, tokIdx));
+        var emptyM = new Vec<int>();
+        int gInst = DeclBinder.EnsureFuncInstance(getterId, ownerTypeId, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        int callRecvPl = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode == PassMode.ThisMut
+            ? ReserveReceiverPlace(recvPlaceId, ownerTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir)
+            : recvPlaceId;
+        cachedTotalOp = EmitZeroArgInstanceCall(gInst, callRecvPl, ownerTypeId, tokIdx, ref fctx, in types, ref mir);
         return cachedTotalOp;
     }
 
@@ -9685,6 +9817,7 @@ public static class FuncLowerer
         int expectedIdxTypeId,
         int recvPlaceId,
         int ownerTypeId,
+        int getterId,
         ref int cachedTotalOp,
         int tokIdx,
         ref FuncLowerCtx fctx,
@@ -9700,7 +9833,7 @@ public static class FuncLowerer
         if (idxNode.Kind == AstKind.ExprFromEnd)
         {
             int offOp = LowerExprAsOperand(idxNode.A, TypeIds.I32, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            int totOp = LowerUserLengthOrCountOnce(recvPlaceId, ownerTypeId, ref cachedTotalOp, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int totOp = LowerUserLengthOrCountOnce(recvPlaceId, ownerTypeId, getterId, ref cachedTotalOp, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int subTmp = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
             int subPl = mir.AddPlaceLocal(subTmp, TypeIds.I32);
             fctx.Emit(new MirInst(MirOp.AssignBin, subPl, -1, 0, TypeIds.I32, (int)MirBinOp.Sub, totOp, offOp, 0, tokIdx));
@@ -9710,6 +9843,8 @@ public static class FuncLowerer
         return LowerExprAsOperand(idxExprId, expectedIdxTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
     }
 
+    // Roslyn's MethodHasValidSliceSignature (Binder_Expressions.cs): the ORIGINAL definition returns a non-void
+    // type and has exactly two by-value parameters declared `int`. `Slice(T, int)` never qualifies, even in `V<int>`.
     private static int FindUserSliceTwoIntMethod(
         int ownerTypeId,
         ref FuncLowerCtx fctx,
@@ -9739,11 +9874,12 @@ public static class FuncLowerer
             {
                 ParamDecl p0 = ast.Params[fd.ParamStart];
                 ParamDecl p1 = ast.Params[fd.ParamStart + 1];
-                if (p0.Mode == PassMode.ByValue && p1.Mode == PassMode.ByValue)
+                if (p0.Mode == PassMode.ByValue && p1.Mode == PassMode.ByValue &&
+                    IsDeclaredInt32(p0.TypeNode, ownerTypeId, in ast, in ta, in names, ref bctx, ref types) &&
+                    IsDeclaredInt32(p1.TypeNode, ownerTypeId, in ast, in ta, in names, ref bctx, ref types))
                 {
-                    int t0 = DeclBinder.ResolveTypeNode(p0.TypeNode, subNames.AsReadOnlySpan(), subVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                    int t1 = DeclBinder.ResolveTypeNode(p1.TypeNode, subNames.AsReadOnlySpan(), subVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                    if (t0 == TypeIds.I32 && t1 == TypeIds.I32)
+                    int retT = DeclBinder.ResolveTypeNode(fd.RetTypeNode, subNames.AsReadOnlySpan(), subVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
+                    if (retT != TypeIds.Void && retT != TypeIds.Error)
                     {
                         return fId;
                     }
@@ -9778,7 +9914,8 @@ public static class FuncLowerer
     {
         FuncDecl callee = ast.Funcs[calleeFuncDeclId];
         if ((callee.Flags & DeclFlags.IsLocalFunc) != 0 || callee.OwnerDeclId < 0) return true;
-        int callerOwner = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+        // A local function has no owner of its own: its caller type is the enclosing method's type (as in IsAccessibleFieldFromCaller).
+        int callerOwner = fctx.EnclosingOwnerDeclId >= 0 ? fctx.EnclosingOwnerDeclId : ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
         if (IsSameOrNestedInsideType(callerOwner, callee.OwnerDeclId, in ast)) return true;
 
         bool isExplicitPublicOrInternal = (callee.Flags & (DeclFlags.Public | DeclFlags.Internal)) != 0;
@@ -10164,7 +10301,7 @@ public static class FuncLowerer
                 // User indexer (`this[...]`, overloaded, multi-param, named-arg, and `x[^k]`)
                 if (tti.Kind == TypeKinds.Struct || tti.Kind == TypeKinds.Class)
                 {
-                    if (TryResolveUserIndexer(targetType, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxMethod, out _, out int elemTid, out bool isFromEnd, out bool idxAmb))
+                    if (TryResolveUserIndexer(exprId, targetType, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxMethod, out _, out int elemTid, out bool isFromEnd, out bool idxAmb, out int lenGetId))
                     {
                         if (idxMethod < 0)
                         {
@@ -10179,7 +10316,7 @@ public static class FuncLowerer
                         PassMode recvMode = mir.ParamSigs[idxInst.ParamSigStart].Mode;
                         bool mutRecv = recvMode == PassMode.ThisMut;
                         bool lenNeedsMut = false;
-                        if (isFromEnd && HasUserIntLengthOrCount(targetType, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int lenGetId, out _) && lenGetId >= 0)
+                        if (isFromEnd && lenGetId >= 0)
                         {
                             lenNeedsMut = DeclBinder.GetReceiverPassMode(ast.Funcs[lenGetId], targetType, in ast, in types, bctx.IdDispose) == PassMode.ThisMut;
                         }
@@ -10203,7 +10340,7 @@ public static class FuncLowerer
                         {
                             int cachedTotOp = -1;
                             MirParamSig p0Sig = mir.ParamSigs[idxInst.ParamSigStart + 1];
-                            int idxOp = LowerUserIndexOrFromEndAsOperand(n.D, p0Sig.TypeId, recvPl, targetType, ref cachedTotOp, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                            int idxOp = LowerUserIndexOrFromEndAsOperand(n.D, p0Sig.TypeId, recvPl, targetType, lenGetId, ref cachedTotOp, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                             if (p0Sig.Mode == PassMode.In)
                             {
                                 int inTmp = fctx.NewTemp(p0Sig.TypeId, tokIdx, ref mir);
@@ -10268,7 +10405,7 @@ public static class FuncLowerer
 
             case AstKind.ExprCall:
             {
-                int refLid = TryLowerRefReturningCall(in n, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int elemType);
+                int refLid = TryLowerRefReturningCall(exprId, in n, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int elemType);
                 if (refLid >= 0)
                 {
                     var deref = new Vec<MirProj>(1);
@@ -10380,8 +10517,8 @@ public static class FuncLowerer
             int receiverType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             TypeInfo receiver = types.Items[receiverType];
             bool referenceIndex = receiver.Kind == TypeKinds.Span || receiver.Kind == TypeKinds.ReadOnlySpan || receiver.Kind == TypeKinds.Vec;
-            if (!referenceIndex && TryResolveUserIndexer(receiverType, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
-                out int getter, out _, out _, out _, out _) && getter >= 0)
+            if (!referenceIndex && TryResolveUserIndexer(exprId, receiverType, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
+                out int getter, out _, out _, out _, out _, out _) && getter >= 0)
             {
                 referenceIndex = (ast.Funcs[getter].Flags & DeclFlags.ReturnsByRef) != 0;
             }
@@ -10457,7 +10594,7 @@ public static class FuncLowerer
         }
         if (n.Kind == AstKind.ExprCall)
         {
-            int refLid = TryLowerRefReturningCall(in n, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int elemType);
+            int refLid = TryLowerRefReturningCall(exprId, in n, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int elemType);
             if (refLid >= 0)
             {
                 if (isMut && (fctx.Locals[refLid].Flags & MirLocalFlags.IsRefMut) == 0)
@@ -10477,6 +10614,7 @@ public static class FuncLowerer
     }
 
     private static int TryLowerRefReturningCall(
+        int callExprId,
         in AstNode callNode,
         bool isTwoPhase,
         ref FuncLowerCtx fctx,
@@ -10494,45 +10632,68 @@ public static class FuncLowerer
         int argCount = callNode.C;
         AstNode callee = ast.Nodes[callNode.A];
 
+        if (fctx.IsClosedGenericReplay)
+        {
+            if (!TryGetGenericBind(callExprId, in fctx, in bctx, out GenericBindEntry entry) || (entry.Flags & GenericBindFlags.IsRefCall) == 0) return -1;
+            int owner = SubstituteOpenType(entry.OpenOwnerTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            var args = SubstituteOpenMethodArgs(entry, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+            if (entry.Kind == GenericBindKinds.CoreIntrinsic && entry.TargetA == CoreIntrinsicKinds.OptionUnwrapMutRef)
+                return EmitOptionUnwrapMutRef(callee.A, owner, types.Items[owner].A, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out targetTypeId);
+            if (entry.Kind == GenericBindKinds.ExtensionCall)
+                return EmitResolvedRefExtensionCallWithTypeArgs(entry.TargetA, callee.A, owner, args.AsReadOnlySpan(), callNode.B, argCount, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+            if (entry.Kind == GenericBindKinds.UserCall)
+            {
+                int place = LowerBoundCallReceiver(entry, in callee, owner, argCount, isTwoPhase, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool twoPhase);
+                return EmitResolvedRefUserCallWithTypeArgs(entry.TargetA, owner, place, args.AsReadOnlySpan(), callNode.B, argCount, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, twoPhase, out targetTypeId);
+            }
+            return -1;
+        }
+
         if (callee.Kind == AstKind.ExprIdent)
         {
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
                 int lfId = fctx.VisibleLocalFuncs[i];
-                if (ast.Funcs[lfId].NameId == callee.A) lfCands.Push(lfId);
+                if (ast.Funcs[lfId].NameId == callee.A && MatchesLookupArity(ast.Funcs[lfId].TypeParamCount, callee.C)) lfCands.Push(lfId);
             }
             if (lfCands.Count > 0)
             {
-                int bestLf = ResolveBestOverload(lfCands.AsReadOnlySpan(), -1, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _);
+                int bestLf = ResolveBestOverload(lfCands.AsReadOnlySpan(), -1, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int localRet, out Vec<int> localArgs);
                 if (bestLf >= 0 && (ast.Funcs[bestLf].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
-                    return EmitResolvedRefUserCall(bestLf, -1, -1, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestLf, -1, localRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsLocalFunc | GenericBindFlags.IsRefCall),
+                        localArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    return EmitResolvedRefUserCallWithTypeArgs(bestLf, -1, -1, localArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
                 }
                 return -1;
             }
 
             for (int d = fctx.EnclosingOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
-                if (!HasAccessibleMethodNamed(d, callee.A, ref fctx, in ast, in bctx)) continue;
+                if (!HasAccessibleMethodNamed(d, callee.A, callee.C, ref fctx, in ast, in bctx)) continue;
 
                 bool isInnermost = d == fctx.EnclosingOwnerDeclId;
                 bool canResolveOnD = isInnermost ? (fctx.OwnerTypeId >= 0 || ast.Types[d].TypeParamCount == 0) : (ast.Types[d].TypeParamCount == 0);
                 if (!canResolveOnD) return -1;
 
                 var encCands = new Vec<int>();
-                CollectTypeMethodCandidates(d, callee.A, allowInstance: isInnermost && fctx.ThisLocalId >= 0, allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref encCands);
+                CollectTypeMethodCandidates(d, callee.A, allowInstance: fctx.EnclosingMemberIsInstance && (isInnermost || !fctx.InFieldInitializer), allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref encCands);
                 int encOwnerTid = isInnermost ? fctx.OwnerTypeId : -1;
-                int mId = ResolveBestOverload(encCands.AsReadOnlySpan(), encOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _);
+                int mId = ResolveBestOverload(encCands.AsReadOnlySpan(), encOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int enclosingRet, out Vec<int> enclosingArgs);
                 if (mId >= 0 && (ast.Funcs[mId].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
                     bool isInst = (ast.Funcs[mId].Flags & DeclFlags.Static) == 0;
+                    if (isInst && (!isInnermost || fctx.ThisLocalId < 0 || fctx.IsCtor)) return -1;
                     int recvPl = -1;
-                    int ownerTid = -1;
+                    int ownerTid = isInst ? fctx.OwnerTypeId : (isInnermost && ast.Types[d].TypeParamCount > 0 ? encOwnerTid : -1);
                     bool useTwoPhase = false;
                     if (isInst)
                     {
-                        ownerTid = fctx.OwnerTypeId;
                         PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[mId], ownerTid, in ast, in types, bctx.IdDispose);
                         recvPl = mir.AddPlaceLocal(fctx.ThisLocalId, ownerTid);
                         useTwoPhase = recvMode == PassMode.ThisMut && (argCount > 0 || isTwoPhase);
@@ -10541,37 +10702,33 @@ public static class FuncLowerer
                             recvPl = ReserveReceiverPlace(recvPl, ownerTid, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, ref mir);
                         }
                     }
-                    return EmitResolvedRefUserCall(mId, ownerTid, recvPl, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, mId, ownerTid, enclosingRet, (isInst ? GenericBindFlags.IsUserCallOnEnclosing : GenericBindFlags.IsStaticCall) | GenericBindFlags.IsRefCall),
+                        enclosingArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    return EmitResolvedRefUserCallWithTypeArgs(mId, ownerTid, recvPl, enclosingArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
                 }
                 return -1;
             }
-            if (TryResolveUsingStaticMethodCall(callee.A, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int usRefId, out int usRefOwnerTid, out bool usRefAmb, out _) &&
+            if (TryResolveUsingStaticMethodCall(callee.A, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int usRefId, out int usRefOwnerTid, out bool usRefAmb, out int usingStaticRet, out Vec<int> usingStaticArgs) &&
                 !usRefAmb && usRefId >= 0 && (ast.Funcs[usRefId].Flags & DeclFlags.ReturnsByRef) != 0)
             {
-                return EmitResolvedRefUserCall(usRefId, usRefOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, usRefId, usRefOwnerTid, usingStaticRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsRefCall),
+                    usingStaticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                return EmitResolvedRefUserCallWithTypeArgs(usRefId, usRefOwnerTid, -1, usingStaticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
             }
             return -1;
         }
 
         if (callee.Kind == AstKind.ExprMember)
         {
-            if (argCount == 0 && Bytes.Eq(names.Text(callee.B), "UnwrapMut"u8))
+            if (callee.D == 0 && argCount == 0 && Bytes.Eq(names.Text(callee.B), "UnwrapMut"u8))
             {
                 int recvT = InferExprType(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                 TypeInfo rti = types.Items[recvT];
                 if (rti.Kind == TypeKinds.Option)
                 {
-                    if (types.IsLinear(rti.A, in ast))
-                    {
-                        diags.ReportTok(VibCodes.LinearViolation, ta.Tokens[tokIdx], "Option.UnwrapMut() is banned on linear resources."u8);
-                    }
-                    int optPl = LowerPlaceOrTemp(callee.A, recvT, isMut: true, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-                    targetTypeId = rti.A;
-                    int refTmp = fctx.NewTempRef(targetTypeId, isMut: true, tokIdx);
-                    var plOne = new Vec<int>(1);
-                    plOne.Push(optPl);
-                    fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1 | (isTwoPhase ? 2 : 0), targetTypeId, (int)MirIntrinsic.OptionUnwrapMut, 0, 0, mir.PushIdList(plOne.AsReadOnlySpan()) | (1 << 20), tokIdx));
-                    return refTmp;
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.CoreIntrinsic, CoreIntrinsicKinds.OptionUnwrapMutRef,
+                        recvT, rti.A, GenericBindFlags.IsRefCall), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    return EmitOptionUnwrapMutRef(callee.A, recvT, rti.A, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out targetTypeId);
                 }
             }
 
@@ -10581,31 +10738,73 @@ public static class FuncLowerer
                 {
                     var stCands = new Vec<int>();
                     CollectTypeMethodCandidates(stDeclId, callee.B, allowInstance: false, allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref stCands);
-                    int smId = ResolveBestOverload(stCands.AsReadOnlySpan(), stTid, -1, callee.C, callee.D, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _);
+                    int smId = ResolveBestOverload(stCands.AsReadOnlySpan(), stTid, -1, callee.C, callee.D, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int staticRet, out Vec<int> staticArgs);
                     if (smId >= 0 && (ast.Funcs[smId].Flags & DeclFlags.ReturnsByRef) != 0)
                     {
-                        return EmitResolvedRefUserCall(smId, stTid, -1, callee.C, callee.D, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                        RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, smId, stTid, staticRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsRefCall),
+                            staticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                        return EmitResolvedRefUserCallWithTypeArgs(smId, stTid, -1, staticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
                     }
                 }
                 return -1;
             }
 
             int instRecvT = InferReceiverType(callee.A, out bool instRecvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            if (MatchCoreInstance(in callee, instRecvT, instRecvDeclares, callNode.B, argCount,
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _) != 0) return -1;
             int methodId = ResolveMemberMethodCall(in callee, tokIdx, instRecvT, callNode.B, argCount, false, instRecvDeclares,
-                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool isExtension, out _, out _);
-            if (methodId >= 0 && (ast.Funcs[methodId].Flags & DeclFlags.ReturnsByRef) != 0)
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool isExtension, out int memberWinner, out int memberRet, out Vec<int> memberArgs);
+            if (memberWinner == OverloadWinnerKinds.User && (ast.Funcs[methodId].Flags & DeclFlags.ReturnsByRef) != 0)
             {
                 if (isExtension)
-                    return EmitResolvedRefExtensionCall(methodId, callee.A, instRecvT, callee.C, callee.D, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                {
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.ExtensionCall, methodId, instRecvT, memberRet, 0 | GenericBindFlags.IsRefCall),
+                        memberArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    return EmitResolvedRefExtensionCallWithTypeArgs(methodId, callee.A, instRecvT, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                }
                 PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], instRecvT, in ast, in types, bctx.IdDispose);
                 bool useTwoPhase = recvMode == PassMode.ThisMut && (argCount > 0 || isTwoPhase);
                 int recvPl = LowerPlaceOrTemp(callee.A, instRecvT, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (argCount > 0)
                     recvPl = ReserveReceiverPlace(recvPl, instRecvT, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, ref mir);
-                return EmitResolvedRefUserCall(methodId, instRecvT, recvPl, callee.C, callee.D, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
+                RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, methodId, instRecvT, memberRet, 0 | GenericBindFlags.IsRefCall),
+                    memberArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                return EmitResolvedRefUserCallWithTypeArgs(methodId, instRecvT, recvPl, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
             }
         }
         return -1;
+    }
+
+    private static int EmitOptionUnwrapMutRef(int recvExprId, int recvT, int elem, bool isTwoPhase, int tokIdx,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx,
+        ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags, out int targetTypeId)
+    {
+        if (types.IsLinear(elem, in ast))
+        {
+            diags.ReportTok(VibCodes.LinearViolation, ta.Tokens[tokIdx], "Option.UnwrapMut() is banned on linear resources."u8);
+        }
+        int optPl = LowerPlaceOrTemp(recvExprId, recvT, isMut: true, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        targetTypeId = elem;
+        int refTmp = fctx.NewTempRef(targetTypeId, isMut: true, tokIdx);
+        var plOne = new Vec<int>(1);
+        plOne.Push(optPl);
+        fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1 | (isTwoPhase ? 2 : 0), targetTypeId, (int)MirIntrinsic.OptionUnwrapMut, 0, 0, mir.PushIdList(plOne.AsReadOnlySpan()) | (1 << 20), tokIdx));
+        return refTmp;
+    }
+
+    private static int LowerBoundCallReceiver(GenericBindEntry entry, in AstNode callee, int owner, int count, bool requestedTwoPhase, int tokIdx,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types,
+        ref MirModuleArena mir, ref DiagnosticBag diags, out bool twoPhase)
+    {
+        twoPhase = false;
+        if ((entry.Flags & GenericBindFlags.IsStaticCall) != 0) return -1;
+        PassMode mode = DeclBinder.GetReceiverPassMode(ast.Funcs[entry.TargetA], owner, in ast, in types, bctx.IdDispose);
+        bool mut = mode == PassMode.ThisMut;
+        twoPhase = mut && (count > 0 || requestedTwoPhase);
+        int place = (entry.Flags & GenericBindFlags.IsUserCallOnEnclosing) != 0
+            ? mir.AddPlaceLocal(fctx.ThisLocalId, owner)
+            : LowerPlaceOrTemp(callee.A, owner, mut, twoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        return count == 0 ? place : ReserveReceiverPlace(place, owner, mut, twoPhase, tokIdx, ref fctx, ref mir);
     }
 
     private static int LowerExprAsOperand(int exprId, int expectedTypeId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags) => LowerExprAsOperand(exprId, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, -1);
@@ -10951,7 +11150,7 @@ public static class FuncLowerer
             {
                 if (n.D >= 0 && ast.Nodes[n.D].Kind == AstKind.ExprRange)
                 {
-                    int slOp = LowerRangeSliceAsOperand(in n, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    int slOp = LowerRangeSliceAsOperand(exprId, in n, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     return ConvertOperandIfNeeded(slOp, expectedTypeId, tokIdx, ref fctx, in ast, in ta, in names, in bctx, in types, ref mir, ref diags, exprId, diags.Items.Count > diagCountBefore);
                 }
                 int op = LowerIndexValue(exprId, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out _);
@@ -10967,13 +11166,13 @@ public static class FuncLowerer
 
             case AstKind.ExprCall:
             {
-                int cOp = LowerCallAsOperand(in n, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int cOp = LowerCallAsOperand(exprId, in n, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 return ConvertOperandIfNeeded(cOp, expectedTypeId, tokIdx, ref fctx, in ast, in ta, in names, in bctx, in types, ref mir, ref diags, exprId, diags.Items.Count > diagCountBefore);
             }
 
             case AstKind.ExprNew:
             {
-                int newOp = LowerNewAsOperand(in n, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int newOp = LowerNewAsOperand(exprId, in n, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 return ConvertOperandIfNeeded(newOp, expectedTypeId, tokIdx, ref fctx, in ast, in ta, in names, in bctx, in types, ref mir, ref diags, exprId, diags.Items.Count > diagCountBefore);
             }
 
@@ -11173,7 +11372,7 @@ public static class FuncLowerer
 
             case AstKind.ExprAssign:
             {
-                int aOp = LowerAssignAsOperand(in n, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags,
+                int aOp = LowerAssignAsOperand(exprId, in n, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags,
                     valueUsed: expectedTypeId != TypeIds.Void);
                 return ConvertOperandIfNeeded(aOp, expectedTypeId, tokIdx, ref fctx, in ast, in ta, in names, in bctx, in types, ref mir, ref diags, exprId, diags.Items.Count > diagCountBefore);
             }
@@ -11224,6 +11423,7 @@ public static class FuncLowerer
     }
 
     private static int LowerRangeSliceAsOperand(
+        int idxExprId,
         in AstNode idxExpr,
         int tokIdx,
         ref FuncLowerCtx fctx,
@@ -11242,16 +11442,35 @@ public static class FuncLowerer
 
         if (cti.Kind == TypeKinds.Struct || cti.Kind == TypeKinds.Class)
         {
-            int slMethod = FindUserSliceTwoIntMethod(collType, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            bool hasLen = HasUserIntLengthOrCount(collType, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int rngLenFuncId, out _);
-            if (slMethod < 0 || !hasLen)
+            int slMethod;
+            int rngLenFuncId;
+            if (fctx.IsClosedGenericReplay)
             {
-                diags.ReportTok(VibCodes.Unsupported, tok, "Implicit Range ('a..b') requires an accessible 'int Length'/'int Count' and 'Slice(int, int)' method."u8);
+                if (!RequireGenericBind(idxExprId, in fctx, in bctx, ref diags, tok, out GenericBindEntry entry) || entry.Kind != GenericBindKinds.RangeSlice)
+                    return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+                slMethod = entry.TargetA;
+                rngLenFuncId = entry.ImplicitLenMemberId;
+                DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+            }
+            else
+            {
+                slMethod = FindUserSliceTwoIntMethod(collType, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                _ = HasUserIntLengthOrCount(collType, ref fctx, in ast, in ta, in names, ref bctx, ref types, out rngLenFuncId);
+            }
+            if (slMethod < 0 || rngLenFuncId < 0)
+            {
+                diags.ReportTok(VibCodes.Unsupported, tok, "Implicit Range ('a..b') requires an accessible 'int Length'/'int Count' property and 'Slice(int, int)' method."u8);
                 return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.I32, tokIdx));
             }
             var emptyM = new Vec<int>();
             int slInstId = DeclBinder.EnsureFuncInstance(slMethod, collType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
             FuncInstance slInst = mir.FuncInstances[slInstId];
+            if (fctx.IsOpenGenericBind)
+            {
+                var rangeBind = new GenericBindEntry(GenericBindKinds.RangeSlice, slMethod, -1, rngLenFuncId,
+                    collType, slInst.ReturnTypeId, 0, 0, 0);
+                RecordGenericBind(idxExprId, rangeBind, ref fctx, ref bctx, ref diags, tok);
+            }
             PassMode recvMode = mir.ParamSigs[slInst.ParamSigStart].Mode;
             bool mutRecv = recvMode == PassMode.ThisMut;
             bool startFromEnd = rangeNode.A >= 0 && ast.Nodes[rangeNode.A].Kind == AstKind.ExprFromEnd;
@@ -11292,7 +11511,7 @@ public static class FuncLowerer
 
             int cachedTot = -1;
             int totOp = readsLen
-                ? LowerUserLengthOrCountOnce(recvPl, collType, ref cachedTot, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags)
+                ? LowerUserLengthOrCountOnce(recvPl, collType, rngLenFuncId, ref cachedTot, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags)
                 : -1;
 
             int uStartOp = rawStartOp;
@@ -11762,7 +11981,7 @@ public static class FuncLowerer
             if (stDeclId >= 0)
             {
                 TypeDecl td = ast.Types[stDeclId];
-                int callerOwner = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+                int callerOwner = fctx.EnclosingOwnerDeclId >= 0 ? fctx.EnclosingOwnerDeclId : ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
                 int callerUnit = callerOwner >= 0 ? ast.Types[callerOwner].UnitKind : UnitKinds.App;
                 bool sameOrNested = IsSameOrNestedInsideType(callerOwner, stDeclId, in ast);
                 bool typeVisible = sameOrNested || bctx.CompilingStdItself || td.UnitKind == callerUnit || (td.Flags & DeclFlags.Public) != 0;
@@ -11992,6 +12211,28 @@ public static class FuncLowerer
     }
 
     private static int LowerCallAsOperand(
+        int callExprId,
+        in AstNode callNode,
+        int expectedTypeId,
+        ref FuncLowerCtx fctx,
+        in AstArena ast,
+        in TokenArena ta,
+        ref Interner names,
+        ref BinderCtx bctx,
+        ref TypeTable types,
+        ref MirModuleArena mir,
+        ref DiagnosticBag diags)
+    {
+        if (fctx.IsClosedGenericReplay)
+            return ReplayCallAsOperand(callExprId, in callNode, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        int op = BindAndLowerCall(callExprId, in callNode, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        if (fctx.IsOpenGenericBind && !TryGetGenericBind(callExprId, in fctx, in bctx, out _))
+            RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.Error, -1, -1, TypeIds.Error, 0), ref fctx, ref bctx, ref diags, ta.Tokens[callNode.TokIdx]);
+        return op;
+    }
+
+    private static int BindAndLowerCall(
+        int callExprId,
         in AstNode callNode,
         int expectedTypeId,
         ref FuncLowerCtx fctx,
@@ -12015,14 +12256,16 @@ public static class FuncLowerer
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
                 int lfId = fctx.VisibleLocalFuncs[i];
-                if (ast.Funcs[lfId].NameId == callee.A) lfCands.Push(lfId);
+                if (ast.Funcs[lfId].NameId == callee.A && MatchesLookupArity(ast.Funcs[lfId].TypeParamCount, callee.C)) lfCands.Push(lfId);
             }
             if (lfCands.Count > 0)
             {
-                int bestLf = ResolveBestOverload(lfCands.AsReadOnlySpan(), -1, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool lfAmb, out _);
+                int bestLf = ResolveBestOverload(lfCands.AsReadOnlySpan(), -1, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool lfAmb, out int localRet, out Vec<int> localArgs);
                 if (bestLf >= 0)
                 {
-                    return EmitResolvedUserCall(bestLf, -1, -1, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestLf, -1, localRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsLocalFunc),
+                        localArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    return EmitResolvedUserCallWithTypeArgs(bestLf, -1, -1, localArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                 }
                 diags.ReportTok(VibCodes.Unsupported, tok, lfAmb
                     ? "Ambiguous local function invocation in Vibranium."u8
@@ -12032,7 +12275,7 @@ public static class FuncLowerer
 
             for (int d = fctx.EnclosingOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
-                if (!HasAccessibleMethodNamed(d, callee.A, ref fctx, in ast, in bctx)) continue;
+                if (!HasAccessibleMethodNamed(d, callee.A, callee.C, ref fctx, in ast, in bctx)) continue;
 
                 bool isInnermost = d == fctx.EnclosingOwnerDeclId;
                 bool canResolveOnD = isInnermost ? (fctx.OwnerTypeId >= 0 || ast.Types[d].TypeParamCount == 0) : (ast.Types[d].TypeParamCount == 0);
@@ -12043,9 +12286,9 @@ public static class FuncLowerer
                 }
 
                 var encCands = new Vec<int>();
-                CollectTypeMethodCandidates(d, callee.A, allowInstance: isInnermost && (fctx.ThisLocalId >= 0 || fctx.IsCtor), allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref encCands);
+                CollectTypeMethodCandidates(d, callee.A, allowInstance: fctx.EnclosingMemberIsInstance && (isInnermost || !fctx.InFieldInitializer), allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref encCands);
                 int encOwnerTid = isInnermost ? fctx.OwnerTypeId : -1;
-                int mId = ResolveBestOverload(encCands.AsReadOnlySpan(), encOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool encAmb, out _);
+                int mId = ResolveBestOverload(encCands.AsReadOnlySpan(), encOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool encAmb, out int enclosingRet, out Vec<int> enclosingArgs);
                 if (encAmb)
                 {
                     diags.ReportTok(VibCodes.Unsupported, tok, "Ambiguous method invocation on enclosing type in Vibranium."u8);
@@ -12054,17 +12297,26 @@ public static class FuncLowerer
                 if (mId >= 0)
                 {
                     bool isInst = (ast.Funcs[mId].Flags & DeclFlags.Static) == 0;
+                    if (isInst && !isInnermost)
+                    {
+                        diags.ReportTok(VibCodes.Unsupported, tok, "Cannot call an instance method of an outer type without an instance in Vibranium."u8);
+                        return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.Void, tokIdx));
+                    }
                     if (isInst && fctx.IsCtor)
                     {
                         diags.ReportTok(VibCodes.NullOrZeroUnsafe, tok, "Cannot access, capture, or call members on 'this' before constructor finishes initializing all fields."u8);
                         return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.I32, tokIdx));
                     }
+                    if (isInst && fctx.ThisLocalId < 0)
+                    {
+                        diags.ReportTok(VibCodes.Unsupported, tok, "Cannot call an instance method without an instance in Vibranium."u8);
+                        return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.Void, tokIdx));
+                    }
                     int recvPl = -1;
-                    int ownerTid = -1;
+                    int ownerTid = isInst ? fctx.OwnerTypeId : (isInnermost && ast.Types[d].TypeParamCount > 0 ? encOwnerTid : -1);
                     bool useTwoPhase = false;
                     if (isInst)
                     {
-                        ownerTid = fctx.OwnerTypeId;
                         PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[mId], ownerTid, in ast, in types, bctx.IdDispose);
                         recvPl = mir.AddPlaceLocal(fctx.ThisLocalId, ownerTid);
                         useTwoPhase = recvMode == PassMode.ThisMut && argCount > 0;
@@ -12073,7 +12325,9 @@ public static class FuncLowerer
                             recvPl = ReserveReceiverPlace(recvPl, ownerTid, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, ref mir);
                         }
                     }
-                    return EmitResolvedUserCall(mId, ownerTid, recvPl, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, mId, ownerTid, enclosingRet, (isInst ? GenericBindFlags.IsUserCallOnEnclosing : GenericBindFlags.IsStaticCall)),
+                        enclosingArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    return EmitResolvedUserCallWithTypeArgs(mId, ownerTid, recvPl, enclosingArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
                 }
 
                 // C# method-group hiding: an accessible method group on an enclosing type hides outer scopes and `using static` imports!
@@ -12082,7 +12336,7 @@ public static class FuncLowerer
             }
 
             // Imported `using static` tiers (inner namespaces outward, then compilation-unit + ConsoleIo + Prelude)
-            if (TryResolveUsingStaticMethodCall(callee.A, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int bestUsId, out int bestUsOwnerTid, out bool usCallAmb, out _))
+            if (TryResolveUsingStaticMethodCall(callee.A, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int bestUsId, out int bestUsOwnerTid, out bool usCallAmb, out int usingStaticRet, out Vec<int> usingStaticArgs))
             {
                 if (usCallAmb)
                 {
@@ -12091,11 +12345,13 @@ public static class FuncLowerer
                 }
                 if (bestUsId >= 0)
                 {
-                    int usCallOp = EmitResolvedUserCall(bestUsId, bestUsOwnerTid, -1, callee.B, callee.C, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestUsId, bestUsOwnerTid, usingStaticRet, GenericBindFlags.IsStaticCall),
+                        usingStaticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    int usCallOp = EmitResolvedUserCallWithTypeArgs(bestUsId, bestUsOwnerTid, -1, usingStaticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                     CheckViewReturnAllowedContext(mir.Operands[usCallOp].TypeId, expectedTypeId, tok, ref diags);
                     return usCallOp;
                 }
-                if (bestUsId < -1 && TryLowerPreludeCall(callee.A, callee.B, callee.C, callNode.B, argCount, allowReadOnlySpanBytes: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int prelWinOp))
+                if (bestUsId < -1 && TryLowerAndRecordPreludeCall(callExprId, callee.A, callee.B, callee.C, callNode.B, argCount, allowReadOnlySpanBytes: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int prelWinOp))
                 {
                     return prelWinOp;
                 }
@@ -12147,7 +12403,7 @@ public static class FuncLowerer
                 {
                     var stCands = new Vec<int>();
                     CollectTypeMethodCandidates(stDeclId, callee.B, allowInstance: false, allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref stCands);
-                    int smId = ResolveBestOverload(stCands.AsReadOnlySpan(), stTid, -1, callee.C, callee.D, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool stAmb, out _);
+                    int smId = ResolveBestOverload(stCands.AsReadOnlySpan(), stTid, -1, callee.C, callee.D, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool stAmb, out int staticRet, out Vec<int> staticArgs);
                     if (stAmb)
                     {
                         diags.ReportTok(VibCodes.Unsupported, tok, "Ambiguous static method invocation in Vibranium."u8);
@@ -12155,7 +12411,9 @@ public static class FuncLowerer
                     }
                     if (smId >= 0)
                     {
-                        int stCallOp = EmitResolvedUserCall(smId, stTid, -1, callee.C, callee.D, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, smId, stTid, staticRet, GenericBindFlags.IsStaticCall),
+                            staticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                        int stCallOp = EmitResolvedUserCallWithTypeArgs(smId, stTid, -1, staticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                         CheckViewReturnAllowedContext(mir.Operands[stCallOp].TypeId, expectedTypeId, tok, ref diags);
                         return stCallOp;
                     }
@@ -12168,7 +12426,7 @@ public static class FuncLowerer
                 if (isConsoleTarget)
                 {
                     if ((callee.B == bctx.IdWrite || callee.B == bctx.IdWriteLine) &&
-                        TryLowerPreludeCall(callee.B, callee.C, callee.D, callNode.B, argCount, allowReadOnlySpanBytes: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int cOp))
+                        TryLowerAndRecordPreludeCall(callExprId, callee.B, callee.C, callee.D, callNode.B, argCount, allowReadOnlySpanBytes: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int cOp))
                     {
                         return cOp;
                     }
@@ -12191,7 +12449,10 @@ public static class FuncLowerer
                         if ((mode == PassMode.ByValue || mode == PassMode.In) && CheckSingleNamedArg(in arg, "slot"u8, in names))
                         {
                             if (slot.Kind == TypeKinds.Option && payload == slot.A)
+                            {
+                                RecordStaticCore(callExprId, CoreIntrinsicKinds.OptionExtAsRefStatic, slotType, types.MakeOptionRef(payload), ref fctx, ref bctx, ref diags, tok);
                                 return LowerOptionAsRef(arg.B, slotType, payload, ast.Nodes[arg.B].TokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                            }
                             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[arg.B].TokIdx], "Option.AsRef requires storage of the expected Option<T> type, not a converted value."u8);
                             return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
                         }
@@ -12204,7 +12465,7 @@ public static class FuncLowerer
                 {
                     bool isIoOnly = stNameId == bctx.IdIo;
                     if ((!isIoOnly || callee.B == bctx.IdWrite || callee.B == bctx.IdWriteLine) &&
-                        TryLowerPreludeCall(callee.B, callee.C, callee.D, callNode.B, argCount, allowReadOnlySpanBytes: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int pOp))
+                        TryLowerAndRecordPreludeCall(callExprId, callee.B, callee.C, callee.D, callNode.B, argCount, allowReadOnlySpanBytes: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int pOp))
                     {
                         return pOp;
                     }
@@ -12220,12 +12481,15 @@ public static class FuncLowerer
                         int roSpanU8 = types.MakeSpan(TypeIds.U8, isReadOnly: true);
                         int a0Type = InferExprType(a0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                         int bytesOp;
+                        int target;
                         if (a0Type == TypeIds.Str && CheckSingleNamedArg(in a0, "text"u8, in names))
                         {
+                            target = TypeIds.Str;
                             bytesOp = EmitStringAsUtf8Intrinsic(a0.B, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         }
                         else if (ClassifyImplicitExpressionConversion(a0.B, a0Type, roSpanU8, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) >= 0 && CheckSingleNamedArg(in a0, "bytes"u8, in names))
                         {
+                            target = roSpanU8;
                             bytesOp = LowerExprAsOperand(a0.B, roSpanU8, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         }
                         else
@@ -12235,6 +12499,8 @@ public static class FuncLowerer
                         }
                         var ops = new Vec<int>(1);
                         ops.Push(bytesOp);
+                        int stdioKind = callee.B == bctx.IdWriteOut ? CoreIntrinsicKinds.StdioWriteOut : CoreIntrinsicKinds.StdioWriteErr;
+                        RecordStaticCore(callExprId, stdioKind, target, TypeIds.Void, ref fctx, ref bctx, ref diags, tok);
                         MirIntrinsic intr = callee.B == bctx.IdWriteOut ? MirIntrinsic.StdioWriteOut : MirIntrinsic.StdioWriteErr;
                         fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)intr, mir.PushIdList(ops.AsReadOnlySpan()), 1, 0, tokIdx));
                         return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
@@ -12247,6 +12513,7 @@ public static class FuncLowerer
                     if (CallArgBits.Mode(in a0) == PassMode.ByValue && CheckSingleNamedArg(in a0, "message"u8, in names) &&
                         InferExprType(a0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) == TypeIds.Str)
                     {
+                        RecordStaticCore(callExprId, CoreIntrinsicKinds.RuntimePanic, TypeIds.Str, TypeIds.Void, ref fctx, ref bctx, ref diags, tok);
                         int msgOp = LowerExprAsOperand(a0.B, TypeIds.Str, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         var ops = new Vec<int>(1);
                         ops.Push(msgOp);
@@ -12268,6 +12535,7 @@ public static class FuncLowerer
                     if (CallArgBits.Mode(in a0) == PassMode.ByValue && CheckSingleNamedArg(in a0, "text"u8, in names) &&
                         InferExprType(a0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) == TypeIds.Str)
                     {
+                        RecordStaticCore(callExprId, CoreIntrinsicKinds.StrExtAsUtf8Static, TypeIds.Str, types.MakeSpan(TypeIds.U8, true), ref fctx, ref bctx, ref diags, tok);
                         return EmitStringAsUtf8Intrinsic(a0.B, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     }
                 }
@@ -12282,6 +12550,7 @@ public static class FuncLowerer
                         {
                             diags.ReportTok(VibCodes.Unsupported, tok, "'Lines()' view can only be iterated directly in 'foreach' or returned from a view helper."u8);
                         }
+                        RecordStaticCore(callExprId, CoreIntrinsicKinds.StrExtLinesStatic, TypeIds.Str, TypeIds.Utf8Lines, ref fctx, ref bctx, ref diags, tok);
                         return EmitUtf8LinesFromStringExpr(a0.B, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     }
                 }
@@ -12298,6 +12567,7 @@ public static class FuncLowerer
                         {
                             diags.ReportTok(VibCodes.Unsupported, tok, "'Lines()' view can only be iterated directly in 'foreach' or returned from a view helper."u8);
                         }
+                        RecordStaticCore(callExprId, CoreIntrinsicKinds.Utf8SpanExtLinesStatic, roSpanU8, TypeIds.Utf8Lines, ref fctx, ref bctx, ref diags, tok);
                         return EmitUtf8LinesFromSpanExpr(a0.B, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     }
                 }
@@ -12308,6 +12578,7 @@ public static class FuncLowerer
                     if (bctx.HasStdUnit && callee.B == bctx.IdTryParse && argCount == 2 && callee.D == 0 &&
                         TryLowerBclIntTryParse(stNameId == bctx.IdLong || stNameId == bctx.IdInt64, callNode.B, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int tpOp))
                     {
+                        RecordStaticCore(callExprId, CoreIntrinsicKinds.BclIntTryParse, stNameId == bctx.IdLong || stNameId == bctx.IdInt64 ? TypeIds.I64 : TypeIds.I32, TypeIds.Bool, ref fctx, ref bctx, ref diags, tok);
                         return tpOp;
                     }
                     diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported or unresolved BCL integer static call (or missing Vibranium.Std)."u8);
@@ -12324,10 +12595,12 @@ public static class FuncLowerer
                         {
                             var meCands = new Vec<int>();
                             CollectMemoryExtensionsCandidates(bseOpt.Unwrap(), callee.B, ref fctx, in ast, in bctx, ref meCands);
-                            int bestMe = ResolveBestOverload(meCands.AsReadOnlySpan(), -1, -1, 0, 0, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool meAmb, out _);
+                            int bestMe = ResolveBestOverload(meCands.AsReadOnlySpan(), -1, -1, 0, 0, callNode.B, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool meAmb, out int memoryRet, out Vec<int> memoryArgs);
                             if (bestMe >= 0 && !meAmb)
                             {
-                                return EmitResolvedUserCall(bestMe, -1, -1, 0, 0, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                                RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestMe, -1, memoryRet, GenericBindFlags.IsStaticCall),
+                                    memoryArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                                return EmitResolvedUserCallWithTypeArgs(bestMe, -1, -1, memoryArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                             }
                         }
                     }
@@ -12349,70 +12622,43 @@ public static class FuncLowerer
                 return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             }
 
-            if (recvType == TypeIds.Str && callee.B == bctx.IdAsUtf8 && argCount == 0 && callee.D == 0)
+            int kind = MatchCoreInstance(in callee, recvType, recvDeclares, callNode.B, argCount,
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int coreRet);
+            if (kind == 0)
             {
-                return EmitStringAsUtf8Intrinsic(callee.A, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                kind = TryMatchCoreGuardCall(in callee, recvType, recvDeclares, callNode.B, argCount,
+                    ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                if (kind != 0) coreRet = TypeIds.Bool;
             }
-
-            if (recvType == TypeIds.Str && callee.B == bctx.IdLines && argCount == 0 && callee.D == 0)
+            if (kind != 0)
             {
-                if (expectedTypeId != TypeIds.Utf8Lines)
-                {
-                    diags.ReportTok(VibCodes.Unsupported, tok, "'Lines()' view can only be iterated directly in 'foreach' or returned from a view helper."u8);
-                }
-                return EmitUtf8LinesFromStringExpr(callee.A, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            }
-
-            if ((rti.Kind == TypeKinds.Span || rti.Kind == TypeKinds.ReadOnlySpan) &&
-                rti.A == TypeIds.U8 && callee.B == bctx.IdLines && argCount == 0 && callee.D == 0)
-            {
-                if (expectedTypeId != TypeIds.Utf8Lines)
-                {
-                    diags.ReportTok(VibCodes.Unsupported, tok, "'Lines()' view can only be iterated directly in 'foreach' or returned from a view helper."u8);
-                }
-                return EmitUtf8LinesFromSpanExpr(callee.A, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            }
-
-            if (rti.Kind == TypeKinds.Option &&
-                TryLowerOptionIntrinsicCall(callee.A, recvDeclares, recvType, rti.A, callee.B, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int optIntrOp))
-            {
-                return optIntrOp;
-            }
-            if (rti.Kind == TypeKinds.OptionMut &&
-                TryLowerOptionMutIntrinsicCall(callee.A, recvType, rti.A, callee.B, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int optMutIntrOp))
-            {
-                return optMutIntrOp;
-            }
-            if (rti.Kind == TypeKinds.Result &&
-                TryLowerResultIntrinsicCall(callee.A, recvDeclares, recvType, rti.A, rti.B, callee.B, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int resIntrOp))
-            {
-                return resIntrOp;
-            }
-            if (rti.Kind == TypeKinds.Vec &&
-                TryLowerVecIntrinsicCall(callee.A, recvType, rti.A, callee.B, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int vecIntrOp))
-            {
-                return vecIntrOp;
-            }
-            if ((rti.Kind == TypeKinds.Span || rti.Kind == TypeKinds.ReadOnlySpan) &&
-                TryLowerSpanIntrinsicCall(callee.A, recvDeclares, recvType, callee.B, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int spanIntrOp))
-            {
-                return spanIntrOp;
+                GenericBindEntry core = SimpleGenericBind(GenericBindKinds.CoreIntrinsic, kind, recvType, coreRet, 0);
+                RecordGenericBind(callExprId, core, ref fctx, ref bctx, ref diags, tok);
+                return EmitBoundCoreCall(core, recvType, -1, in callee, in callNode, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             }
 
             int methodId = ResolveMemberMethodCall(in callee, tokIdx, recvType, callNode.B, argCount, false, recvDeclares,
-                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool isExtension, out bool methodAmb, out _);
-            if (methodAmb)
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out bool isExtension, out int memberWinner, out int memberRet, out Vec<int> memberArgs);
+            if (memberWinner == OverloadWinnerKinds.Ambiguous)
             {
                 if (isExtension) diags.ReportTok(VibCodes.Unsupported, tok, "Ambiguous extension method invocation in Vibranium."u8);
                 else diags.ReportTok(VibCodes.Unsupported, tok, "Ambiguous instance method invocation in Vibranium."u8);
                 return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.Void, tokIdx));
             }
-            if (methodId >= 0)
+            if (memberWinner == OverloadWinnerKinds.SyntheticCoreExt)
+            {
+                GenericBindEntry core = SimpleGenericBind(GenericBindKinds.CoreIntrinsic, methodId, recvType, memberRet, 0);
+                RecordGenericBind(callExprId, core, ref fctx, ref bctx, ref diags, tok);
+                return EmitBoundCoreCall(core, recvType, -1, in callee, in callNode, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            }
+            if (memberWinner == OverloadWinnerKinds.User)
             {
                 int callOp;
                 if (isExtension)
                 {
-                    callOp = EmitResolvedExtensionCall(methodId, callee.A, recvType, callee.C, callee.D, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.ExtensionCall, methodId, recvType, memberRet, 0),
+                        memberArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    callOp = EmitResolvedExtensionCallWithTypeArgs(methodId, callee.A, recvType, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
                 else
                 {
@@ -12421,7 +12667,9 @@ public static class FuncLowerer
                     int recvPl = LowerPlaceOrTemp(callee.A, recvType, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     if (argCount > 0)
                         recvPl = ReserveReceiverPlace(recvPl, recvType, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, ref mir);
-                    callOp = EmitResolvedUserCall(methodId, recvType, recvPl, callee.C, callee.D, callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
+                    RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, methodId, recvType, memberRet, 0),
+                        memberArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                    callOp = EmitResolvedUserCallWithTypeArgs(methodId, recvType, recvPl, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
                 }
                 CheckViewReturnAllowedContext(mir.Operands[callOp].TypeId, expectedTypeId, tok, ref diags);
                 return callOp;
@@ -12430,6 +12678,189 @@ public static class FuncLowerer
 
         diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inaccessible method call in Vibranium."u8);
         return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
+    }
+
+    private static void RecordStaticCore(int exprId, int kind, int target, int ret, ref FuncLowerCtx fctx, ref BinderCtx bctx, ref DiagnosticBag diags, Token tok)
+    {
+        var entry = new GenericBindEntry(GenericBindKinds.CoreIntrinsic, kind, target, -1, -1, ret, 0, 0, GenericBindFlags.IsStaticCoreIntrinsic);
+        RecordGenericBind(exprId, entry, ref fctx, ref bctx, ref diags, tok);
+    }
+
+    private static int ReplayCallAsOperand(int exprId, in AstNode call, int expected,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types,
+        ref MirModuleArena mir, ref DiagnosticBag diags)
+    {
+        int tokIdx = call.TokIdx;
+        Token tok = ta.Tokens[tokIdx];
+        if (!RequireGenericBind(exprId, in fctx, in bctx, ref diags, tok, out GenericBindEntry entry) || entry.Kind == GenericBindKinds.Error)
+            return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+        AstNode callee = ast.Nodes[call.A];
+        int owner = SubstituteOpenType(entry.OpenOwnerTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+        if (entry.Kind == GenericBindKinds.CoreIntrinsic)
+        {
+            int target = SubstituteOpenType(entry.TargetB, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+            return EmitBoundCoreCall(entry, owner, target, in callee, in call, expected, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
+        if (entry.Kind == GenericBindKinds.PreludeIntrinsic)
+        {
+            int target = SubstituteOpenType(entry.TargetB, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            bool bare = callee.Kind == AstKind.ExprIdent;
+            if (TryLowerPreludeCall(entry.TargetA, bare ? callee.B : callee.C, bare ? callee.C : callee.D, call.B, call.C,
+                (entry.Flags & GenericBindFlags.AllowRoSpanBytes) != 0, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags,
+                target, out _, out int preludeOp)) return preludeOp;
+        }
+        else if (entry.Kind == GenericBindKinds.UserCall || entry.Kind == GenericBindKinds.ExtensionCall)
+        {
+            var methodArgs = SubstituteOpenMethodArgs(entry, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+            int op;
+            if (entry.Kind == GenericBindKinds.ExtensionCall)
+            {
+                op = EmitResolvedExtensionCallWithTypeArgs(entry.TargetA, callee.A, owner, methodArgs.AsReadOnlySpan(), call.B, call.C, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            }
+            else
+            {
+                int place = LowerBoundCallReceiver(entry, in callee, owner, call.C, false, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool twoPhase);
+                op = EmitResolvedUserCallWithTypeArgs(entry.TargetA, owner, place, methodArgs.AsReadOnlySpan(), call.B, call.C, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, twoPhase);
+            }
+            CheckViewReturnAllowedContext(mir.Operands[op].TypeId, expected, tok, ref diags);
+            return op;
+        }
+        diags.ReportTok(VibCodes.Unsupported, tok, "Internal error: invalid open generic call binding."u8);
+        return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+    }
+
+    private static int EmitBoundCoreCall(GenericBindEntry entry, int owner, int target, in AstNode callee, in AstNode call, int expected,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types,
+        ref MirModuleArena mir, ref DiagnosticBag diags)
+    {
+        int kind = entry.TargetA;
+        int tok = call.TokIdx;
+        bool staticCall = (entry.Flags & GenericBindFlags.IsStaticCoreIntrinsic) != 0;
+        int recv = staticCall ? -1 : callee.A;
+        if (kind == CoreIntrinsicKinds.BclIntTryParse &&
+            TryLowerBclIntTryParse(target == TypeIds.I64, call.B, tok, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int parsed)) return parsed;
+        if (staticCall && call.C == 1) recv = ast.Nodes[ast.Extra[call.B]].B;
+        if (kind == CoreIntrinsicKinds.OptionExtAsRefStatic)
+            return LowerOptionAsRef(recv, target, types.Items[target].A, ast.Nodes[recv].TokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        if (kind == CoreIntrinsicKinds.StdioWriteOut || kind == CoreIntrinsicKinds.StdioWriteErr)
+        {
+            int bytes = target == TypeIds.Str ? EmitStringAsUtf8Intrinsic(recv, tok, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags) :
+                LowerExprAsOperand(recv, target, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            var ops = new Vec<int>(1);
+            ops.Push(bytes);
+            MirIntrinsic intrinsic = kind == CoreIntrinsicKinds.StdioWriteOut ? MirIntrinsic.StdioWriteOut : MirIntrinsic.StdioWriteErr;
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)intrinsic, mir.PushIdList(ops.AsReadOnlySpan()), 1, 0, tok));
+            return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tok));
+        }
+        if (kind == CoreIntrinsicKinds.RuntimePanic)
+        {
+            int message = LowerExprAsOperand(recv, TypeIds.Str, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            var ops = new Vec<int>(1);
+            ops.Push(message);
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.Panic, mir.PushIdList(ops.AsReadOnlySpan()), 1, 0, tok));
+            int panicBlock = fctx.CurBlock;
+            fctx.Terminate(new MirTerm(MirTermKind.Unreachable, 0, 0, 0, 0, 0, 0, tok));
+            int continuation = fctx.NewBlock();
+            fctx.SourceBlockTerms[panicBlock] = new MirTerm(MirTermKind.Goto, continuation, 0, 0, 0, 0, 0, tok);
+            fctx.PanicContinuations[panicBlock] = continuation;
+            fctx.CurBlock = continuation;
+            return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, expected >= 0 ? expected : TypeIds.Void, tok));
+        }
+        if (kind == CoreIntrinsicKinds.StrAsUtf8Ext || kind == CoreIntrinsicKinds.StrExtAsUtf8Static)
+            return EmitStringAsUtf8Intrinsic(recv, tok, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        bool stringLines = kind == CoreIntrinsicKinds.StrLinesExt || kind == CoreIntrinsicKinds.StrExtLinesStatic;
+        if (stringLines || kind == CoreIntrinsicKinds.SpanLinesExt || kind == CoreIntrinsicKinds.Utf8SpanExtLinesStatic)
+        {
+            if (expected != TypeIds.Utf8Lines)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tok], "'Lines()' view can only be iterated directly in 'foreach' or returned from a view helper."u8);
+            return stringLines ? EmitUtf8LinesFromStringExpr(recv, tok, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags) :
+                EmitUtf8LinesFromSpanExpr(recv, tok, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
+        if (owner >= 0)
+        {
+            TypeInfo receiver = types.Items[owner];
+            if (receiver.Kind == TypeKinds.Option && TryLowerOptionIntrinsicCall(recv, owner, receiver.A, callee.B, call.B, call.C, tok,
+                ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int opt)) return opt;
+            if (receiver.Kind == TypeKinds.OptionMut && TryLowerOptionMutIntrinsicCall(recv, owner, receiver.A, callee.B, call.B, call.C, tok,
+                ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int optMut)) return optMut;
+            if (receiver.Kind == TypeKinds.Result && TryLowerResultIntrinsicCall(recv, owner, receiver.A, receiver.B, callee.B, call.B, call.C, tok,
+                ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int result)) return result;
+            if (receiver.Kind == TypeKinds.Vec && TryLowerVecIntrinsicCall(recv, owner, receiver.A, callee.B, call.B, call.C, tok,
+                ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int vec)) return vec;
+            if ((receiver.Kind == TypeKinds.Span || receiver.Kind == TypeKinds.ReadOnlySpan) && TryLowerSpanIntrinsicCall(recv, owner, callee.B, call.B, call.C, tok,
+                ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int span)) return span;
+        }
+        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tok], "Internal error: invalid open generic Core binding."u8);
+        return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tok));
+    }
+
+    private static void ReplayCallArgDeclarations(GenericBindEntry entry, int owner, int argStart, int argCount, int tokIdx,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        bool user = entry.Kind == GenericBindKinds.UserCall || entry.Kind == GenericBindKinds.ExtensionCall || entry.Kind == GenericBindKinds.Ctor;
+        var mapping = new Vec<int>();
+        var tpNames = new Vec<int>();
+        var tpVals = new Vec<int>();
+        FuncDecl fn = user ? ast.Funcs[entry.TargetA] : default(FuncDecl);
+        int ext = entry.Kind == GenericBindKinds.ExtensionCall ? 1 : 0;
+        bool mapped = false;
+        if (user && argCount > 0)
+        {
+            var inverse = new Vec<int>();
+            mapped = TryMapCallArgsToParams(in fn, ext, argStart, argCount, in ast, ref mapping, ref inverse, out _);
+            if (ext == 0 && owner >= 0) BuildOwnerTypeSubst(owner, in ast, in types, ref tpNames, ref tpVals);
+            var args = SubstituteOpenMethodArgs(entry, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            for (int i = 0; i < args.Count; i++)
+            {
+                tpNames.Push(ast.Extra[fn.TypeParamStart + i]);
+                tpVals.Push(args[i]);
+            }
+        }
+        for (int i = 0; i < argCount; i++)
+        {
+            AstNode arg = ast.Nodes[ast.Extra[argStart + i]];
+            if (CallArgBits.Mode(in arg) != PassMode.Out)
+            {
+                InferOperandDeclarations(arg.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                continue;
+            }
+            int node = DeclaredOutArgumentTypeNode(in arg);
+            if (node >= 0)
+            {
+                int t = DeclBinder.ResolveTypeNode(node, fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, false);
+                PushSpeculativeOutArg(in arg, t, ref fctx);
+            }
+            else if (arg.C == -1)
+            {
+                int formal = TypeIds.Error;
+                if (mapped)
+                {
+                    int formalNode = ast.Params[fn.ParamStart + ext + mapping[i]].TypeNode;
+                    formal = DeclBinder.ResolveTypeNode(formalNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, false);
+                }
+                else if (entry.Kind == GenericBindKinds.CoreIntrinsic)
+                {
+                    if (entry.TargetA == CoreIntrinsicKinds.BclIntTryParse) formal = entry.TargetB;
+                    else if (entry.TargetA == CoreIntrinsicKinds.OptionIsNoneGuard) formal = types.Items[owner].A;
+                    else if (entry.TargetA == CoreIntrinsicKinds.ResultIsErrGuard)
+                    {
+                        AstNode a0 = ast.Nodes[ast.Extra[argStart]];
+                        AstNode a1 = ast.Nodes[ast.Extra[argStart + 1]];
+                        _ = TryMapTwoNamedArgs(in a0, in a1, "ok"u8, "err"u8, in names, out int ok, out _);
+                        TypeInfo ti = types.Items[owner];
+                        formal = i == ok ? ti.A : types.MakeErrWrap(ti.B);
+                    }
+                }
+                PushSpeculativeOutArg(in arg, formal, ref fctx);
+            }
+            else if (!IsDiscardOutArgument(in arg, in fctx, in ast, in names))
+                InferOperandDeclarations(arg.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        }
     }
 
     private static void CheckViewReturnAllowedContext(int retTypeId, int expectedTypeId, Token tok, ref DiagnosticBag diags)
@@ -12669,6 +13100,10 @@ public static class FuncLowerer
         return true;
     }
 
+    private static bool IsValidPreludeWrapTypeArg(int fnNameId, int typeId, in BinderCtx bctx, in TypeTable types) =>
+        typeId > TypeIds.Void && typeId != TypeIds.Error && typeId != TypeIds.Utf8Lines && typeId != TypeIds.Utf8ArgEnum &&
+        (fnNameId == bctx.IdMove || !types.IsView(typeId));
+
     private static bool TryLowerPreludeCall(
         int fnNameId,
         int explicitTaStart,
@@ -12686,8 +13121,59 @@ public static class FuncLowerer
         ref MirModuleArena mir,
         ref DiagnosticBag diags,
         out int resultOp)
+        => TryLowerPreludeCall(fnNameId, explicitTaStart, explicitTaCount, argExtraStart, argCount, allowReadOnlySpanBytes, tokIdx,
+            ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, -1, out _, out resultOp);
+
+    private static bool TryLowerAndRecordPreludeCall(
+        int callExprId,
+        int fnNameId,
+        int explicitTaStart,
+        int explicitTaCount,
+        int argExtraStart,
+        int argCount,
+        bool allowReadOnlySpanBytes,
+        int tokIdx,
+        ref FuncLowerCtx fctx,
+        in AstArena ast,
+        in TokenArena ta,
+        ref Interner names,
+        ref BinderCtx bctx,
+        ref TypeTable types,
+        ref MirModuleArena mir,
+        ref DiagnosticBag diags,
+        out int resultOp)
+    {
+        if (!TryLowerPreludeCall(fnNameId, explicitTaStart, explicitTaCount, argExtraStart, argCount, allowReadOnlySpanBytes, tokIdx,
+            ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, -1, out int selectedTarget, out resultOp)) return false;
+        int ret = mir.Operands[resultOp].TypeId;
+        GenericBindEntry entry = new GenericBindEntry(ret == TypeIds.Error ? GenericBindKinds.Error : GenericBindKinds.PreludeIntrinsic,
+            fnNameId, selectedTarget, -1, -1, ret, 0, 0, allowReadOnlySpanBytes ? GenericBindFlags.AllowRoSpanBytes : 0);
+        RecordGenericBind(callExprId, entry, ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+        return true;
+    }
+
+    private static bool TryLowerPreludeCall(
+        int fnNameId,
+        int explicitTaStart,
+        int explicitTaCount,
+        int argExtraStart,
+        int argCount,
+        bool allowReadOnlySpanBytes,
+        int tokIdx,
+        ref FuncLowerCtx fctx,
+        in AstArena ast,
+        in TokenArena ta,
+        ref Interner names,
+        ref BinderCtx bctx,
+        ref TypeTable types,
+        ref MirModuleArena mir,
+        ref DiagnosticBag diags,
+        int forcedTarget,
+        out int selectedTarget,
+        out int resultOp)
     {
         resultOp = -1;
+        selectedTarget = -1;
         Token tok = ta.Tokens[tokIdx];
 
         if (fnNameId == bctx.IdSome && argCount == 1 && explicitTaCount <= 1)
@@ -12699,6 +13185,12 @@ public static class FuncLowerer
                 : -1;
             int valOp = LowerExprAsOperand(a0.B, expInner, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int innerT = expInner >= 0 ? expInner : mir.Operands[valOp].TypeId;
+            if (!IsValidPreludeWrapTypeArg(fnNameId, innerT, in bctx, in types))
+            {
+                diags.ReportTok(VibCodes.Unsupported, tok, "Invalid Prelude type argument: borrowed view or ref struct is not allowed (CS9244)."u8);
+                resultOp = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+                return true;
+            }
             int wrapT = types.MakeSomeWrap(innerT);
             int tmp = fctx.NewTemp(wrapT, tokIdx, ref mir);
             int pl = mir.AddPlaceLocal(tmp, wrapT);
@@ -12728,6 +13220,12 @@ public static class FuncLowerer
                     : -1;
                 int valOp = LowerExprAsOperand(a0.B, expOk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int okT = expOk >= 0 ? expOk : mir.Operands[valOp].TypeId;
+                if (!IsValidPreludeWrapTypeArg(fnNameId, okT, in bctx, in types))
+                {
+                    diags.ReportTok(VibCodes.Unsupported, tok, "Invalid Prelude type argument: borrowed view or ref struct is not allowed (CS9244)."u8);
+                    resultOp = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+                    return true;
+                }
                 int wrapT = types.MakeOkWrap(okT);
                 int tmp = fctx.NewTemp(wrapT, tokIdx, ref mir);
                 int pl = mir.AddPlaceLocal(tmp, wrapT);
@@ -12746,6 +13244,12 @@ public static class FuncLowerer
                 : -1;
             int errOp = LowerExprAsOperand(a0.B, expErr, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int errT = expErr >= 0 ? expErr : mir.Operands[errOp].TypeId;
+            if (!IsValidPreludeWrapTypeArg(fnNameId, errT, in bctx, in types))
+            {
+                diags.ReportTok(VibCodes.Unsupported, tok, "Invalid Prelude type argument: borrowed view or ref struct is not allowed (CS9244)."u8);
+                resultOp = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+                return true;
+            }
             if (types.IsLinear(errT, in ast))
             {
                 diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot be wrapped in 'Err<E>'."u8);
@@ -12792,15 +13296,16 @@ public static class FuncLowerer
             if (CallArgBits.Mode(in a0) != PassMode.ByValue) return false;
             bool nl = fnNameId == bctx.IdWriteLine;
             int roSpanU8 = types.MakeSpan(TypeIds.U8, isReadOnly: true);
-            int inferredT = InferExprType(a0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            int contextualT = inferredT == TypeIds.Error
-                ? ChooseTargetTypedWriteParameter(in a0, allowReadOnlySpanBytes, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) : -1;
+            int inferredT = forcedTarget >= 0 ? forcedTarget : InferExprType(a0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            int contextualT = forcedTarget >= 0 ? forcedTarget : (inferredT == TypeIds.Error
+                ? ChooseTargetTypedWriteParameter(in a0, allowReadOnlySpanBytes, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) : -1);
             if (contextualT >= 0) inferredT = contextualT;
             TypeInfo iti = types.Items[inferredT];
 
             if ((iti.Kind == TypeKinds.Span || iti.Kind == TypeKinds.ReadOnlySpan) && iti.A == TypeIds.U8)
             {
                 if (!allowReadOnlySpanBytes || !CheckSingleNamedArg(in a0, "utf8"u8, in names)) return false;
+                selectedTarget = roSpanU8;
                 int bytesOp = LowerExprAsOperand(a0.B, roSpanU8, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 var bOps = new Vec<int>(1);
                 bOps.Push(bytesOp);
@@ -12824,6 +13329,7 @@ public static class FuncLowerer
                 return false;
             }
 
+            selectedTarget = inferredT;
             int vOp = LowerExprAsOperand(a0.B, contextualT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int vType = mir.Operands[vOp].TypeId;
             MirIntrinsic intr;
@@ -12872,79 +13378,6 @@ public static class FuncLowerer
         }
 
         return false;
-    }
-
-    private static void ResolveMethodTypeArgumentsForCall(
-        in FuncDecl fd,
-        int ownerTypeId,
-        int extensionRecvTypeId,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
-        int callArgExtraStart,
-        int callArgCount,
-        Token tok,
-        ref FuncLowerCtx fctx,
-        in AstArena ast,
-        in TokenArena ta,
-        in Interner names,
-        ref BinderCtx bctx,
-        ref TypeTable types,
-        ref DiagnosticBag diags,
-        ref Vec<int> methodTypeArgs)
-    {
-        if (fd.TypeParamCount == 0) return;
-        if (explicitMethodTaCount == fd.TypeParamCount)
-        {
-            for (int i = 0; i < explicitMethodTaCount; i++)
-            {
-                int tid = DeclBinder.ResolveTypeNode(ast.Extra[explicitMethodTaStart + i], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags);
-                if (types.IsLinear(tid, in ast))
-                {
-                    diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot instantiate user generic method."u8);
-                }
-                methodTypeArgs.Push(tid);
-            }
-            return;
-        }
-
-        int extOffset = extensionRecvTypeId >= 0 ? 1 : 0;
-        var argToParam = new Vec<int>(callArgCount);
-        var paramToArg = new Vec<int>(fd.ParamCount - extOffset);
-        if (!TryMapCallArgsToParams(in fd, extOffset, callArgExtraStart, callArgCount, in ast, ref argToParam, ref paramToArg, out _))
-        {
-            argToParam.Clear();
-            for (int a = 0; a < callArgCount; a++) argToParam.Push(a);
-        }
-
-        var actualArgTypes = new Vec<int>(callArgCount);
-        fctx.InferDepth += 1;
-        for (int a = 0; a < callArgCount; a++)
-        {
-            AstNode argNode = ast.Nodes[ast.Extra[callArgExtraStart + a]];
-            if (CallArgBits.Mode(in argNode) == PassMode.Out && argNode.C < -1 && argNode.C != -2 &&
-                DeclaredOutArgumentTypeNode(in argNode) < 0)
-            {
-                actualArgTypes.Push(TypeIds.Error);
-                continue;
-            }
-            int actualT = InferCallArgActualType(in argNode, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            actualArgTypes.Push(actualT);
-            if (argNode.C >= 0 && CallArgBits.Mode(in argNode) == PassMode.Out) PushSpeculativeOutArg(in argNode, actualT, ref fctx);
-        }
-        fctx.LeaveSpeculativeInfer();
-
-        for (int tp = 0; tp < fd.TypeParamCount; tp++)
-        {
-            int tpName = ast.Extra[fd.TypeParamStart + tp];
-            int inferred = InferMethodTypeParamFromArgs(in fd, extensionRecvTypeId, extOffset, argToParam.AsReadOnlySpan(),
-                callArgExtraStart, callArgCount, actualArgTypes.AsReadOnlySpan(), tpName, in fctx, in ast, in ta, in bctx, in types);
-            if (inferred < 0) inferred = TypeIds.I32;
-            if (types.IsLinear(inferred, in ast))
-            {
-                diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot instantiate user generic method."u8);
-            }
-            methodTypeArgs.Push(inferred);
-        }
     }
 
     private static bool TryMapCallArgsToParams(in FuncDecl fd, int extOffset, int callArgExtraStart, int callArgCount, in AstArena ast, ref Vec<int> argToParam, ref Vec<int> paramToArg, out bool usesDefaults) => TryMapCallArgsToParams(in fd, extOffset, callArgExtraStart, callArgCount, in ast, ref argToParam, ref paramToArg, out usesDefaults, 0);
@@ -13319,14 +13752,11 @@ public static class FuncLowerer
         }
     }
 
-    private static int EmitResolvedUserCall(int funcDeclId, int ownerTypeId, int preLoweredRecvPlace, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, int tokIdx, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags) => EmitResolvedUserCall(funcDeclId, ownerTypeId, preLoweredRecvPlace, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
-
-    private static int EmitResolvedUserCall(
+    private static int EmitResolvedUserCallWithTypeArgs(
         int funcDeclId,
         int ownerTypeId,
         int preLoweredRecvPlace,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
+        ReadOnlySpan<int> methodTypeArgs,
         int callArgExtraStart,
         int callArgCount,
         int tokIdx,
@@ -13343,10 +13773,12 @@ public static class FuncLowerer
         FuncDecl fd = ast.Funcs[funcDeclId];
         Token tok = ta.Tokens[tokIdx];
 
-        var methodTypeArgs = new Vec<int>(fd.TypeParamCount);
-        ResolveMethodTypeArgumentsForCall(in fd, ownerTypeId, -1, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, tok, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, ref methodTypeArgs);
-
-        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, ownerTypeId, methodTypeArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        for (int i = 0; i < methodTypeArgs.Length; i++)
+        {
+            if (types.IsLinear(methodTypeArgs[i], in ast))
+                diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot instantiate a generic method."u8);
+        }
+        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, ownerTypeId, methodTypeArgs, in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         if (instId < 0)
         {
             return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
@@ -13401,12 +13833,11 @@ public static class FuncLowerer
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, fnInst.ReturnTypeId, tokIdx));
     }
 
-    private static int EmitResolvedRefUserCall(
+    private static int EmitResolvedRefUserCallWithTypeArgs(
         int funcDeclId,
         int ownerTypeId,
         int preLoweredRecvPlace,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
+        ReadOnlySpan<int> methodTypeArgs,
         int callArgExtraStart,
         int callArgCount,
         int tokIdx,
@@ -13423,10 +13854,12 @@ public static class FuncLowerer
     {
         FuncDecl fd = ast.Funcs[funcDeclId];
         Token tok = ta.Tokens[tokIdx];
-        var methodTypeArgs = new Vec<int>(fd.TypeParamCount);
-        ResolveMethodTypeArgumentsForCall(in fd, ownerTypeId, -1, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, tok, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, ref methodTypeArgs);
-
-        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, ownerTypeId, methodTypeArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        for (int i = 0; i < methodTypeArgs.Length; i++)
+        {
+            if (types.IsLinear(methodTypeArgs[i], in ast))
+                diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot instantiate a generic method."u8);
+        }
+        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, ownerTypeId, methodTypeArgs, in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         if (instId < 0)
         {
             targetTypeId = TypeIds.I32;
@@ -13514,12 +13947,11 @@ public static class FuncLowerer
         return new MirCallArg(PassMode.Ref, refPl, tokIdx);
     }
 
-    private static int EmitResolvedExtensionCall(
+    private static int EmitResolvedExtensionCallWithTypeArgs(
         int funcDeclId,
         int recvExprId,
         int recvTypeId,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
+        ReadOnlySpan<int> methodTypeArgs,
         int callArgExtraStart,
         int callArgCount,
         int tokIdx,
@@ -13534,15 +13966,12 @@ public static class FuncLowerer
     {
         FuncDecl fd = ast.Funcs[funcDeclId];
         Token tok = ta.Tokens[tokIdx];
-        var methodTypeArgs = new Vec<int>(fd.TypeParamCount);
-        // Type arguments are inferred from the arguments before the receiver is
-        // lowered, so the receiver's declarations are put in scope for them.
-        bool infersTypeArgs = fd.TypeParamCount > 0 && explicitMethodTaCount != fd.TypeParamCount;
-        EnterReceiverScope(recvExprId, infersTypeArgs, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-        ResolveMethodTypeArgumentsForCall(in fd, -1, recvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, tok, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, ref methodTypeArgs);
-        fctx.LeaveSpeculativeInfer();
-
-        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, -1, methodTypeArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        for (int i = 0; i < methodTypeArgs.Length; i++)
+        {
+            if (types.IsLinear(methodTypeArgs[i], in ast))
+                diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot instantiate a generic method."u8);
+        }
+        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, -1, methodTypeArgs, in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         if (instId < 0)
         {
             return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
@@ -13581,12 +14010,11 @@ public static class FuncLowerer
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, fnInst.ReturnTypeId, tokIdx));
     }
 
-    private static int EmitResolvedRefExtensionCall(
+    private static int EmitResolvedRefExtensionCallWithTypeArgs(
         int funcDeclId,
         int recvExprId,
         int recvTypeId,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
+        ReadOnlySpan<int> methodTypeArgs,
         int callArgExtraStart,
         int callArgCount,
         int tokIdx,
@@ -13603,15 +14031,12 @@ public static class FuncLowerer
     {
         FuncDecl fd = ast.Funcs[funcDeclId];
         Token tok = ta.Tokens[tokIdx];
-        var methodTypeArgs = new Vec<int>(fd.TypeParamCount);
-        // Type arguments are inferred from the arguments before the receiver is
-        // lowered, so the receiver's declarations are put in scope for them.
-        bool infersTypeArgs = fd.TypeParamCount > 0 && explicitMethodTaCount != fd.TypeParamCount;
-        EnterReceiverScope(recvExprId, infersTypeArgs, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-        ResolveMethodTypeArgumentsForCall(in fd, -1, recvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, tok, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, ref methodTypeArgs);
-        fctx.LeaveSpeculativeInfer();
-
-        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, -1, methodTypeArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+        for (int i = 0; i < methodTypeArgs.Length; i++)
+        {
+            if (types.IsLinear(methodTypeArgs[i], in ast))
+                diags.ReportTok(VibCodes.LinearViolation, tok, "Linear IDisposable resource cannot instantiate a generic method."u8);
+        }
+        int instId = DeclBinder.EnsureFuncInstance(funcDeclId, -1, methodTypeArgs, in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         if (instId < 0)
         {
             targetTypeId = TypeIds.I32;
@@ -13687,29 +14112,70 @@ public static class FuncLowerer
         }
     }
 
+    private static int PotentialCoreExtension(int recvType, int nameId, int arity, int count, in BinderCtx bctx, in TypeTable types, in Interner names)
+    {
+        TypeInfo recv = types.Items[recvType];
+        if (arity == 0 && count == 0)
+        {
+            if (recvType == TypeIds.Str && nameId == bctx.IdAsUtf8) return CoreIntrinsicKinds.StrAsUtf8Ext;
+            if (recvType == TypeIds.Str && nameId == bctx.IdLines) return CoreIntrinsicKinds.StrLinesExt;
+            if ((recv.Kind == TypeKinds.Span || recv.Kind == TypeKinds.ReadOnlySpan) && recv.A == TypeIds.U8 && nameId == bctx.IdLines)
+                return CoreIntrinsicKinds.SpanLinesExt;
+        }
+        if (recv.Kind != TypeKinds.Option || arity > 1) return 0;
+        ReadOnlySpan<byte> name = names.Text(nameId);
+        if (count == 0 && Bytes.Eq(name, "AsRef"u8)) return CoreIntrinsicKinds.OptionAsRefExt;
+        if (count == 0 && Bytes.Eq(name, "AsMut"u8) && types.SatisfiesTypeConstraint(recv.A, DeclFlags.ClassConstraint)) return CoreIntrinsicKinds.OptionAsMutExt;
+        if (count == 0 && Bytes.Eq(name, "Take"u8)) return CoreIntrinsicKinds.OptionTakeExt;
+        if (count == 1 && Bytes.Eq(name, "Replace"u8)) return CoreIntrinsicKinds.OptionReplaceExt;
+        return 0;
+    }
+
+    private static bool IsCoreExtensionVisible(int kind, int nsCursor, int tier, int uStart, int uCount, in AstArena ast, in BinderCtx bctx)
+    {
+        if (tier == 0) return nsCursor == bctx.IdVibranium;
+        if (nsCursor < 0) return true;
+        int owner = kind == CoreIntrinsicKinds.SpanLinesExt ? BuiltinStaticIds.Utf8SpanExtensions :
+            (kind >= CoreIntrinsicKinds.OptionAsRefExt ? BuiltinStaticIds.OptionExtensions : BuiltinStaticIds.StringUtf8Extensions);
+        for (int u = 0; u < uCount; u++)
+        {
+            int ui = ast.Extra[uStart + u];
+            if (ui < 0 || ui >= bctx.UsingBoundKind.Count) continue;
+            UsingEntry ue = ast.Usings[ui];
+            if (ue.EnclosingNsId != nsCursor) continue;
+            int boundKind = bctx.UsingBoundKind[ui];
+            int boundId = bctx.UsingBoundId[ui];
+            if ((ue.Kind == UsingKinds.Namespace && boundKind == 1 && boundId == bctx.IdVibranium) ||
+                (ue.Kind == UsingKinds.Static && boundKind == 3 && boundId == owner)) return true;
+        }
+        return false;
+    }
+
     private static int ResolveMemberMethodCall(in AstNode callee, int tokIdx, int recvType, int argStart, int argCount,
         bool naturalInference, bool recvDeclares, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names,
-        ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isExtension, out bool isAmbiguous, out int resolvedRetType)
+        ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isExtension, out int winnerKind, out int resolvedRetType,
+        out Vec<int> winningMethodTypeArgs)
     {
         isExtension = false;
-        isAmbiguous = false;
+        winnerKind = OverloadWinnerKinds.None;
         resolvedRetType = TypeIds.Void;
+        winningMethodTypeArgs = new Vec<int>();
         var instances = new Vec<int>();
         var extensions = new Vec<int>();
         TypeInfo recv = types.Items[recvType];
         if (recv.Kind == TypeKinds.Class || recv.Kind == TypeKinds.Struct)
-            CollectTypeMethodCandidates(recv.A, callee.B, allowInstance: true, allowStatic: false, isCtor: false, ref fctx, in ast, in bctx, ref instances);
-        if (instances.Count == 0)
-        {
-            CollectExtensionCandidates(callee.B, ref fctx, in ast, in bctx, ref extensions);
-            if (extensions.Count == 0) return -1;
-        }
+            CollectTypeMethodCandidates(recv.A, callee.B, true, false, false, ref fctx, in ast, in bctx, ref instances);
+        int synthetic = PotentialCoreExtension(recvType, callee.B, callee.D, argCount, in bctx, in types, in names);
+        CollectExtensionCandidates(callee.B, ref fctx, in ast, in bctx, ref extensions);
+        if (instances.Count == 0 && extensions.Count == 0 && synthetic == 0) return -1;
 
-        bool openedReceiverScope = !naturalInference;
-        if (openedReceiverScope) EnterReceiverScope(callee.A, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        if (!naturalInference) EnterReceiverScope(callee.A, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         fctx.InferDepth += 1;
+        var exprs = new Vec<int>(argCount);
+        var argTypes = new Vec<int>(argCount);
+        var modes = new Vec<int>(argCount);
         InferCallArgFacts(argStart, argCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
-            out Vec<int> exprs, out Vec<int> argTypes, out Vec<int> modes);
+            ref exprs, ref argTypes, ref modes);
         var owners = new Vec<int>();
         var inferredOutTypes = new Vec<int>();
         int best = -1;
@@ -13717,76 +14183,48 @@ public static class FuncLowerer
         {
             best = ResolveBestOverloadWithPrecomputedArgs(instances.AsReadOnlySpan(), owners.AsReadOnlySpan(), recvType, -1, callee.C, callee.D,
                 argStart, exprs.AsReadOnlySpan(), argTypes.AsReadOnlySpan(), modes.AsReadOnlySpan(), ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
-                out isAmbiguous, out resolvedRetType, out _, out _, out inferredOutTypes, false, -1);
-            if (best >= 0 && fctx.TpNames.Count > 0 && HasConflictingGenericBodyExtension(in callee, tokIdx, recvType, argStart,
-                exprs.AsReadOnlySpan(), argTypes.AsReadOnlySpan(), modes.AsReadOnlySpan(), ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
-            {
-                isAmbiguous = true;
-                best = -1;
-                naturalInference = false; // Keep the conflict on the instance tier, not on the fallback.
-            }
+                out winnerKind, out resolvedRetType, out _, out winningMethodTypeArgs, ref inferredOutTypes, false, -1);
         }
-        if (best < 0 && (!isAmbiguous || naturalInference))
+        if (winnerKind == OverloadWinnerKinds.None)
         {
             isExtension = true;
-            isAmbiguous = false;
-            // The pre-existing extension fallback retains its candidate set.
-            if (instances.Count > 0) CollectExtensionCandidates(callee.B, ref fctx, in ast, in bctx, ref extensions);
-            if (extensions.Count > 0)
+            GetActiveUsingSlice(-1, tokIdx, in fctx, in ast, in ta, out int unit, out int ns, out _, out int usingStart, out int usingCount);
+            int step = 0;
+            bool seenCore = false;
+            while (winnerKind == OverloadWinnerKinds.None && DeclBinder.TryStepEnclosingNamespace(ns, ref step, in ast, in names, out int cursor))
             {
-                best = ResolveBestOverloadWithPrecomputedArgs(extensions.AsReadOnlySpan(), owners.AsReadOnlySpan(), -1, recvType, callee.C, callee.D,
-                    argStart, exprs.AsReadOnlySpan(), argTypes.AsReadOnlySpan(), modes.AsReadOnlySpan(), ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
-                    out isAmbiguous, out resolvedRetType, out _, out _, out inferredOutTypes, false, -1);
+                for (int tier = 0; tier < 2; tier++)
+                {
+                    var candidates = new Vec<int>();
+                    for (int i = 0; i < extensions.Count; i++)
+                    {
+                        int id = extensions[i];
+                        if (id < 0) continue;
+                        int ownerId = ast.Funcs[id].OwnerDeclId;
+                        if (ownerId < 0 || (unit == UnitKinds.Std && ast.Types[ownerId].UnitKind == UnitKinds.App)) continue;
+                        int ownerNs = ast.Types[ownerId].NsId;
+                        bool visible = tier == 0 ? ownerNs == cursor : IsExtensionImportedAtTier(ownerId, ownerNs, cursor, usingStart, usingCount, in ast, in bctx);
+                        if (!visible) continue;
+                        candidates.Push(id);
+                        extensions[i] = -1;
+                    }
+                    if (!seenCore && synthetic != 0 && IsCoreExtensionVisible(synthetic, cursor, tier, usingStart, usingCount, in ast, in bctx))
+                    {
+                        candidates.Push(-synthetic);
+                        seenCore = true;
+                    }
+                    if (candidates.Count == 0) continue;
+                    best = ResolveBestOverloadWithPrecomputedArgs(candidates.AsReadOnlySpan(), owners.AsReadOnlySpan(), -1, recvType, callee.C, callee.D,
+                        argStart, exprs.AsReadOnlySpan(), argTypes.AsReadOnlySpan(), modes.AsReadOnlySpan(), ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
+                        out winnerKind, out resolvedRetType, out _, out winningMethodTypeArgs, ref inferredOutTypes, false, -1);
+                    if (winnerKind != OverloadWinnerKinds.None) break;
+                }
             }
         }
         fctx.LeaveSpeculativeInfer();
-        if (best >= 0) BindInferredOutArgs(argStart, argCount, inferredOutTypes.AsReadOnlySpan(), ref fctx, in ast);
-        if (openedReceiverScope) fctx.LeaveSpeculativeInfer();
+        if (winnerKind == OverloadWinnerKinds.User) BindInferredOutArgs(argStart, argCount, inferredOutTypes.AsReadOnlySpan(), ref fctx, in ast);
+        if (!naturalInference) fctx.LeaveSpeculativeInfer();
         return best;
-    }
-
-    private static bool HasConflictingGenericBodyExtension(in AstNode callee, int tokIdx, int recvType, int argStart,
-        ReadOnlySpan<int> exprs, ReadOnlySpan<int> argTypes, ReadOnlySpan<int> modes, ref FuncLowerCtx fctx, in AstArena ast,
-        in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
-    {
-        var extensions = new Vec<int>();
-        CollectExtensionCandidates(callee.B, ref fctx, in ast, in bctx, ref extensions);
-        if (extensions.Count == 0) return false;
-
-        GetActiveUsingSlice(-1, tokIdx, in fctx, in ast, in ta, out _, out int curNs, out _, out int uStart, out int uCount);
-        var owners = new Vec<int>();
-        int step = 0;
-        while (DeclBinder.TryStepEnclosingNamespace(curNs, ref step, in ast, in names, out int nsCursor))
-        {
-            // In an enclosing namespace, direct extensions take precedence over imported extensions.
-            for (int tier = 0; tier < 2; tier++)
-            {
-                var tierCands = new Vec<int>();
-                for (int i = 0; i < extensions.Count; i++)
-                {
-                    int id = extensions[i];
-                    if (id < 0) continue;
-                    int ownerId = ast.Funcs[id].OwnerDeclId;
-                    if (ownerId < 0) continue;
-                    int ownerNs = ast.Types[ownerId].NsId;
-                    bool visible = tier == 0 ? ownerNs == nsCursor :
-                        IsExtensionImportedAtTier(ownerId, ownerNs, nsCursor, uStart, uCount, in ast, in bctx);
-                    if (!visible) continue;
-                    tierCands.Push(id);
-                    extensions[i] = -1; // A repeated import cannot change this candidate's applicability.
-                }
-                if (tierCands.Count == 0) continue;
-                int varMark = fctx.Vars.Count;
-                int diagMark = diags.Items.Count;
-                int best = ResolveBestOverloadWithPrecomputedArgs(tierCands.AsReadOnlySpan(), owners.AsReadOnlySpan(), -1, recvType, callee.C, callee.D,
-                    argStart, exprs, argTypes, modes, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
-                    out bool amb, out _, out _, out bool hasTypeParam, out _, false, -1);
-                fctx.Vars.Truncate(varMark);
-                diags.Items.Truncate(diagMark);
-                if ((amb || best >= 0) && hasTypeParam) return true;
-            }
-        }
-        return false;
     }
 
     private static bool IsExtensionImportedAtTier(int ownerId, int ownerNs, int nsCursor, int uStart, int uCount, in AstArena ast, in BinderCtx bctx)
@@ -13958,16 +14396,15 @@ public static class FuncLowerer
             int tArg;
             if (explicitMethodTaCount == 1)
             {
-                tArg = DeclBinder.ResolveTypeNode(ast.Extra[explicitMethodTaStart], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                if (tArg <= 0 || tArg == TypeIds.Error || ClassifyImplicitExpressionConversion(a0.B, argT, tArg, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0)
+                tArg = DeclBinder.ResolveTypeNode(ast.Extra[explicitMethodTaStart], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, false, true);
+                if (!IsValidPreludeWrapTypeArg(calleeNameId, tArg, in bctx, in types) || ClassifyImplicitExpressionConversion(a0.B, argT, tArg, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0)
                 {
                     return;
                 }
             }
             else
             {
-                if (argT <= 0 || argT == TypeIds.Void || argT == TypeIds.Error) return;
-                if (calleeNameId != bctx.IdMove && types.IsView(argT)) return;
+                if (!IsValidPreludeWrapTypeArg(calleeNameId, argT, in bctx, in types)) return;
                 tArg = argT;
             }
             int retT = calleeNameId == bctx.IdSome ? types.MakeSomeWrap(tArg) :
@@ -13985,151 +14422,46 @@ public static class FuncLowerer
         }
     }
 
-    private static int ResolveBestOverload(ReadOnlySpan<int> candIds, int ownerTypeId, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isAmbiguous, out int resolvedReturnTypeId) => ResolveBestOverload(candIds, ownerTypeId, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, false, -1);
+    private static int ResolveBestOverload(ReadOnlySpan<int> candIds, int ownerTypeId, int extensionRecvTypeId,
+        int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags,
+        out bool isAmbiguous, out int resolvedReturnTypeId) => ResolveBestOverload(candIds, ownerTypeId, extensionRecvTypeId,
+            explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names,
+            ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, out _);
 
-    private static int ResolveBestOverload(ReadOnlySpan<int> candIds, int ownerTypeId, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isAmbiguous, out int resolvedReturnTypeId, bool includePreludeCompetitors) => ResolveBestOverload(candIds, ownerTypeId, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, includePreludeCompetitors, -1);
-
-    private static int ResolveBestOverload(
-        ReadOnlySpan<int> candIds,
-        int ownerTypeId,
-        int extensionRecvTypeId,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
-        int callArgExtraStart,
-        int callArgCount,
-        ref FuncLowerCtx fctx,
-        in AstArena ast,
-        in TokenArena ta,
-        in Interner names,
-        ref BinderCtx bctx,
-        ref TypeTable types,
-        ref DiagnosticBag diags,
-        out bool isAmbiguous,
-        out int resolvedReturnTypeId,
-        bool includePreludeCompetitors,
-        int preludeCalleeNameId)
-    {
-        var emptyOwners = new Vec<int>();
-        return ResolveBestOverloadWithOwners(
-            candIds,
-            emptyOwners.AsReadOnlySpan(),
-            ownerTypeId,
-            extensionRecvTypeId,
-            explicitMethodTaStart,
-            explicitMethodTaCount,
-            callArgExtraStart,
-            callArgCount,
-            ref fctx,
-            in ast,
-            in ta,
-            in names,
-            ref bctx,
-            ref types,
-            ref diags,
-            out isAmbiguous,
-            out resolvedReturnTypeId,
-            out _,
-            includePreludeCompetitors,
-            preludeCalleeNameId);
-    }
-
-    private static int ResolveBestOverloadWithOwners(ReadOnlySpan<int> candIds, ReadOnlySpan<int> perCandOwnerTypeIds, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isAmbiguous, out int resolvedReturnTypeId, out int resolvedOwnerTypeId) => ResolveBestOverloadWithOwners(candIds, perCandOwnerTypeIds, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, out resolvedOwnerTypeId, false, -1);
-
-    private static int ResolveBestOverloadWithOwners(ReadOnlySpan<int> candIds, ReadOnlySpan<int> perCandOwnerTypeIds, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isAmbiguous, out int resolvedReturnTypeId, out int resolvedOwnerTypeId, bool includePreludeCompetitors) => ResolveBestOverloadWithOwners(candIds, perCandOwnerTypeIds, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, out resolvedOwnerTypeId, includePreludeCompetitors, -1);
-
-    private static int ResolveBestOverloadWithOwners(
-        ReadOnlySpan<int> candIds,
-        ReadOnlySpan<int> perCandOwnerTypeIds,
-        int extensionRecvTypeId,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
-        int callArgExtraStart,
-        int callArgCount,
-        ref FuncLowerCtx fctx,
-        in AstArena ast,
-        in TokenArena ta,
-        in Interner names,
-        ref BinderCtx bctx,
-        ref TypeTable types,
-        ref DiagnosticBag diags,
-        out bool isAmbiguous,
-        out int resolvedReturnTypeId,
-        out int resolvedOwnerTypeId,
-        bool includePreludeCompetitors,
-        int preludeCalleeNameId) =>
-        ResolveBestOverloadWithOwners(
-            candIds,
-            perCandOwnerTypeIds,
-            -1,
-            extensionRecvTypeId,
-            explicitMethodTaStart,
-            explicitMethodTaCount,
-            callArgExtraStart,
-            callArgCount,
-            ref fctx,
-            in ast,
-            in ta,
-            in names,
-            ref bctx,
-            ref types,
-            ref diags,
-            out isAmbiguous,
-            out resolvedReturnTypeId,
-            out resolvedOwnerTypeId,
-            includePreludeCompetitors,
-            preludeCalleeNameId);
-
-    private static int ResolveBestOverloadWithOwners(ReadOnlySpan<int> candIds, ReadOnlySpan<int> perCandOwnerTypeIds, int defaultOwnerTypeId, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isAmbiguous, out int resolvedReturnTypeId, out int resolvedOwnerTypeId) => ResolveBestOverloadWithOwners(candIds, perCandOwnerTypeIds, defaultOwnerTypeId, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, out resolvedOwnerTypeId, false, -1);
-
-    private static int ResolveBestOverloadWithOwners(ReadOnlySpan<int> candIds, ReadOnlySpan<int> perCandOwnerTypeIds, int defaultOwnerTypeId, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out bool isAmbiguous, out int resolvedReturnTypeId, out int resolvedOwnerTypeId, bool includePreludeCompetitors) => ResolveBestOverloadWithOwners(candIds, perCandOwnerTypeIds, defaultOwnerTypeId, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId, out resolvedOwnerTypeId, includePreludeCompetitors, -1);
-
-    private static int ResolveBestOverloadWithOwners(
-        ReadOnlySpan<int> candIds,
-        ReadOnlySpan<int> perCandOwnerTypeIds,
-        int defaultOwnerTypeId,
-        int extensionRecvTypeId,
-        int explicitMethodTaStart,
-        int explicitMethodTaCount,
-        int callArgExtraStart,
-        int callArgCount,
-        ref FuncLowerCtx fctx,
-        in AstArena ast,
-        in TokenArena ta,
-        in Interner names,
-        ref BinderCtx bctx,
-        ref TypeTable types,
-        ref DiagnosticBag diags,
-        out bool isAmbiguous,
-        out int resolvedReturnTypeId,
-        out int resolvedOwnerTypeId,
-        bool includePreludeCompetitors,
-        int preludeCalleeNameId)
+    private static int ResolveBestOverload(ReadOnlySpan<int> candIds, int ownerTypeId, int extensionRecvTypeId,
+        int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags,
+        out bool isAmbiguous, out int resolvedReturnTypeId, out Vec<int> winningMethodTypeArgs)
     {
         isAmbiguous = false;
+        winningMethodTypeArgs = new Vec<int>();
         resolvedReturnTypeId = TypeIds.Void;
-        resolvedOwnerTypeId = defaultOwnerTypeId;
-        if (candIds.Length == 0 && !includePreludeCompetitors) return -1;
+        if (candIds.Length == 0) return -1;
+        var emptyOwners = new Vec<int>();
 
         fctx.InferDepth += 1;
+        var actualArgExprs = new Vec<int>(callArgCount);
+        var actualArgTypes = new Vec<int>(callArgCount);
+        var actualArgModes = new Vec<int>(callArgCount);
         InferCallArgFacts(callArgExtraStart, callArgCount, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
-            out Vec<int> actualArgExprs, out Vec<int> actualArgTypes, out Vec<int> actualArgModes);
-        int best = ResolveBestOverloadWithPrecomputedArgs(candIds, perCandOwnerTypeIds, defaultOwnerTypeId, extensionRecvTypeId,
+            ref actualArgExprs, ref actualArgTypes, ref actualArgModes);
+        var inferredOutTypes = new Vec<int>();
+        int best = ResolveBestOverloadWithPrecomputedArgs(candIds, emptyOwners.AsReadOnlySpan(), ownerTypeId, extensionRecvTypeId,
             explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, actualArgExprs.AsReadOnlySpan(), actualArgTypes.AsReadOnlySpan(), actualArgModes.AsReadOnlySpan(),
-            ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out isAmbiguous, out resolvedReturnTypeId,
-            out resolvedOwnerTypeId, out _, out Vec<int> inferredOutTypes, includePreludeCompetitors, preludeCalleeNameId);
+            ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int winnerKind, out resolvedReturnTypeId,
+            out _, out winningMethodTypeArgs, ref inferredOutTypes, false, -1);
+        isAmbiguous = winnerKind == OverloadWinnerKinds.Ambiguous;
         fctx.LeaveSpeculativeInfer();
         BindInferredOutArgs(callArgExtraStart, callArgCount, inferredOutTypes.AsReadOnlySpan(), ref fctx, in ast);
         return best;
     }
 
-    // Let all tiers share these facts and their left-to-right speculative argument scope.
+    // The caller owns the scratch vectors, and all tiers share the same lexical walk.
     private static void InferCallArgFacts(int callArgExtraStart, int callArgCount, ref FuncLowerCtx fctx, in AstArena ast,
         in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags,
-        out Vec<int> actualArgExprs, out Vec<int> actualArgTypes, out Vec<int> actualArgModes)
+        ref Vec<int> actualArgExprs, ref Vec<int> actualArgTypes, ref Vec<int> actualArgModes)
     {
-        actualArgTypes = new Vec<int>(callArgCount);
-        actualArgModes = new Vec<int>(callArgCount);
-        actualArgExprs = new Vec<int>(callArgCount);
         for (int a = 0; a < callArgCount; a++)
         {
             AstNode cArg = ast.Nodes[ast.Extra[callArgExtraStart + a]];
@@ -14156,20 +14488,22 @@ public static class FuncLowerer
     private static int ResolveBestOverloadWithPrecomputedArgs(ReadOnlySpan<int> candIds, ReadOnlySpan<int> perCandOwnerTypeIds, int defaultOwnerTypeId, int extensionRecvTypeId,
         int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, ReadOnlySpan<int> actualArgExprs, ReadOnlySpan<int> actualArgTypes, ReadOnlySpan<int> actualArgModes,
         ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags,
-        out bool isAmbiguous, out int resolvedReturnTypeId, out int resolvedOwnerTypeId, out bool anyApplicableHasTypeParam, out Vec<int> inferredOutTypes,
+        out int winnerKind, out int resolvedReturnTypeId, out int resolvedOwnerTypeId, out Vec<int> winningMethodTypeArgs, ref Vec<int> inferredOutTypes,
         bool includePreludeCompetitors, int preludeCalleeNameId)
     {
-        isAmbiguous = false;
+        winnerKind = OverloadWinnerKinds.None;
         resolvedReturnTypeId = TypeIds.Void;
         resolvedOwnerTypeId = defaultOwnerTypeId;
-        anyApplicableHasTypeParam = false;
-        inferredOutTypes = new Vec<int>();
+        winningMethodTypeArgs = new Vec<int>();
+        inferredOutTypes.Clear();
         int callArgCount = actualArgTypes.Length;
         int stride = callArgCount + 1;
         var appFuncIds = new Vec<int>(candIds.Length);
         var appOwnerTypeIds = new Vec<int>(candIds.Length);
         var appRetTypes = new Vec<int>(candIds.Length);
         var appUsesDefaults = new Vec<int>(candIds.Length);
+        var appMethodStarts = new Vec<int>(candIds.Length);
+        var appMethodArgs = new Vec<int>();
         var appParamTypes = new Vec<int>(candIds.Length * stride);
         var appParamModes = new Vec<int>(candIds.Length * stride);
         var appParamTypeNodes = new Vec<int>(candIds.Length * stride);
@@ -14181,7 +14515,17 @@ public static class FuncLowerer
             var candPTypes = new Vec<int>(stride);
             var candPModes = new Vec<int>(stride);
             var candPTypeNodes = new Vec<int>(stride);
-            if (TryEvaluateCandidate(
+            bool applicable;
+            int candRetT;
+            bool candUsesDef = false;
+            var candMethodArgs = new Vec<int>();
+            if (fId < 0)
+            {
+                applicable = TryEvaluateCoreExtension(-fId, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount,
+                    callArgExtraStart, actualArgTypes, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags,
+                    ref candPTypes, ref candPModes, ref candPTypeNodes, out candRetT);
+            }
+            else applicable = TryEvaluateCandidate(
                 fId,
                 candOwnerTid,
                 extensionRecvTypeId,
@@ -14200,9 +14544,13 @@ public static class FuncLowerer
                 ref candPTypes,
                 ref candPModes,
                 ref candPTypeNodes,
-                out int candRetT,
-                out bool candUsesDef))
+                out candRetT,
+                out candUsesDef,
+                ref candMethodArgs, 0);
+            if (applicable)
             {
+                appMethodStarts.Push(appMethodArgs.Count);
+                appMethodArgs.Extend(candMethodArgs.AsReadOnlySpan());
                 appFuncIds.Push(fId);
                 appOwnerTypeIds.Push(candOwnerTid);
                 appRetTypes.Push(candRetT);
@@ -14283,21 +14631,21 @@ public static class FuncLowerer
                     break;
                 }
             }
-            if (winIdx < 0) isAmbiguous = true;
+            if (winIdx < 0) winnerKind = OverloadWinnerKinds.Ambiguous;
         }
 
-        if (winIdx < 0)
-        {
-            for (int i = 0; i < appFuncIds.Count; i++)
-            {
-                if (FuncDeclHasTypeParam(appFuncIds[i], in ast)) { anyApplicableHasTypeParam = true; break; }
-            }
-            return -1;
-        }
+        if (winIdx < 0) return -1;
 
+        int winnerId = appFuncIds[winIdx];
         resolvedReturnTypeId = appRetTypes[winIdx];
         resolvedOwnerTypeId = winIdx < userAppCount ? appOwnerTypeIds[winIdx] : -1;
-        anyApplicableHasTypeParam = FuncDeclHasTypeParam(appFuncIds[winIdx], in ast);
+        winnerKind = winnerId >= 0 ? OverloadWinnerKinds.User : (winnerId < -11 ? OverloadWinnerKinds.SyntheticCoreExt : OverloadWinnerKinds.Prelude);
+        if (winnerId >= 0)
+        {
+            int start = appMethodStarts[winIdx];
+            int count = ast.Funcs[winnerId].TypeParamCount;
+            winningMethodTypeArgs.Extend(appMethodArgs.AsReadOnlySpan().Slice(start, count));
+        }
         if (fctx.InferDepth > 1)
         {
             for (int a = 0; a < callArgCount; a++)
@@ -14306,10 +14654,48 @@ public static class FuncLowerer
                 if (CallArgBits.Mode(in cArg) == PassMode.Out && cArg.C == -1) inferredOutTypes.Push(appParamTypes[winIdx * stride + a + 1]);
             }
         }
-        return appFuncIds[winIdx];
+        return winnerKind == OverloadWinnerKinds.SyntheticCoreExt ? -winnerId : winnerId;
     }
 
-    private static bool TryEvaluateCandidate(int funcDeclId, int ownerTypeId, int extensionRecvTypeId, int explicitMethodTaStart, int explicitMethodTaCount, int callArgExtraStart, int callArgCount, ReadOnlySpan<int> actualArgTypes, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, ref Vec<int> outParamTypes, ref Vec<int> outParamModes, ref Vec<int> outParamTypeNodes, out int resolvedRetType, out bool usesDefaults) => TryEvaluateCandidate(funcDeclId, ownerTypeId, extensionRecvTypeId, explicitMethodTaStart, explicitMethodTaCount, callArgExtraStart, callArgCount, actualArgTypes, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, ref outParamTypes, ref outParamModes, ref outParamTypeNodes, out resolvedRetType, out usesDefaults, 0);
+    private static bool TryEvaluateCoreExtension(int kind, int recvType, int typeArgStart, int typeArgCount, int argStart,
+        ReadOnlySpan<int> actualTypes, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names,
+        ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, ref Vec<int> formals, ref Vec<int> modes, ref Vec<int> nodes, out int ret)
+    {
+        ret = TypeIds.Void;
+        TypeInfo recv = types.Items[recvType];
+        bool opt = kind >= CoreIntrinsicKinds.OptionAsRefExt;
+        if (opt && typeArgCount == 1)
+        {
+            var scratch = new DiagnosticBag(2);
+            int explicitType = DeclBinder.ResolveTypeNode(ast.Extra[typeArgStart], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(),
+                in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true);
+            if (explicitType != recv.A) return false;
+        }
+        int roBytes = types.MakeSpan(TypeIds.U8, true);
+        formals.Push(kind == CoreIntrinsicKinds.SpanLinesExt ? roBytes : recvType);
+        modes.Push((int)(!opt ? PassMode.ByValue : (kind == CoreIntrinsicKinds.OptionAsRefExt ? PassMode.In : PassMode.Ref)));
+        nodes.Push(-1);
+        if (kind == CoreIntrinsicKinds.OptionReplaceExt)
+        {
+            AstNode a = ast.Nodes[ast.Extra[argStart]];
+            if (CallArgBits.Mode(in a) != PassMode.ByValue || !CheckSingleNamedArg(in a, "replacement"u8, in names) ||
+                ClassifyImplicitExpressionConversion(a.B, actualTypes[0], recvType, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0)
+                return false;
+            formals.Push(recvType);
+            modes.Push((int)PassMode.ByValue);
+            nodes.Push(-1);
+        }
+        switch (kind)
+        {
+            case CoreIntrinsicKinds.StrAsUtf8Ext: ret = roBytes; break;
+            case CoreIntrinsicKinds.StrLinesExt:
+            case CoreIntrinsicKinds.SpanLinesExt: ret = TypeIds.Utf8Lines; break;
+            case CoreIntrinsicKinds.OptionAsRefExt: ret = types.MakeOptionRef(recv.A); break;
+            case CoreIntrinsicKinds.OptionAsMutExt: ret = types.MakeOptionMut(recv.A); break;
+            default: ret = recvType; break;
+        }
+        return true;
+    }
 
     private static bool TryEvaluateCandidate(
         int funcDeclId,
@@ -14332,10 +14718,13 @@ public static class FuncLowerer
         ref Vec<int> outParamTypeNodes,
         out int resolvedRetType,
         out bool usesDefaults,
+        ref Vec<int> methodArgs,
         int excludeTrailingParams)
     {
         resolvedRetType = TypeIds.Void;
         usesDefaults = false;
+        methodArgs.Clear();
+        var scratch = new DiagnosticBag(2);
         FuncDecl fd = ast.Funcs[funcDeclId];
         bool isExt = extensionRecvTypeId >= 0;
         int extOffset = isExt ? 1 : 0;
@@ -14370,8 +14759,8 @@ public static class FuncLowerer
             {
                 for (int i = 0; i < explicitMethodTaCount; i++)
                 {
-                    int tid = DeclBinder.ResolveTypeNode(ast.Extra[explicitMethodTaStart + i], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                    if (tid < 0 || tid == TypeIds.Error || tid == TypeIds.Utf8Lines || tid == TypeIds.Utf8ArgEnum) return false;
+                    int tid = DeclBinder.ResolveTypeNode(ast.Extra[explicitMethodTaStart + i], fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true);
+                    if (tid < 0 || tid == TypeIds.Error || tid == TypeIds.Void || tid == TypeIds.Utf8Lines || tid == TypeIds.Utf8ArgEnum) return false;
                     tpNames.Push(ast.Extra[fd.TypeParamStart + i]);
                     tpVals.Push(tid);
                 }
@@ -14393,19 +14782,12 @@ public static class FuncLowerer
                 }
             }
 
-            // Enforce `where T : unmanaged` (`TpFlags & 1 != 0` = unmanaged constraint in Parser) if present
             for (int tp = 0; tp < fd.TypeParamCount; tp++)
             {
                 int tpFlags = ast.Extra[fd.TypeParamFlagsStart + tp];
                 int substT = tpVals[tpVals.Count - fd.TypeParamCount + tp];
-                if ((tpFlags & 1) != 0 && !types.IsCopy(substT, in ast))
-                {
-                    return false;
-                }
-                if ((tpFlags & 1) != 0 && types.IsView(substT))
-                {
-                    return false;
-                }
+                if (!types.SatisfiesTypeConstraint(substT, tpFlags)) return false;
+                methodArgs.Push(substT);
             }
         }
 
@@ -14413,8 +14795,8 @@ public static class FuncLowerer
         if (isExt)
         {
             ParamDecl p0 = ast.Params[fd.ParamStart];
-            int p0Type = DeclBinder.ResolveTypeNode(p0.TypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-            if (p0.Mode == PassMode.Out) return false;
+            int p0Type = DeclBinder.ResolveTypeNode(p0.TypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true);
+            if (p0Type < 0 || p0Type == TypeIds.Error || p0.Mode == PassMode.Out) return false;
             if (p0.Mode == PassMode.Ref || p0.Mode == PassMode.In)
             {
                 if (extensionRecvTypeId != p0Type) return false;
@@ -14446,7 +14828,7 @@ public static class FuncLowerer
         for (int a = 0; a < callArgCount; a++)
         {
             ParamDecl pd = ast.Params[fd.ParamStart + extOffset + argToParam[a]];
-            int pType = DeclBinder.ResolveTypeNode(pd.TypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
+            int pType = DeclBinder.ResolveTypeNode(pd.TypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true);
             if (pType < 0 || pType == TypeIds.Error) return false;
 
             AstNode cArg = ast.Nodes[ast.Extra[callArgExtraStart + a]];
@@ -14494,15 +14876,15 @@ public static class FuncLowerer
         else if (excludeTrailingParams > 0 && fd.ParamCount > 0)
         {
             int valNode = ast.Params[fd.ParamStart + fd.ParamCount - 1].TypeNode;
-            resolvedRetType = DeclBinder.ResolveTypeNode(valNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
+            resolvedRetType = DeclBinder.ResolveTypeNode(valNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true);
         }
         else
         {
             resolvedRetType = fd.RetTypeNode >= 0
-                ? DeclBinder.ResolveTypeNode(fd.RetTypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false)
+                ? DeclBinder.ResolveTypeNode(fd.RetTypeNode, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref scratch, false, true)
                 : TypeIds.Void;
         }
-        return true;
+        return resolvedRetType != TypeIds.Error;
     }
 
     private static bool IsBetterCandidate(
@@ -14524,20 +14906,8 @@ public static class FuncLowerer
         in AstArena ast,
         in TypeTable types)
     {
-        int tpc1 = fId1 == -11 ? 1 : (fId1 < 0 ? 0 : ast.Funcs[fId1].TypeParamCount);
-        int tpc2 = fId2 == -11 ? 1 : (fId2 < 0 ? 0 : ast.Funcs[fId2].TypeParamCount);
-        // N119: closed instantiations lose the arguments' open type information.
-        // Decline a winner before conversion votes or tie-breakers can use that substitution.
-        if (fctx.TpNames.Count > 0)
-        {
-            if (tpc1 != 0 || tpc2 != 0) return false;
-            if (extensionRecvTypeId >= 0 && HasGenericBodyN119ParamMismatch(pTypeNodes1[0], fId1, pTypeNodes2[0], fId2, in ast)) return false;
-            for (int p = 0; p < actualArgTypes.Length; p++)
-            {
-                if (HasGenericBodyN119ParamMismatch(pTypeNodes1[p + 1], fId1, pTypeNodes2[p + 1], fId2, in ast)) return false;
-            }
-        }
-
+        int tpc1 = CandidateTypeParamCount(fId1, in ast);
+        int tpc2 = CandidateTypeParamCount(fId2, in ast);
         int betterCount = 0;
         int worseCount = 0;
 
@@ -14576,7 +14946,7 @@ public static class FuncLowerer
             // plus synthetic prelude candidates -10 concrete and -11 bare T).
             int specBetter = 0;
             int specWorse = 0;
-            if (extensionRecvTypeId >= 0 && fId1 >= 0 && fId2 >= 0)
+            if (extensionRecvTypeId >= 0)
             {
                 int sc0 = CompareMoreSpecificTypeNode(pTypeNodes1[0], fId1, pTypeNodes2[0], fId2, in ast);
                 if (sc0 > 0) specBetter += 1;
@@ -14661,47 +15031,30 @@ public static class FuncLowerer
         return false;
     }
 
-    private static bool FuncDeclHasTypeParam(int fId, in AstArena ast)
+    private static int CandidateTypeParamCount(int fId, in AstArena ast) => fId >= 0 ? ast.Funcs[fId].TypeParamCount :
+        (fId == -11 || -fId >= CoreIntrinsicKinds.OptionAsRefExt ? 1 : 0);
+
+    private static int CompareSyntheticParameter(int syntheticId, int otherNode, int otherFId, in AstArena ast)
     {
-        if (fId < 0) return fId == -11; // Generic Prelude intrinsic.
-        FuncDecl fd = ast.Funcs[fId];
-        if (fd.TypeParamCount > 0) return true;
-        for (int p = 0; p < fd.ParamCount; p++)
-        {
-            if (ContainsTypeParamNode(ast.Params[fd.ParamStart + p].TypeNode, fId, in ast)) return true;
-        }
-        return false;
+        if (otherNode < 0) return 0;
+        bool bare = IsTypeParamNode(otherNode, otherFId, in ast);
+        if (syntheticId == -11) return bare ? 0 : -1;
+        if (-syntheticId < CoreIntrinsicKinds.OptionAsRefExt)
+            return ContainsTypeParamNode(otherNode, otherFId, in ast) ? 1 : 0;
+        if (bare) return 1;
+        AstNode node = ast.Nodes[otherNode];
+        int child = node.Kind == AstKind.TypeNullable ? node.A : (node.Kind == AstKind.TypeNamed && node.C == 1 ? ast.Extra[node.B] : -1);
+        return IsTypeParamNode(child, otherFId, in ast) ? 0 : -1;
     }
-
-    private static bool ParamContainsTypeParam(int node, int fId, in AstArena ast) =>
-        fId == -11 || (fId >= 0 && ContainsTypeParamNode(node, fId, in ast));
-
-    private static bool HasGenericBodyN119ParamMismatch(int node1, int fId1, int node2, int fId2, in AstArena ast) =>
-        ParamContainsTypeParam(node1, fId1, in ast) || ParamContainsTypeParam(node2, fId2, in ast);
 
     // C# §12.6.4.3 / Roslyn OverloadResolution.cs:2784-2867:
     // Compares uninstantiated declared parameter type AST nodes. In the C#
     // tie-breaker this runs only when the instantiated types match (`sameParams`).
     private static int CompareMoreSpecificTypeNode(int node1, int fId1, int node2, int fId2, in AstArena ast)
     {
-        if (fId1 < 0 || fId2 < 0)
-        {
-            // Synthetic prelude candidates (`AppendApplicablePreludeCandidate`):
-            // -11 (`Move<T>`, `Some<T>`, `Ok<T>`, `Err<E>`) declares bare type parameter `T`;
-            // -10 (`Write`, `WriteLine`, 0-arg `Ok`) declares a concrete parameter type.
-            if (fId1 < 0 && fId2 < 0) return 0;
-            if (fId1 < 0)
-            {
-                if (node2 < 0) return 0;
-                if (fId1 == -11) return IsTypeParamNode(node2, fId2, in ast) ? 0 : -1;
-                if (fId1 == -10) return ContainsTypeParamNode(node2, fId2, in ast) ? 1 : 0;
-                return 0;
-            }
-            if (node1 < 0) return 0;
-            if (fId2 == -11) return IsTypeParamNode(node1, fId1, in ast) ? 0 : 1;
-            if (fId2 == -10) return ContainsTypeParamNode(node1, fId1, in ast) ? -1 : 0;
-            return 0;
-        }
+        if (fId1 < 0 && fId2 < 0) return 0;
+        if (fId1 < 0) return CompareSyntheticParameter(fId1, node2, fId2, in ast);
+        if (fId2 < 0) return -CompareSyntheticParameter(fId2, node1, fId1, in ast);
         if (node1 < 0 || node2 < 0) return 0;
         bool tp1 = IsTypeParamNode(node1, fId1, in ast);
         bool tp2 = IsTypeParamNode(node2, fId2, in ast);
@@ -15421,9 +15774,151 @@ public static class FuncLowerer
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, refT, tokIdx));
     }
 
+    private static bool IntrinsicArgsConvert(int recvExprId, bool recvDeclares, int argStart, int argCount,
+        int target0, int target1, int idx0, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names,
+        ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        if (argCount == 0) return true;
+        int depth = fctx.InferDepth;
+        int mark = fctx.Vars.Count;
+        if (depth == 0) EnterReceiverScope(recvExprId, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        else fctx.InferDepth += 1;
+        bool ok = true;
+        for (int i = 0; ok && i < argCount; i++)
+        {
+            AstNode arg = ast.Nodes[ast.Extra[argStart + i]];
+            if (CallArgBits.Mode(in arg) != PassMode.ByValue) { ok = false; break; }
+            int tid = InferExprType(arg.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            ok = ClassifyImplicitExpressionConversion(arg.B, tid, i == idx0 ? target0 : target1,
+                ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) >= 0;
+        }
+        if (!ok || depth == 0) fctx.Vars.Truncate(mark);
+        fctx.LeaveSpeculativeInfer();
+        if (fctx.InferDepth != depth) VibraniumRuntime.Panic("Intrinsic argument inference frame is unbalanced");
+        return ok;
+    }
+
+    private static int MatchCoreInstance(in AstNode callee, int recvType, bool recvDeclares, int args, int count,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types,
+        ref DiagnosticBag diags, out int ret)
+    {
+        ret = TypeIds.Void;
+        if (callee.D != 0 || count > 2) return 0;
+        TypeInfo recv = types.Items[recvType];
+        ReadOnlySpan<byte> name = names.Text(callee.B);
+        AstNode a0 = count > 0 ? ast.Nodes[ast.Extra[args]] : default(AstNode);
+        AstNode a1 = count > 1 ? ast.Nodes[ast.Extra[args + 1]] : default(AstNode);
+        int kind = 0;
+        int t0 = -1;
+        int t1 = -1;
+        int offset = 0;
+        if (recv.Kind == TypeKinds.Option || recv.Kind == TypeKinds.Result)
+        {
+            bool opt = recv.Kind == TypeKinds.Option;
+            ret = recv.A;
+            if (count == 0)
+            {
+                if (Bytes.Eq(name, "Unwrap"u8)) kind = opt ? CoreIntrinsicKinds.OptionUnwrap : CoreIntrinsicKinds.ResultUnwrap;
+                else if (callee.B == bctx.IdUnwrapOrDefault) kind = opt ? CoreIntrinsicKinds.OptionUnwrapOrDefault : CoreIntrinsicKinds.ResultUnwrapOrDefault;
+                else if (opt && Bytes.Eq(name, "UnwrapMut"u8)) kind = CoreIntrinsicKinds.OptionUnwrapMutVal;
+            }
+            if (count == 1 && callee.B == bctx.IdExpect && CheckSingleNamedArg(in a0, "message"u8, in names))
+            {
+                kind = opt ? CoreIntrinsicKinds.OptionExpect : CoreIntrinsicKinds.ResultExpect;
+                t0 = TypeIds.Str;
+            }
+            if (count == 1 && Bytes.Eq(name, "UnwrapOr"u8) && CheckSingleNamedArg(in a0, "fallback"u8, in names))
+            {
+                kind = opt ? CoreIntrinsicKinds.OptionUnwrapOr : CoreIntrinsicKinds.ResultUnwrapOr;
+                t0 = recv.A;
+            }
+        }
+        else if (recv.Kind == TypeKinds.OptionMut)
+        {
+            if (count == 0 && Bytes.Eq(name, "AsRef"u8)) { kind = CoreIntrinsicKinds.OptionMutAsRef; ret = types.MakeOptionRef(recv.A); }
+            else if (count == 0 && Bytes.Eq(name, "Take"u8)) { kind = CoreIntrinsicKinds.OptionMutTake; ret = types.MakeOption(recv.A); }
+            else if (count == 1 && CheckSingleNamedArg(in a0, "value"u8, in names))
+            {
+                if (Bytes.Eq(name, "Set"u8)) kind = CoreIntrinsicKinds.OptionMutSet;
+                else if (Bytes.Eq(name, "Replace"u8)) { kind = CoreIntrinsicKinds.OptionMutReplace; ret = types.MakeOption(recv.A); }
+                if (kind != 0) t0 = types.MakeOption(recv.A);
+            }
+        }
+        else if (recv.Kind == TypeKinds.Vec)
+        {
+            if (count == 0)
+            {
+                if (Bytes.Eq(name, "Pop"u8)) { kind = CoreIntrinsicKinds.VecPop; ret = types.MakeOption(recv.A); }
+                else if (Bytes.Eq(name, "Clear"u8)) kind = CoreIntrinsicKinds.VecClear;
+                else if (Bytes.Eq(name, "AsSpan"u8)) { kind = CoreIntrinsicKinds.VecAsSpan; ret = types.MakeSpan(recv.A, false); }
+                else if (Bytes.Eq(name, "AsReadOnlySpan"u8)) { kind = CoreIntrinsicKinds.VecAsReadOnlySpan; ret = types.MakeSpan(recv.A, true); }
+            }
+            else if (count == 1)
+            {
+                if ((Bytes.Eq(name, "Push"u8) || callee.B == bctx.IdAdd) && CheckSingleNamedArg(in a0, "item"u8, in names))
+                { kind = callee.B == bctx.IdAdd ? CoreIntrinsicKinds.VecAdd : CoreIntrinsicKinds.VecPush; t0 = recv.A; }
+                else if (Bytes.Eq(name, "Truncate"u8) && CheckSingleNamedArg(in a0, "length"u8, in names))
+                { kind = CoreIntrinsicKinds.VecTruncate; t0 = TypeIds.I32; }
+                else if (Bytes.Eq(name, "Reserve"u8) && CheckSingleNamedArg(in a0, "additional"u8, in names))
+                { kind = CoreIntrinsicKinds.VecReserve; t0 = TypeIds.I32; }
+                else if (Bytes.Eq(name, "Extend"u8) && CheckSingleNamedArg(in a0, "items"u8, in names))
+                { kind = CoreIntrinsicKinds.VecExtend; t0 = types.MakeSpan(recv.A, true); }
+            }
+            else if (Bytes.Eq(name, "Resize"u8) && TryMapTwoNamedArgs(in a0, in a1, "length"u8, "fill"u8, in names, out offset, out _))
+            { kind = CoreIntrinsicKinds.VecResize; t0 = TypeIds.I32; t1 = recv.A; }
+            else if ((Bytes.Eq(name, "Slice"u8) || Bytes.Eq(name, "ReadOnlySlice"u8)) && TryMapTwoNamedArgs(in a0, in a1, "start"u8, "length"u8, in names, out offset, out _))
+            {
+                bool readOnly = Bytes.Eq(name, "ReadOnlySlice"u8);
+                kind = readOnly ? CoreIntrinsicKinds.VecReadOnlySlice : CoreIntrinsicKinds.VecSlice;
+                ret = types.MakeSpan(recv.A, readOnly);
+                t0 = TypeIds.I32; t1 = TypeIds.I32;
+            }
+        }
+        else if ((recv.Kind == TypeKinds.Span || recv.Kind == TypeKinds.ReadOnlySpan) && Bytes.Eq(name, "Slice"u8) &&
+            ((count == 1 && CheckSingleNamedArg(in a0, "start"u8, in names)) ||
+             (count == 2 && TryMapTwoNamedArgs(in a0, in a1, "start"u8, "length"u8, in names, out offset, out _))))
+        {
+            kind = CoreIntrinsicKinds.SpanSlice;
+            ret = recvType;
+            t0 = TypeIds.I32; t1 = TypeIds.I32;
+        }
+        if (kind != 0 && !IntrinsicArgsConvert(callee.A, recvDeclares, args, count, t0, t1, offset,
+            ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags)) return 0;
+        return kind;
+    }
+
+    private static int TryMatchCoreGuardCall(in AstNode callee, int recvType, bool recvDeclares, int args, int count,
+        ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        if (callee.Kind != AstKind.ExprMember || callee.D != 0) return 0;
+        TypeInfo recv = types.Items[recvType];
+        ReadOnlySpan<byte> method = names.Text(callee.B);
+        bool option = recv.Kind == TypeKinds.Option && count == 1 && Bytes.Eq(method, "IsNone"u8);
+        if (!option && !(recv.Kind == TypeKinds.Result && count == 2 && Bytes.Eq(method, "IsErr"u8))) return 0;
+        AstNode a0 = ast.Nodes[ast.Extra[args]];
+        AstNode a1 = count == 2 ? ast.Nodes[ast.Extra[args + 1]] : default(AstNode);
+        int okIdx = 0;
+        if (option ? !CheckSingleNamedArg(in a0, "value"u8, in names) : !TryMapTwoNamedArgs(in a0, in a1, "ok"u8, "err"u8, in names, out okIdx, out _)) return 0;
+        int depth = fctx.InferDepth;
+        int mark = fctx.Vars.Count;
+        if (depth == 0) EnterReceiverScope(callee.A, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        else fctx.InferDepth += 1;
+        bool compatible = true;
+        for (int j = 0; compatible && j < count; j++)
+        {
+            AstNode arg = j == 0 ? a0 : a1;
+            int formal = j == okIdx ? recv.A : types.MakeErrWrap(recv.B);
+            compatible = CallArgBits.Mode(in arg) == PassMode.Out && IsOutArgCompatibleWithType(in arg, formal, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            if (compatible) PushSpeculativeOutArg(in arg, formal, ref fctx);
+        }
+        if (!compatible || depth == 0) fctx.Vars.Truncate(mark);
+        fctx.LeaveSpeculativeInfer();
+        if (fctx.InferDepth != depth) VibraniumRuntime.Panic("Core guard inference frame is unbalanced");
+        return compatible ? (option ? CoreIntrinsicKinds.OptionIsNoneGuard : CoreIntrinsicKinds.ResultIsErrGuard) : 0;
+    }
+
     private static bool TryLowerOptionIntrinsicCall(
         int recvExprId,
-        bool recvDeclares,
         int optTypeId,
         int innerTypeId,
         int mNameId,
@@ -15462,11 +15957,6 @@ public static class FuncLowerer
             {
                 return false;
             }
-            // The receiver's out and pattern variables stay in scope in the message (N110).
-            EnterReceiverScope(recvExprId, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            int messageType = InferExprType(cArg0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            fctx.LeaveSpeculativeInfer();
-            if (messageType != TypeIds.Str) return false;
             int oOp = LowerBorrowedIntrinsicReceiver(recvExprId, optTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int receiverLoan);
             int msgOp = LowerExprAsOperand(cArg0.B, TypeIds.Str, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(2);
@@ -15524,7 +16014,7 @@ public static class FuncLowerer
         }
         if (Bytes.Eq(names.Text(mNameId), "AsMut"u8) && argCount == 0)
         {
-            if (!SatisfiesClassConstraint(innerTypeId, in fctx, in ast, in types))
+            if (!types.SatisfiesTypeConstraint(innerTypeId, DeclFlags.ClassConstraint))
             {
                 diags.ReportTok(VibCodes.Unsupported, tok, "'Option<T>.AsMut()' requires 'T' to satisfy the 'class' reference-type constraint."u8);
             }
@@ -15554,7 +16044,7 @@ public static class FuncLowerer
         if (Bytes.Eq(names.Text(mNameId), "Replace"u8) && argCount == 1)
         {
             AstNode cArg0 = ast.Nodes[ast.Extra[argStart]];
-            if (CallArgBits.Mode(in cArg0) != PassMode.ByValue || !CheckSingleNamedArg(in cArg0, "value"u8, in names)) return false;
+            if (CallArgBits.Mode(in cArg0) != PassMode.ByValue || !CheckSingleNamedArg(in cArg0, "replacement"u8, in names)) return false;
             if (isLin) diags.ReportTok(VibCodes.LinearViolation, tok, "Option.Replace is banned on linear resources."u8);
             int oPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             oPl = ReserveReceiverPlace(oPl, optTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
@@ -15670,7 +16160,6 @@ public static class FuncLowerer
 
     private static bool TryLowerResultIntrinsicCall(
         int recvExprId,
-        bool recvDeclares,
         int resTypeId,
         int okTypeId,
         int errTypeId,
@@ -15709,11 +16198,6 @@ public static class FuncLowerer
             {
                 return false;
             }
-            // The receiver's out and pattern variables stay in scope in the message (N110).
-            EnterReceiverScope(recvExprId, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            int messageType = InferExprType(cArg0.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            fctx.LeaveSpeculativeInfer();
-            if (messageType != TypeIds.Str) return false;
             int rOp = LowerBorrowedIntrinsicReceiver(recvExprId, resTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int receiverLoan);
             int msgOp = LowerExprAsOperand(cArg0.B, TypeIds.Str, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(2);
@@ -15954,7 +16438,6 @@ public static class FuncLowerer
 
     private static bool TryLowerSpanIntrinsicCall(
         int recvExprId,
-        bool recvDeclares,
         int spanTypeId,
         int mNameId,
         int argStart,
@@ -15985,20 +16468,6 @@ public static class FuncLowerer
                 AstNode raw1 = ast.Nodes[ast.Extra[argStart + 1]];
                 if (!TryMapTwoNamedArgs(in raw0, in raw1, "start"u8, "length"u8, in names, out stIdx, out _)) return false;
             }
-
-            // One scope for the receiver and both arguments: a variable that an
-            // earlier one declares stays in scope in a later one (N110).
-            bool argsConvert = true;
-            EnterReceiverScope(recvExprId, recvDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-            for (int a = 0; a < argCount && argsConvert; a++)
-            {
-                AstNode ca = ast.Nodes[ast.Extra[argStart + a]];
-                if (CallArgBits.Mode(in ca) != PassMode.ByValue) { argsConvert = false; break; }
-                int aT = InferExprType(ca.B, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                if (ClassifyImplicitExpressionConversion(ca.B, aT, TypeIds.I32, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0) argsConvert = false;
-            }
-            fctx.LeaveSpeculativeInfer();
-            if (!argsConvert) return false;
 
             bool isExcl = types.Items[spanTypeId].Kind == TypeKinds.Span;
             int spPl = LowerPlaceOrTemp(recvExprId, spanTypeId, isMut: isExcl, isTwoPhase: isExcl, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -16061,6 +16530,7 @@ public static class FuncLowerer
     }
 
     private static int LowerNewAsOperand(
+        int exprId,
         in AstNode n,
         int expectedTypeId,
         ref FuncLowerCtx fctx,
@@ -16077,6 +16547,21 @@ public static class FuncLowerer
         int targetType = n.A >= 0
             ? DeclBinder.ResolveTypeNode(n.A, fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags)
             : expectedTypeId;
+        int bindingKind = GenericBindKinds.CoreNew;
+        if (fctx.IsClosedGenericReplay)
+        {
+            if (!RequireGenericBind(exprId, in fctx, in bctx, ref diags, tok, out GenericBindEntry entry) || entry.Kind == GenericBindKinds.Error)
+                return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+            targetType = SubstituteOpenType(entry.OpenOwnerTypeId, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, tokIdx);
+            bindingKind = entry.Kind;
+            if (bindingKind == GenericBindKinds.Ctor)
+            {
+                DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+                var empty = new Vec<int>();
+                return EmitResolvedUserCallWithTypeArgs(entry.TargetA, targetType, -1, empty.AsReadOnlySpan(), n.B, n.C, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
+            }
+        }
         DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
 
         if (targetType < 0 || targetType == TypeIds.Error)
@@ -16089,6 +16574,14 @@ public static class FuncLowerer
         }
 
         TypeInfo ti = types.Items[targetType];
+        if (bindingKind == GenericBindKinds.ZeroStructCtor)
+        {
+            if (!types.IsZeroSafe(targetType, in ast)) diags.ReportTok(VibCodes.NullOrZeroUnsafe, tok, "Parameterless zero-initialization 'new S()' of non-zero-safe struct is banned in Vibranium."u8);
+            return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, targetType, tokIdx));
+        }
+        if (ti.Kind != TypeKinds.Class && ti.Kind != TypeKinds.Struct)
+            RecordGenericBind(exprId, SimpleGenericBind(ti.Kind == TypeKinds.TypeParam ? GenericBindKinds.Error : GenericBindKinds.CoreNew,
+                -1, targetType, targetType, 0), ref fctx, ref bctx, ref diags, tok);
         int argCount = n.C;
 
         // (Parity-B) `new T()` on unconstrained / non-zero-safe generic type parameter -> `VIB008`
@@ -16109,7 +16602,7 @@ public static class FuncLowerer
         }
         if (ti.Kind == TypeKinds.Utf8ArgEnum)
         {
-            int curOwner = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+            int curOwner = fctx.EnclosingOwnerDeclId >= 0 ? fctx.EnclosingOwnerDeclId : ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
             bool inStdUnit = curOwner >= 0 && ast.Types[curOwner].UnitKind == UnitKinds.Std;
             bool allowedViewReturn = (inStdUnit || (fctx.ReturnTypeId == TypeIds.Utf8ArgEnum && !fctx.ForbidDirectUtf8ArgEnumNew)) &&
                                      expectedTypeId == TypeIds.Utf8ArgEnum;
@@ -16259,11 +16752,17 @@ public static class FuncLowerer
             }
             if (ctorId >= 0)
             {
-                return EmitResolvedUserCall(ctorId, targetType, -1, 0, 0, n.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                {
+                    RecordGenericBind(exprId, SimpleGenericBind(GenericBindKinds.Ctor, ctorId, targetType, targetType, 0), ref fctx, ref bctx, ref diags, tok);
+                    var emptyCtorArgs = new Vec<int>();
+                    return EmitResolvedUserCallWithTypeArgs(ctorId, targetType, -1, emptyCtorArgs.AsReadOnlySpan(), n.B, argCount, tokIdx,
+                        ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
+                }
             }
 
             if (ti.Kind == TypeKinds.Struct && argCount == 0 && !HasExplicitZeroArgCtor(in td, in ast))
             {
+                RecordGenericBind(exprId, SimpleGenericBind(GenericBindKinds.ZeroStructCtor, -1, targetType, targetType, 0), ref fctx, ref bctx, ref diags, tok);
                 if (!types.IsZeroSafe(targetType, in ast))
                 {
                     diags.ReportTok(VibCodes.NullOrZeroUnsafe, tok, "Parameterless zero-initialization 'new S()' of non-zero-safe struct is banned in Vibranium."u8);
@@ -16790,6 +17289,7 @@ public static class FuncLowerer
     }
 
     private static bool TryEmitUserIndexerCompoundOrIncDec(
+        int idxExprId,
         in AstNode idxNode,
         bool isIncDec,
         bool isPost,
@@ -16813,7 +17313,7 @@ public static class FuncLowerer
         TypeInfo cti = types.Items[collT];
         if (cti.Kind != TypeKinds.Struct && cti.Kind != TypeKinds.Class) return false;
 
-        if (!TryResolveUserIndexer(collT, in idxNode, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxGet, out int idxSet, out int elemType, out bool isFromEnd, out bool idxAmb))
+        if (!TryResolveUserIndexer(idxExprId, collT, in idxNode, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxGet, out int idxSet, out int elemType, out bool isFromEnd, out bool idxAmb, out int lenGetId))
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[idxNode.TokIdx], idxAmb ? "Ambiguous indexer access in Vibranium."u8 : "No applicable or accessible indexer overload in Vibranium."u8);
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, elemType, tokIdx));
@@ -16849,7 +17349,7 @@ public static class FuncLowerer
         bool getMut = getRecvMode == PassMode.ThisMut;
         bool setMut = setRecvMode == PassMode.ThisMut;
         bool lenNeedsMut = false;
-        if (isFromEnd && HasUserIntLengthOrCount(collT, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int lenGetId, out _) && lenGetId >= 0)
+        if (isFromEnd && lenGetId >= 0)
         {
             lenNeedsMut = DeclBinder.GetReceiverPassMode(ast.Funcs[lenGetId], collT, in ast, in types, bctx.IdDispose) == PassMode.ThisMut;
         }
@@ -16869,7 +17369,7 @@ public static class FuncLowerer
         {
             int cachedTot = -1;
             MirParamSig p0Sig = mir.ParamSigs[getInst.ParamSigStart + 1];
-            int rawIdxOp = LowerUserIndexOrFromEndAsOperand(idxNode.D, p0Sig.TypeId, setCarrierPl, collT, ref cachedTot, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int rawIdxOp = LowerUserIndexOrFromEndAsOperand(idxNode.D, p0Sig.TypeId, setCarrierPl, collT, lenGetId, ref cachedTot, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             if (p0Sig.Mode == PassMode.In)
             {
                 int inTmp = fctx.NewTemp(p0Sig.TypeId, tokIdx, ref mir);
@@ -17054,7 +17554,7 @@ public static class FuncLowerer
             }
 
             if (ast.Nodes[n.B].Kind == AstKind.ExprIndex &&
-                TryEmitUserIndexerCompoundOrIncDec(ast.Nodes[n.B], isIncDec: true, isPost, op, -1, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int idxIncOp))
+                TryEmitUserIndexerCompoundOrIncDec(n.B, ast.Nodes[n.B], isIncDec: true, isPost, op, -1, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int idxIncOp))
             {
                 return idxIncOp;
             }
@@ -17595,6 +18095,7 @@ public static class FuncLowerer
     }
 
     private static int LowerAssignAsOperand(
+        int assignExprId,
         in AstNode n,
         ref FuncLowerCtx fctx,
         in AstArena ast,
@@ -17669,94 +18170,106 @@ public static class FuncLowerer
             }
             if (lti.Kind == TypeKinds.Struct || lti.Kind == TypeKinds.Class)
             {
-                TypeDecl ltd = ast.Types[lti.A];
-                var opCands = new Vec<int>();
-                var opParamTypes = new Vec<int>();
-                var tpN = new Vec<int>();
-                var tpV = new Vec<int>();
-                BuildOwnerTypeSubst(lhsT, in ast, in types, ref tpN, ref tpV);
-                for (int m = 0; m < ltd.FuncCount; m++)
+                int chosenFId = -1;
+                if (fctx.IsClosedGenericReplay)
                 {
-                    int fId = ltd.FuncStart + m;
-                    FuncDecl ofd = ast.Funcs[fId];
-                    if ((ofd.Flags & DeclFlags.IsOpAddAssign) != 0 && ofd.ParamCount == 1 && ofd.TypeParamCount == 0 && IsAccessibleFuncFromCaller(fId, ref fctx, in ast, in bctx))
-                    {
-                        int pTypeId = DeclBinder.ResolveTypeNode(ast.Params[ofd.ParamStart].TypeNode, tpN.AsReadOnlySpan(), tpV.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                        opCands.Push(fId);
-                        opParamTypes.Push(pTypeId);
-                    }
-                }
-                if (opCands.Count > 0)
-                {
-                    if (IsNonRefPropertyOrUserIndexerTarget(n.B, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref diags))
-                    {
-                        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Compound assignment with user-defined 'operator +=' on a non-ref property or indexer is not supported in Vibranium."u8);
-                        _ = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    if (!RequireGenericBind(assignExprId, in fctx, in bctx, ref diags, ta.Tokens[tokIdx], out GenericBindEntry bind) || bind.Kind == GenericBindKinds.Error)
                         return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
-                    }
-
-                    // The left operand's out and pattern variables stay in scope in the right operand (N110).
-                    EnterReceiverScope(n.B, lhsDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    int rhsT = InferExprType(n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                    var appCands = new Vec<int>();
-                    var appParamTypes = new Vec<int>();
-                    for (int c = 0; c < opCands.Count; c++)
+                    if (bind.Kind == GenericBindKinds.OpAddAssign) chosenFId = bind.TargetA;
+                    DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+                }
+                else
+                {
+                    TypeDecl ltd = ast.Types[lti.A];
+                    var opCands = new Vec<int>();
+                    var opParamTypes = new Vec<int>();
+                    var tpN = new Vec<int>();
+                    var tpV = new Vec<int>();
+                    BuildOwnerTypeSubst(lhsT, in ast, in types, ref tpN, ref tpV);
+                    for (int m = 0; m < ltd.FuncCount; m++)
                     {
-                        if (ClassifyImplicitExpressionConversion(n.C, rhsT, opParamTypes[c], ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) >= 0)
+                        int fId = ltd.FuncStart + m;
+                        FuncDecl ofd = ast.Funcs[fId];
+                        if ((ofd.Flags & DeclFlags.IsOpAddAssign) != 0 && ofd.ParamCount == 1 && ofd.TypeParamCount == 0 && IsAccessibleFuncFromCaller(fId, ref fctx, in ast, in bctx))
                         {
-                            appCands.Push(opCands[c]);
-                            appParamTypes.Push(opParamTypes[c]);
+                            int pTypeId = DeclBinder.ResolveTypeNode(ast.Params[ofd.ParamStart].TypeNode, tpN.AsReadOnlySpan(), tpV.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
+                            opCands.Push(fId);
+                            opParamTypes.Push(pTypeId);
                         }
                     }
-                    fctx.LeaveSpeculativeInfer();
-
-                    if (appCands.Count == 0)
+                    if (opCands.Count > 0)
                     {
-                        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "No applicable 'operator +=' overload for right-hand operand type in Vibranium."u8);
-                        return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
-                    }
-
-                    int bestIdx = -1;
-                    for (int i = 0; i < appCands.Count; i++)
-                    {
-                        bool beatsAll = true;
-                        for (int j = 0; j < appCands.Count; j++)
+                        if (IsNonRefPropertyOrUserIndexerTarget(n.B, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref diags))
                         {
-                            if (i == j) continue;
-                            int fIdI = appCands[i];
-                            int fIdJ = appCands[j];
-                            int pNodeI = ast.Params[ast.Funcs[fIdI].ParamStart].TypeNode;
-                            int pNodeJ = ast.Params[ast.Funcs[fIdJ].ParamStart].TypeNode;
-                            int cmp = 0;
-                            if (fctx.TpNames.Count == 0 || !HasGenericBodyN119ParamMismatch(pNodeI, fIdI, pNodeJ, fIdJ, in ast))
+                            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Compound assignment with user-defined 'operator +=' on a non-ref property or indexer is not supported in Vibranium."u8);
+                            _ = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                            return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
+                        }
+
+                        // The left operand's out and pattern variables stay in scope in the right operand (N110).
+                        EnterReceiverScope(n.B, lhsDeclares, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                        int rhsT = InferExprType(n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                        var appCands = new Vec<int>();
+                        var appParamTypes = new Vec<int>();
+                        for (int c = 0; c < opCands.Count; c++)
+                        {
+                            if (ClassifyImplicitExpressionConversion(n.C, rhsT, opParamTypes[c], ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) >= 0)
                             {
-                                cmp = CompareSingleConversion(n.C, rhsT, PassMode.ByValue, appParamTypes[i], appParamTypes[j], in fctx, in ast, in types);
+                                appCands.Push(opCands[c]);
+                                appParamTypes.Push(opParamTypes[c]);
+                            }
+                        }
+                        fctx.LeaveSpeculativeInfer();
+
+                        if (appCands.Count == 0)
+                        {
+                            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "No applicable 'operator +=' overload for right-hand operand type in Vibranium."u8);
+                            return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
+                        }
+
+                        int bestIdx = -1;
+                        for (int i = 0; i < appCands.Count; i++)
+                        {
+                            bool beatsAll = true;
+                            for (int j = 0; j < appCands.Count; j++)
+                            {
+                                if (i == j) continue;
+                                int fIdI = appCands[i];
+                                int fIdJ = appCands[j];
+                                int pNodeI = ast.Params[ast.Funcs[fIdI].ParamStart].TypeNode;
+                                int pNodeJ = ast.Params[ast.Funcs[fIdJ].ParamStart].TypeNode;
+                                int cmp = CompareSingleConversion(n.C, rhsT, PassMode.ByValue, appParamTypes[i], appParamTypes[j], in fctx, in ast, in types);
                                 if (cmp == 0 && appParamTypes[i] == appParamTypes[j])
                                 {
                                     cmp = CompareMoreSpecificTypeNode(pNodeI, fIdI, pNodeJ, fIdJ, in ast);
                                 }
+                                if (cmp <= 0)
+                                {
+                                    beatsAll = false;
+                                    break;
+                                }
                             }
-                            if (cmp <= 0)
+                            if (beatsAll)
                             {
-                                beatsAll = false;
+                                bestIdx = i;
                                 break;
                             }
                         }
-                        if (beatsAll)
+
+                        if (bestIdx < 0)
                         {
-                            bestIdx = i;
-                            break;
+                            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Ambiguous 'operator +=' invocation in Vibranium."u8);
+                            return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
                         }
-                    }
 
-                    if (bestIdx < 0)
-                    {
-                        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Ambiguous 'operator +=' invocation in Vibranium."u8);
-                        return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
+                        chosenFId = appCands[bestIdx];
                     }
-
+                    RecordGenericBind(assignExprId, SimpleGenericBind(chosenFId >= 0 ? GenericBindKinds.OpAddAssign : GenericBindKinds.BuiltinAssign,
+                        chosenFId, lhsT, TypeIds.Void, 0), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
+                }
+                if (chosenFId >= 0)
+                {
                     CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
-                    int chosenFId = appCands[bestIdx];
                     FuncDecl chosenFd = ast.Funcs[chosenFId];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(chosenFd, lhsT, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut;
@@ -17843,7 +18356,7 @@ public static class FuncLowerer
 
         // User indexer compound assignment (`x[i] op= rhs`, `x[^i] op= rhs`)
         if (op != TokKind.Eq && ast.Nodes[n.B].Kind == AstKind.ExprIndex &&
-            TryEmitUserIndexerCompoundOrIncDec(ast.Nodes[n.B], isIncDec: false, isPost: false, op, n.C, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int idxCompOp))
+            TryEmitUserIndexerCompoundOrIncDec(n.B, ast.Nodes[n.B], isIncDec: false, isPost: false, op, n.C, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int idxCompOp))
         {
             return idxCompOp;
         }
@@ -17906,7 +18419,7 @@ public static class FuncLowerer
             }
             if (cti.Kind == TypeKinds.Struct || cti.Kind == TypeKinds.Class)
             {
-                if (!TryResolveUserIndexer(collT, in idxNode, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxGet, out int idxSet, out int elemTid, out bool isFromEnd, out bool idxAmb))
+                if (!TryResolveUserIndexer(n.B, collT, in idxNode, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxGet, out int idxSet, out int elemTid, out bool isFromEnd, out bool idxAmb, out int setLenGetId))
                 {
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[idxNode.TokIdx], idxAmb ? "Ambiguous indexer access in Vibranium."u8 : "No applicable or accessible indexer overload in Vibranium."u8);
                     _ = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -17919,7 +18432,7 @@ public static class FuncLowerer
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(setFd, collT, in ast, in types, bctx.IdDispose);
                     bool setMut = recvMode == PassMode.ThisMut;
                     bool lenNeedsMut = false;
-                    if (isFromEnd && HasUserIntLengthOrCount(collT, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int setLenGetId, out _) && setLenGetId >= 0)
+                    if (isFromEnd && setLenGetId >= 0)
                     {
                         lenNeedsMut = DeclBinder.GetReceiverPassMode(ast.Funcs[setLenGetId], collT, in ast, in types, bctx.IdDispose) == PassMode.ThisMut;
                     }
@@ -17948,7 +18461,7 @@ public static class FuncLowerer
                     {
                         int cachedTot = -1;
                         MirParamSig p0Sig = mir.ParamSigs[fnInst.ParamSigStart + 1];
-                        int idxOp = LowerUserIndexOrFromEndAsOperand(idxNode.D, p0Sig.TypeId, recvPl, collT, ref cachedTot, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        int idxOp = LowerUserIndexOrFromEndAsOperand(idxNode.D, p0Sig.TypeId, recvPl, collT, setLenGetId, ref cachedTot, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         if (p0Sig.Mode == PassMode.In)
                         {
                             int inTmp = fctx.NewTemp(p0Sig.TypeId, tokIdx, ref mir);
@@ -18119,8 +18632,10 @@ public static class FuncLowerer
         int armSlot = fctx.BranchFactsFor(exprId, 2);
         int t1 = fctx.BranchArmFacts[armSlot].TypeId;
         int t2 = fctx.BranchArmFacts[armSlot + 1].TypeId;
-        int naturalType = NaturalConditionalType(t1, n.B, t2, n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        int naturalType = fctx.IsClosedGenericReplay ? ReplayBranchNatural(exprId, tokIdx, in fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) :
+            NaturalConditionalType(t1, n.B, t2, n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         fctx.LeaveSpeculativeInfer();
+        RecordBranchNatural(exprId, tokIdx, naturalType, ref fctx, in ta, ref bctx, ref diags);
         bool hasTarget = expectedTypeId >= 0 && expectedTypeId != TypeIds.Void && expectedTypeId != TypeIds.Error;
         int resType;
         if (hasTarget)
@@ -18410,44 +18925,9 @@ public static class FuncLowerer
             TypeInfo cti = types.Items[collT];
             if (cti.Kind == TypeKinds.Struct || cti.Kind == TypeKinds.Class)
             {
-                if (TryResolveUserIndexer(collT, in lhs, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxGet, out _, out _, out _, out _))
+                if (TryResolveUserIndexer(exprId, collT, in lhs, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int idxGet, out _, out _, out _, out _, out _))
                 {
                     return idxGet < 0 || (ast.Funcs[idxGet].Flags & DeclFlags.ReturnsByRef) == 0;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static bool SatisfiesClassConstraint(int typeId, in FuncLowerCtx fctx, in AstArena ast, in TypeTable types)
-    {
-        if (typeId == TypeIds.Error || typeId == TypeIds.Str) return true;
-        TypeInfo ti = types.Items[typeId];
-        if (ti.Kind == TypeKinds.Class) return true;
-        if (ti.Kind == TypeKinds.TypeParam)
-        {
-            int tpNameId = ti.B;
-            if (fctx.FuncDeclId >= 0)
-            {
-                FuncDecl fd = ast.Funcs[fctx.FuncDeclId];
-                for (int i = 0; i < fd.TypeParamCount; i++)
-                {
-                    if (ast.Extra[fd.TypeParamStart + i] == tpNameId)
-                    {
-                        return (ast.Extra[fd.TypeParamFlagsStart + i] & DeclFlags.ClassConstraint) != 0;
-                    }
-                }
-            }
-            int ownerDecl = fctx.EnclosingOwnerDeclId >= 0 ? fctx.EnclosingOwnerDeclId : (fctx.FuncDeclId >= 0 ? ast.Funcs[fctx.FuncDeclId].OwnerDeclId : -1);
-            for (int d = ownerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
-            {
-                TypeDecl td = ast.Types[d];
-                for (int i = 0; i < td.TypeParamCount; i++)
-                {
-                    if (ast.Extra[td.TypeParamStart + i] == tpNameId)
-                    {
-                        return (ast.Extra[td.TypeParamFlagsStart + i] & DeclFlags.ClassConstraint) != 0;
-                    }
                 }
             }
         }
@@ -19446,6 +19926,7 @@ public static class FuncLowerer
         }
 
         int naturalType = InferSwitchNaturalType(exprId, in n, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        RecordBranchNatural(exprId, tokIdx, naturalType, ref fctx, in ta, ref bctx, ref diags);
         bool hasTarget = expectedTypeId >= 0 && expectedTypeId != TypeIds.Void && expectedTypeId != TypeIds.Error;
         int resType = hasTarget ? expectedTypeId : TypeIds.I32;
         if (naturalType >= 0 && (!hasTarget || CanUseNaturalBranchType(naturalType, expectedTypeId, in ast, in ta, in types)))

@@ -480,6 +480,7 @@ public static class LlvmEmitter
         for (int i = 0; i < types.ConcreteUserTypes.Count; i++)
         {
             int tid = types.ConcreteUserTypes[i];
+            if (types.ContainsTypeParam(tid)) continue;
             if (types.Items[tid].Kind == TypeKinds.Struct)
             {
                 VisitStructTypeDef(tid, in ast, in names, in types, ref state, ref sb);
@@ -489,6 +490,7 @@ public static class LlvmEmitter
         for (int i = 0; i < types.ConcreteUserTypes.Count; i++)
         {
             int tid = types.ConcreteUserTypes[i];
+            if (types.ContainsTypeParam(tid)) continue;
             TypeInfo ti = types.Items[tid];
             if (ti.Kind == TypeKinds.Class)
             {

@@ -1,11 +1,138 @@
 namespace Vibranium.Self;
 
+public static class OpenGenericBindStates
+{
+    public const byte Unbound = 0;  // Never visited by EnsureOpenGenericBound
+    public const byte Binding = 1;  // Currently executing Step 2a (recursion guard)
+    public const byte Complete = 2; // Step 2a succeeded cleanly -> safe for Step 2b replay
+    public const byte Failed = 3;   // openInstId < 0, PatternCut, or ANY Step 2a error -> suppress Step 2b replay
+}
+
+public static class OverloadWinnerKinds
+{
+    public const int None = 0;             // No applicable candidate
+    public const int Ambiguous = 1;        // Ambiguous applicable candidates
+    public const int User = 2;             // Winner ID is valid ast.Funcs index (>= 0)
+    public const int Prelude = 3;          // Winner ID is Prelude sentinel (-10 / -11)
+    public const int SyntheticCoreExt = 4; // Winner ID is CoreIntrinsicKinds.{StrAsUtf8Ext..OptionReplaceExt}
+}
+
+public static class GenericBindKinds
+{
+    public const int Error = 0;            // Open binding failed (do NOT fall back to closed resolution)
+    public const int UserCall = 1;         // Local func, enclosing method, using-static method, static type method (incl. MemoryExtensions -> ByteSpanExtensions), or instance method
+    public const int ExtensionCall = 2;    // User extension method (value or ref-returning)
+    public const int PreludeIntrinsic = 3; // Synthetic Prelude / Io / Console (Write/WriteLine/Some/Ok/Err/Move)
+    public const int CoreIntrinsic = 4;    // Core intrinsic (guard, ref UnwrapMut, static core, real instance core, or winning synthetic core extension)
+    public const int Ctor = 5;             // Explicit user struct/class constructor
+    public const int ZeroStructCtor = 6;   // Implicit 0-arg struct zero-init
+    public const int CoreNew = 7;          // Core type new (Vec/Some/Ok/Err/Option/Result/NoneType/Utf8ArgEnum)
+    public const int Indexer = 8;          // User indexer (TargetA=getterId or -1, TargetB=setterId or -1, ImplicitLenMemberId=Length/Count member if IndexerFromEnd)
+    public const int BuiltinIndex = 9;     // Non-user indexing (Span/ReadOnlySpan/Vec if probed)
+    public const int OpAddAssign = 10;     // User `operator +=` (TargetA=opFuncDeclId)
+    public const int BuiltinAssign = 11;   // Non-user `+=` (Vec +=, property +=, built-in numeric +=)
+    public const int BranchNatural = 12;   // `ExprCond` / `ExprSwitch` open natural type (OpenRetTypeId = naturalType or -1)
+    public const int RangeSlice = 13;      // User `a[i..j]` implicit range slice (TargetA=sliceFuncDeclId, ImplicitLenMemberId=Length/Count member, OpenRetTypeId=open Slice return type)
+}
+
+public static class CoreIntrinsicKinds
+{
+    // Guard intrinsics (Site 8: LowerCondBranch)
+    public const int OptionIsNoneGuard = 1;
+    public const int ResultIsErrGuard = 2;
+
+    // Ref-returning Core intrinsic (Site 2: TryLowerRefReturningCall, Flags |= IsRefCall)
+    public const int OptionUnwrapMutRef = 3;
+
+    // Static Core intrinsics (LowerCallAsOperand:12182-12316)
+    public const int OptionExtAsRefStatic = 10;
+    public const int StdioWriteOut = 11;       // TargetB = TypeIds.Str or ReadOnlySpan<byte>
+    public const int StdioWriteErr = 12;       // TargetB = TypeIds.Str or ReadOnlySpan<byte>
+    public const int RuntimePanic = 13;
+    public const int StrExtAsUtf8Static = 14;
+    public const int StrExtLinesStatic = 15;
+    public const int Utf8SpanExtLinesStatic = 16;
+    public const int BclIntTryParse = 17;      // TargetB = TypeIds.I32 or TypeIds.I64
+
+    // Real Core instance methods (checked BEFORE extension lookup; require callee.D == 0 + applicability)
+    public const int OptionUnwrap = 20;
+    public const int OptionExpect = 21;
+    public const int OptionUnwrapOr = 22;
+    public const int OptionUnwrapOrDefault = 23;
+    public const int OptionUnwrapMutVal = 24;
+    public const int OptionMutAsRef = 25;
+    public const int OptionMutSet = 26;
+    public const int OptionMutTake = 27;
+    public const int OptionMutReplace = 28;
+    public const int ResultUnwrap = 29;
+    public const int ResultExpect = 30;
+    public const int ResultUnwrapOr = 31;
+    public const int ResultUnwrapOrDefault = 32;
+    public const int VecPush = 33;
+    public const int VecAdd = 34;
+    public const int VecPop = 35;
+    public const int VecClear = 36;
+    public const int VecTruncate = 37;
+    public const int VecReserve = 38;
+    public const int VecExtend = 39;
+    public const int VecResize = 40;
+    public const int VecSlice = 41;
+    public const int VecReadOnlySlice = 42;
+    public const int VecAsSpan = 43;
+    public const int VecAsReadOnlySpan = 44;
+    public const int SpanSlice = 45;
+
+    // Synthetic Core extensions (participate at Vibranium lexical extension tier in ResolveMemberMethodCall)
+    public const int StrAsUtf8Ext = 50;        // StringUtf8Extensions.AsUtf8(this string) (tpc = 0)
+    public const int StrLinesExt = 51;         // StringUtf8Extensions.Lines(this string) (tpc = 0)
+    public const int SpanLinesExt = 52;        // Utf8SpanExtensions.Lines(this ReadOnlySpan<byte>) (tpc = 0)
+    public const int OptionAsRefExt = 53;      // OptionExtensions.AsRef<T>(this in Option<T>) (tpc = 1)
+    public const int OptionAsMutExt = 54;      // OptionExtensions.AsMut<T>(this ref Option<T>) where T : class (tpc = 1)
+    public const int OptionTakeExt = 55;       // OptionExtensions.Take<T>(this ref Option<T>) (tpc = 1)
+    public const int OptionReplaceExt = 56;    // OptionExtensions.Replace<T>(this ref Option<T>, Option<T> replacement) (tpc = 1)
+}
+
+public static class GenericBindFlags
+{
+    public const int IsRefCall = 1 << 0;             // Bound in TryLowerRefReturningCall (ref-returning method/extension or OptionUnwrapMutRef)
+    public const int IsStaticCall = 1 << 1;          // UserCall has no implicit `this` receiver (local/using-static/static-type/static-enclosing)
+    public const int AllowRoSpanBytes = 1 << 2;      // Prelude/Io Write/WriteLine allows ReadOnlySpan<byte> (true for BOTH Prelude and Io; false ONLY for Console!)
+    public const int IndexerFromEnd = 1 << 3;        // Indexer uses implicit `^k` -> Length/Count - k
+    public const int IsUserCallOnEnclosing = 1 << 4; // Bare ident calling enclosing instance method (needs `this` receiver)
+    public const int IsLocalFunc = 1 << 5;           // Bare ident calling local function
+    public const int IsStaticCoreIntrinsic = 1 << 6; // Static CoreIntrinsic (InferCallReturnType replay does NOT infer callee.A as value receiver)
+}
+
+public readonly struct GenericBindEntry
+{
+    public readonly int Kind;
+    public readonly int TargetA;             // FuncDeclId (Call/Ext/Ctor/OpAdd/IndexerGet/RangeSlice), Prelude tag (-10/-11), or CoreIntrinsicKinds.*
+    public readonly int TargetB;             // IndexerSetId, or selected Write target TypeId (Prelude/Io/Console), or Stdio/TryParse target TypeId, or -1
+    public readonly int ImplicitLenMemberId; // Selected Length/Count property getter FuncDeclId for Indexer(`^k`) & RangeSlice(`..`), or -1
+    public readonly int OpenOwnerTypeId;     // Open owner/receiver TypeId (-1 if none)
+    public readonly int OpenRetTypeId;       // Open return/result/element/natural/slice TypeId (-1 for no natural branch type)
+    public readonly int TypeArgStart;        // Start in bctx.GenericBindTypeArgs
+    public readonly int TypeArgCount;        // Count in bctx.GenericBindTypeArgs
+    public readonly int Flags;               // GenericBindFlags.*
+
+    public GenericBindEntry(int kind, int targetA, int targetB, int implicitLenMemberId, int openOwnerTypeId, int openRetTypeId, int typeArgStart, int typeArgCount, int flags)
+    {
+        Kind = kind; TargetA = targetA; TargetB = targetB; ImplicitLenMemberId = implicitLenMemberId;
+        OpenOwnerTypeId = openOwnerTypeId; OpenRetTypeId = openRetTypeId;
+        TypeArgStart = typeArgStart; TypeArgCount = typeArgCount; Flags = flags;
+    }
+}
+
 public struct BinderCtx
 {
     public IntMap<int> StdTypeByNameArity;
     public IntMap<int> AppGlobalTypeByNameArity;
     public Vec<int> PendingTypeIdx;
     public int NextPendingTypeCursor;
+    public IntMap<int> GenericBindByKey;
+    public Vec<GenericBindEntry> GenericBindEntries;
+    public Vec<int> GenericBindTypeArgs;
+    public Vec<byte> OpenGenericBindState;
     public Vec<int> FuncWorkQueue;
     public int NextFuncWorkCursor;
     public bool CompilingStdItself;
@@ -106,6 +233,10 @@ public struct BinderCtx
         AppGlobalTypeByNameArity = new IntMap<int>(64);
         PendingTypeIdx = new Vec<int>(64);
         NextPendingTypeCursor = 0;
+        GenericBindByKey = new IntMap<int>(128);
+        GenericBindEntries = new Vec<GenericBindEntry>(128);
+        GenericBindTypeArgs = new Vec<int>(64);
+        OpenGenericBindState = new Vec<byte>(64);
         FuncWorkQueue = new Vec<int>(128);
         NextFuncWorkCursor = 0;
         CompilingStdItself = compilingStdItself;
@@ -201,6 +332,10 @@ public struct BinderCtx
         AppGlobalTypeByNameArity = new IntMap<int>(64);
         PendingTypeIdx = new Vec<int>(64);
         NextPendingTypeCursor = 0;
+        GenericBindByKey = new IntMap<int>(128);
+        GenericBindEntries = new Vec<GenericBindEntry>(128);
+        GenericBindTypeArgs = new Vec<int>(64);
+        OpenGenericBindState = new Vec<byte>(64);
         FuncWorkQueue = new Vec<int>(128);
         NextFuncWorkCursor = 0;
         CompilingStdItself = compilingStdItself;
@@ -309,7 +444,7 @@ public static class BuiltinStaticIds
 
 public static class DeclBinder
 {
-    private const int MaxGenericDepth = 16;
+    public const int MaxGenericDepth = 16;
 
     public static long PackNameArity(int nameId, int arity) =>
         ((long)nameId << 16) | (long)(arity & 0xFFFF);
@@ -395,7 +530,7 @@ public static class DeclBinder
         {
             FuncDecl lfd = ast.Funcs[f];
             if ((lfd.Flags & DeclFlags.IsLocalFunc) == 0) continue;
-            CheckLocalFuncGatekeeper(in lfd, in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+            CheckLocalFuncGatekeeper(f, in lfd, in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         }
 
         // Seed entry point and user non-generic methods (matching VibraniumFrontend.cs)
@@ -456,6 +591,7 @@ public static class DeclBinder
         }
         for (int i = 0; i < types.Items.Count; i++)
         {
+            if (types.ContainsCanonicalSigTypeParam(i)) continue;
             TypeInfo type = types.Items[i];
             if (type.Kind == TypeKinds.Vec && !types.IsUnmanaged(type.A))
             {
@@ -1098,7 +1234,7 @@ public static class DeclBinder
             int tpName = ast.Extra[ownerTd.TypeParamStart + i];
             int constraintFlags = ast.Extra[ownerTd.TypeParamFlagsStart + i];
             tpNames.Push(tpName);
-            tpVals.Push(types.MakeTypeParam(tpName, names.Text(tpName), constraintFlags));
+            tpVals.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.Type, ownerDeclId, i, tpName, constraintFlags));
         }
 
         var localDiags = new DiagnosticBag(4);
@@ -3627,6 +3763,20 @@ public static class DeclBinder
         ref TypeTable types,
         ref DiagnosticBag diags,
         bool reportLinearErrors)
+        => ResolveTypeNode(nodeId, tpNames, tpVals, in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors, false);
+
+    public static int ResolveTypeNode(
+        int nodeId,
+        ReadOnlySpan<int> tpNames,
+        ReadOnlySpan<int> tpVals,
+        in AstArena ast,
+        in TokenArena ta,
+        in Interner names,
+        ref BinderCtx bctx,
+        ref TypeTable types,
+        ref DiagnosticBag diags,
+        bool reportLinearErrors,
+        bool speculative)
     {
         if (nodeId < 0) return TypeIds.Void;
         AstNode n = ast.Nodes[nodeId];
@@ -3639,7 +3789,7 @@ public static class DeclBinder
                 TokKind pk = (TokKind)n.A;
                 if (pk == TokKind.KwObject)
                 {
-                    diags.ReportTok(VibCodes.Unsupported, tok, "'object' type is banned in Vibranium."u8);
+                    if (!speculative) diags.ReportTok(VibCodes.Unsupported, tok, "'object' type is banned in Vibranium."u8);
                     return TypeIds.Error;
                 }
                 return MapPrimTokKind(pk);
@@ -3647,12 +3797,19 @@ public static class DeclBinder
 
             case AstKind.TypeNullable:
             {
-                int inner = ResolveTypeNode(n.A, tpNames, tpVals, in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors);
+                int inner = ResolveTypeNode(n.A, tpNames, tpVals, in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors, speculative);
+                if (inner == TypeIds.Error) return TypeIds.Error;
+                if (types.IsView(inner))
+                {
+                    if (!speculative && reportLinearErrors) diags.ReportTok(VibCodes.Unsupported, tok, "Borrowed view / ref struct cannot be used as a generic type argument in Vibranium."u8);
+                    return TypeIds.Error;
+                }
                 return types.MakeOption(inner);
             }
 
             case AstKind.TypeArray:
             {
+                if (speculative) return TypeIds.Error;
                 int elem = ResolveTypeNode(n.A, tpNames, tpVals, in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                 if (reportLinearErrors)
                 {
@@ -3679,7 +3836,7 @@ public static class DeclBinder
                 // Check type parameter substitution first
                 if (argCount == 0 && trc.PrefixNsId < 0)
                 {
-                    for (int i = 0; i < tpNames.Length; i++)
+                    for (int i = tpNames.Length - 1; i >= 0; i--)
                     {
                         if (tpNames[i] == nameId)
                         {
@@ -3693,10 +3850,12 @@ public static class DeclBinder
                 for (int i = 0; i < argCount; i++)
                 {
                     int argNode = ast.Extra[n.B + i];
-                    int argTid = ResolveTypeNode(argNode, tpNames, tpVals, in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors);
-                    if (reportLinearErrors && types.IsView(argTid))
+                    int argTid = ResolveTypeNode(argNode, tpNames, tpVals, in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors, speculative);
+                    if (argTid == TypeIds.Error && speculative) return TypeIds.Error;
+                    if (types.IsView(argTid))
                     {
-                        diags.ReportTok(VibCodes.Unsupported, tok, "Borrowed view / ref struct cannot be used as a generic type argument in Vibranium."u8);
+                        if (!speculative && reportLinearErrors) diags.ReportTok(VibCodes.Unsupported, tok, "Borrowed view / ref struct cannot be used as a generic type argument in Vibranium."u8);
+                        return TypeIds.Error;
                     }
                     resolvedArgs.Push(argTid);
                 }
@@ -3717,7 +3876,7 @@ public static class DeclBinder
                     else if (trc.PrefixNsId == bctx.IdGlobalSystem)
                     {
                         declId = FindDeclaredTypeInExactNamespace(nameId, argCount, bctx.IdSystem, trc.UnitKind, in ast, in bctx);
-                        if (declId < 0 && TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
+                        if (declId < 0 && TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
                         {
                             return sysTid;
                         }
@@ -3725,7 +3884,7 @@ public static class DeclBinder
                     else if (trc.PrefixNsId == bctx.IdGlobalVibranium)
                     {
                         declId = FindDeclaredTypeInExactNamespace(nameId, argCount, bctx.IdVibranium, trc.UnitKind, in ast, in bctx);
-                        if (declId < 0 && TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, n.TokIdx, trc.EnclosingOwnerDeclId, reportLinearErrors, in ast, in ta, in names, in bctx, ref types, ref diags, out int vibTid))
+                        if (declId < 0 && TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int vibTid))
                         {
                             return vibTid;
                         }
@@ -3752,12 +3911,12 @@ public static class DeclBinder
                             {
                                 declId = FindDeclaredTypeInExactNamespace(nameId, argCount, prefResolvedNs, trc.UnitKind, in ast, in bctx);
                                 if (declId < 0 && prefResolvedNs == bctx.IdSystem &&
-                                    TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
+                                    TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
                                 {
                                     return sysTid;
                                 }
                                 if (declId < 0 && prefResolvedNs == bctx.IdVibranium &&
-                                    TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, n.TokIdx, trc.EnclosingOwnerDeclId, reportLinearErrors, in ast, in ta, in names, in bctx, ref types, ref diags, out int vibTid))
+                                    TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int vibTid))
                                 {
                                     return vibTid;
                                 }
@@ -3783,12 +3942,12 @@ public static class DeclBinder
                         if (declId < 0)
                         {
                             if (trc.PrefixNsId == bctx.IdSystem &&
-                                TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
+                                TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
                             {
                                 return sysTid;
                             }
                             if (trc.PrefixNsId == bctx.IdVibranium &&
-                                TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, n.TokIdx, trc.EnclosingOwnerDeclId, reportLinearErrors, in ast, in ta, in names, in bctx, ref types, ref diags, out int vibTid))
+                                TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int vibTid))
                             {
                                 return vibTid;
                             }
@@ -3867,12 +4026,12 @@ public static class DeclBinder
                     else if (resKind == 3)
                     {
                         if (matchSys &&
-                            TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
+                            TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
                         {
                             return sysTid;
                         }
                         if (matchVibCore &&
-                            TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, n.TokIdx, trc.EnclosingOwnerDeclId, reportLinearErrors, in ast, in ta, in names, in bctx, ref types, ref diags, out int vibTid))
+                            TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int vibTid))
                         {
                             return vibTid;
                         }
@@ -3890,11 +4049,11 @@ public static class DeclBinder
                     }
                     if (declId < 0)
                     {
-                        if (TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
+                        if (TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int sysTid))
                         {
                             return sysTid;
                         }
-                        if (TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, n.TokIdx, trc.EnclosingOwnerDeclId, reportLinearErrors, in ast, in ta, in names, in bctx, ref types, ref diags, out int vibTid))
+                        if (TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors, speculative, in ast, in names, in bctx, ref types, ref diags, out int vibTid))
                         {
                             return vibTid;
                         }
@@ -3908,19 +4067,19 @@ public static class DeclBinder
                     {
                         return TypeIds.I32;
                     }
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Unknown type name."u8);
+                    if (!speculative) diags.ReportTok(VibCodes.Unsupported, tok, "Unknown type name."u8);
                     return TypeIds.Error;
                 }
 
                 TypeDecl td = ast.Types[declId];
                 if (!bctx.CompilingStdItself && trc.UnitKind == UnitKinds.App && td.UnitKind == UnitKinds.Std && (td.Flags & DeclFlags.Public) == 0)
                 {
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Internal standard library type is inaccessible from user code."u8);
+                    if (!speculative) diags.ReportTok(VibCodes.Unsupported, tok, "Internal standard library type is inaccessible from user code."u8);
                     return TypeIds.Error;
                 }
                 if ((td.Flags & DeclFlags.Static) != 0)
                 {
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Static types cannot be used as variables, parameters, return types, or type arguments."u8);
+                    if (!speculative) diags.ReportTok(VibCodes.Unsupported, tok, "Static types cannot be used as variables, parameters, return types, or type arguments."u8);
                     return TypeIds.Error;
                 }
                 if (td.Kind == TypeDeclKinds.Enum)
@@ -3940,12 +4099,23 @@ public static class DeclBinder
                     }
                 }
 
-                ValidateTypeArguments(td.TypeParamCount, td.TypeParamFlagsStart, resolvedArgs.AsReadOnlySpan(), tok, in ast, in types, ref diags);
+                if (speculative)
+                {
+                    if (!AreTypeArgumentsValid(td.TypeParamCount, td.TypeParamFlagsStart, resolvedArgs.AsReadOnlySpan(), in ast, in types)) return TypeIds.Error;
+                    for (int i = 0; i < resolvedArgs.Count; i++)
+                    {
+                        if (types.GetNestingDepth(resolvedArgs[i]) >= MaxGenericDepth) return TypeIds.Error;
+                    }
+                }
+                else
+                {
+                    ValidateTypeArguments(td.TypeParamCount, td.TypeParamFlagsStart, resolvedArgs.AsReadOnlySpan(), tok, in ast, in types, ref diags);
+                }
                 int tKind = td.Kind == TypeDeclKinds.Class ? TypeKinds.Class : TypeKinds.Struct;
                 int uTid = types.MakeUserType(tKind, declId, names.Text(td.NameId), resolvedArgs.AsReadOnlySpan());
                 if (types.GetNestingDepth(uTid) > MaxGenericDepth)
                 {
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Polymorphic recursion or excessive generic type nesting is banned in Vibranium."u8);
+                    if (!speculative) diags.ReportTok(VibCodes.Unsupported, tok, "Polymorphic recursion or excessive generic type nesting is banned in Vibranium."u8);
                     return TypeIds.Error;
                 }
                 PopulateTypeFieldsOnly(uTid, in ast, in ta, in names, ref bctx, ref types, ref diags);
@@ -4569,7 +4739,7 @@ public static class DeclBinder
             {
                 return false;
             }
-            if (checkSysSpecial && TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, reportLinearErrors: true, in ast, in names, in bctx, ref types, ref diags, out int sTid))
+            if (checkSysSpecial && TryResolveSystemBuiltinType(nameId, resolvedArgs.AsReadOnlySpan(), tok, true, false, in ast, in names, in bctx, ref types, ref diags, out int sTid))
             {
                 if (types.IsView(sTid))
                 {
@@ -4581,7 +4751,7 @@ public static class DeclBinder
                 outTypeId = sTid;
                 return true;
             }
-            if (checkVibSpecial && TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, tn.TokIdx, trc.EnclosingOwnerDeclId, reportLinearErrors: true, in ast, in ta, in names, in bctx, ref types, ref diags, out int vTid))
+            if (checkVibSpecial && TryResolveVibraniumCoreType(nameId, resolvedArgs.AsReadOnlySpan(), tok, true, false, in ast, in names, in bctx, ref types, ref diags, out int vTid))
             {
                 if (types.IsView(vTid))
                 {
@@ -5896,6 +6066,7 @@ public static class DeclBinder
         ReadOnlySpan<int> resolvedArgs,
         Token tok,
         bool reportLinearErrors,
+        bool speculative,
         in AstArena ast,
         in Interner names,
         in BinderCtx bctx,
@@ -5910,6 +6081,7 @@ public static class DeclBinder
             ReadOnlySpan<byte> nm = names.Text(nameId);
             if (nameId == bctx.IdObject || Bytes.Eq(nm, "Object"u8))
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.Unsupported, tok, "'System.Object' type is banned in Vibranium."u8);
                 resolvedTypeId = TypeIds.Error;
                 return true;
@@ -5931,24 +6103,28 @@ public static class DeclBinder
             if (Bytes.Eq(nm, "String"u8)) { resolvedTypeId = TypeIds.Str; return true; }
             if (Bytes.Eq(nm, "Half"u8) || Bytes.Eq(nm, "Int128"u8) || Bytes.Eq(nm, "UInt128"u8))
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.Unsupported, tok, "Half, Int128, and UInt128 are not supported in Vibranium."u8);
                 resolvedTypeId = TypeIds.I32;
                 return true;
             }
             if (Bytes.Eq(nm, "IDisposable"u8))
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.Unsupported, tok, "Interface type 'IDisposable' cannot be used as a variable, parameter, return, or type argument in Vibranium."u8);
                 resolvedTypeId = TypeIds.I32;
                 return true;
             }
             if (Bytes.Eq(nm, "Index"u8) || Bytes.Eq(nm, "Range"u8))
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.Unsupported, tok, "Standalone 'Index' and 'Range' types are not supported in Vibranium."u8);
                 resolvedTypeId = TypeIds.Error;
                 return true;
             }
             if (Bytes.Eq(nm, "Console"u8) || Bytes.Eq(nm, "Array"u8) || Bytes.Eq(nm, "MemoryExtensions"u8))
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.Unsupported, tok, "Static or managed array class cannot be used as a variable, parameter, return, or type argument in Vibranium."u8);
                 resolvedTypeId = TypeIds.Error;
                 return true;
@@ -5960,6 +6136,7 @@ public static class DeclBinder
             int a0 = resolvedArgs[0];
             if (nameId == bctx.IdNullable)
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.NullOrZeroUnsafe, tok, "System.Nullable<T> is banned in Vibranium; use Option<T>."u8);
                 resolvedTypeId = types.MakeOption(a0);
                 return true;
@@ -5986,137 +6163,13 @@ public static class DeclBinder
         return false;
     }
 
-    private static int FindFuncEndTokIdx(in FuncDecl fd, in AstArena ast, in TokenArena ta)
-    {
-        if (fd.BodyNode >= 0)
-        {
-            int bodyTok = ast.Nodes[fd.BodyNode].TokIdx;
-            if (bodyTok >= 0 && bodyTok < ta.Tokens.Count && ta.Tokens[bodyTok].Kind == TokKind.LBrace)
-            {
-                int depth = 1;
-                int t = bodyTok + 1;
-                while (t < ta.Tokens.Count && depth > 0)
-                {
-                    TokKind k = ta.Tokens[t].Kind;
-                    if (k == TokKind.LBrace) depth += 1;
-                    else if (k == TokKind.RBrace) depth -= 1;
-                    t += 1;
-                }
-                return t - 1;
-            }
-        }
-        int scan = fd.ParamCount > 0 ? ast.Params[fd.ParamStart + fd.ParamCount - 1].TokIdx : fd.TokIdx;
-        if (fd.BodyNode >= 0 && ast.Nodes[fd.BodyNode].TokIdx > scan)
-        {
-            scan = ast.Nodes[fd.BodyNode].TokIdx;
-        }
-        int pDepth = 0;
-        while (scan < ta.Tokens.Count)
-        {
-            TokKind k = ta.Tokens[scan].Kind;
-            if (k == TokKind.LParen || k == TokKind.LBracket || k == TokKind.LBrace) pDepth += 1;
-            else if (k == TokKind.RParen || k == TokKind.RBracket || k == TokKind.RBrace)
-            {
-                if (pDepth > 0) pDepth -= 1;
-                else if (k == TokKind.RBrace) return scan;
-            }
-            else if (k == TokKind.Semi && pDepth == 0)
-            {
-                return scan;
-            }
-            scan += 1;
-        }
-        return ta.Tokens.Count - 1;
-    }
-
-    private static bool IsClassConstrainedTypeParam(
-        int tpNameId,
-        int useTokIdx,
-        int enclosingOwnerDeclId,
-        in AstArena ast,
-        in TokenArena ta)
-    {
-        int srcId = useTokIdx >= 0 && useTokIdx < ta.Tokens.Count ? ta.Tokens[useTokIdx].SourceId : -1;
-        int bestSpan = 2147483647;
-        int bestFlags = -1;
-        if (srcId >= 0)
-        {
-            for (int f = 0; f < ast.Funcs.Count; f++)
-            {
-                FuncDecl fd = ast.Funcs[f];
-                if (fd.SourceId != srcId || fd.TypeParamCount == 0) continue;
-                int matchedIdx = -1;
-                for (int k = 0; k < fd.TypeParamCount; k++)
-                {
-                    if (ast.Extra[fd.TypeParamStart + k] == tpNameId)
-                    {
-                        matchedIdx = k;
-                        break;
-                    }
-                }
-                if (matchedIdx < 0) continue;
-                int startTok = fd.RetTypeNode >= 0 ? ast.Nodes[fd.RetTypeNode].TokIdx : fd.TokIdx;
-                if (fd.TokIdx < startTok) startTok = fd.TokIdx;
-                if (useTokIdx < startTok) continue;
-                int endTok = FindFuncEndTokIdx(in fd, in ast, in ta);
-                if (useTokIdx <= endTok)
-                {
-                    int span = endTok - startTok;
-                    if (span < bestSpan)
-                    {
-                        bestSpan = span;
-                        bestFlags = ast.Extra[fd.TypeParamFlagsStart + matchedIdx];
-                    }
-                }
-            }
-        }
-        if (bestFlags >= 0)
-        {
-            return (bestFlags & DeclFlags.ClassConstraint) != 0;
-        }
-
-        for (int d = enclosingOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
-        {
-            TypeDecl td = ast.Types[d];
-            for (int k = 0; k < td.TypeParamCount; k++)
-            {
-                if (ast.Extra[td.TypeParamStart + k] == tpNameId)
-                {
-                    return (ast.Extra[td.TypeParamFlagsStart + k] & DeclFlags.ClassConstraint) != 0;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static bool IsValidOptionMutElementType(
-        int elemTypeId,
-        int useTokIdx,
-        int enclosingOwnerDeclId,
-        in AstArena ast,
-        in TokenArena ta,
-        in TypeTable types)
-    {
-        if (elemTypeId == TypeIds.Error || elemTypeId == TypeIds.Str) return true;
-        TypeInfo ti = types.Items[elemTypeId];
-        if (ti.Kind == TypeKinds.Class) return true;
-        if (ti.Kind == TypeKinds.TypeParam)
-        {
-            if (ti.A != 0) return false;
-            return IsClassConstrainedTypeParam(ti.B, useTokIdx, enclosingOwnerDeclId, in ast, in ta);
-        }
-        return false;
-    }
-
     private static bool TryResolveVibraniumCoreType(
         int nameId,
         ReadOnlySpan<int> resolvedArgs,
         Token tok,
-        int useTokIdx,
-        int enclosingOwnerDeclId,
         bool reportLinearErrors,
+        bool speculative,
         in AstArena ast,
-        in TokenArena ta,
         in Interner names,
         in BinderCtx bctx,
         ref TypeTable types,
@@ -6139,6 +6192,7 @@ public static class DeclBinder
                 nameId == bctx.IdVibraniumRuntime || nameId == bctx.IdStringUtf8Extensions ||
                 nameId == bctx.IdUtf8SpanExtensions || nameId == bctx.IdOptionExtensions)
             {
+                if (speculative) return true;
                 diags.ReportTok(VibCodes.Unsupported, tok, "Static helper class cannot be used as a variable, parameter, return, or type argument in Vibranium."u8);
                 resolvedTypeId = TypeIds.Error;
                 return true;
@@ -6171,8 +6225,9 @@ public static class DeclBinder
             }
             if (nameId == bctx.IdOptionMut)
             {
-                if (!IsValidOptionMutElementType(a0, useTokIdx, enclosingOwnerDeclId, in ast, in ta, in types))
+                if (!types.SatisfiesTypeConstraint(a0, DeclFlags.ClassConstraint))
                 {
+                    if (speculative) return true;
                     diags.ReportTok(VibCodes.Unsupported, tok, "OptionMut<T> requires reference type 'T' ('where T : class')."u8);
                 }
                 else if (reportLinearErrors && types.IsLinear(a0, in ast))
@@ -6190,6 +6245,7 @@ public static class DeclBinder
                 }
                 else if (!types.IsUnmanaged(a0))
                 {
+                    if (speculative) return true;
                     diags.ReportTok(VibCodes.Unsupported, tok, "Vec<T> requires unmanaged Copy element type."u8);
                 }
                 resolvedTypeId = types.MakeVec(a0);
@@ -6291,7 +6347,7 @@ public static class DeclBinder
             int tpName = ast.Extra[td.TypeParamStart + i];
             int constraintFlags = ast.Extra[td.TypeParamFlagsStart + i];
             tpNames.Push(tpName);
-            tpVals.Push(types.MakeTypeParam(tpName, names.Text(tpName), constraintFlags));
+            tpVals.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.Type, declId, i, tpName, constraintFlags));
         }
 
         CheckTypeMemberDeclarations(declId, tpNames.AsReadOnlySpan(), tpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags);
@@ -6385,7 +6441,7 @@ public static class DeclBinder
                 int mTpName = ast.Extra[fd.TypeParamStart + i];
                 int constraintFlags = ast.Extra[fd.TypeParamFlagsStart + i];
                 allTpNames.Push(mTpName);
-                allTpVals.Push(types.MakeTypeParam(mTpName, names.Text(mTpName), constraintFlags));
+                allTpVals.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.Func, fId, i, mTpName, constraintFlags));
             }
 
             if ((fd.Flags & DeclFlags.UnscopedRefAttr) != 0 &&
@@ -6634,11 +6690,8 @@ public static class DeclBinder
             for (int i = 0; i < tpNames.Length; i++) { allNames.Push(tpNames[i]); allVals.Push(tpVals[i]); }
             for (int i = 0; i < fd.TypeParamCount; i++)
             {
-                var canonical = new StringBuf(8);
-                canonical.Append("!!"u8);
-                canonical.AppendInt(i);
                 allNames.Push(ast.Extra[fd.TypeParamStart + i]);
-                allVals.Push(types.MakeTypeParam(-1, canonical.AsUtf8(), 0));
+                allVals.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.CanonicalSig, -1, i, -1, 0));
             }
             sigFuncs.Push(fId);
             sigParamCounts.Push(paramCount);
@@ -6860,6 +6913,7 @@ public static class DeclBinder
     }
 
     private static void CheckLocalFuncGatekeeper(
+        int funcDeclId,
         in FuncDecl fd,
         in AstArena ast,
         in TokenArena ta,
@@ -6876,7 +6930,7 @@ public static class DeclBinder
             int mTpName = ast.Extra[fd.TypeParamStart + i];
             int constraintFlags = ast.Extra[fd.TypeParamFlagsStart + i];
             allTpNames.Push(mTpName);
-            allTpVals.Push(types.MakeTypeParam(mTpName, names.Text(mTpName), constraintFlags));
+            allTpVals.Push(types.MakeOwnerTypeParam(TypeParamOwnerKinds.Func, funcDeclId, i, mTpName, constraintFlags));
         }
 
         int lfRetType = ResolveTypeNode(fd.RetTypeNode, allTpNames.AsReadOnlySpan(), allTpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags);
@@ -6962,6 +7016,16 @@ public static class DeclBinder
         if (Bytes.Eq(mName, "StdinRead"u8)) return Bytes.Eq(sym, "__vib_sys_stdin_read"u8) && retT == TypeIds.I64 && pCount == 1 && pTypes[0] == rwSpanU8;
         if (Bytes.Eq(mName, "FileExists"u8)) return Bytes.Eq(sym, "__vib_sys_file_exists"u8) && retT == TypeIds.I32 && pCount == 1 && pTypes[0] == roSpanU8;
         return false;
+    }
+
+    private static bool AreTypeArgumentsValid(int paramCount, int flagsStart, ReadOnlySpan<int> args, in AstArena ast, in TypeTable types)
+    {
+        if (args.Length != paramCount) return false;
+        for (int i = 0; i < paramCount; i++)
+        {
+            if (!types.SatisfiesTypeConstraint(args[i], ast.Extra[flagsStart + i])) return false;
+        }
+        return true;
     }
 
     private static void ValidateTypeArguments(

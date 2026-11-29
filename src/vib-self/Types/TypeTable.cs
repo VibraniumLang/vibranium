@@ -49,6 +49,31 @@ public static class TypeKinds
     public const int Utf8ArgEnum = 18;
 }
 
+public static class TypeParamOwnerKinds
+{
+    public const int Type = 0;
+    public const int Func = 1;
+    public const int CanonicalSig = 2;
+}
+
+public readonly struct TypeParamInfo
+{
+    public readonly int OwnerKind;
+    public readonly int OwnerId;
+    public readonly int Ordinal;
+    public readonly int NameId;
+    public readonly int ConstraintFlags;
+
+    public TypeParamInfo(int ownerKind, int ownerId, int ordinal, int nameId, int constraintFlags)
+    {
+        OwnerKind = ownerKind;
+        OwnerId = ownerId;
+        Ordinal = ordinal;
+        NameId = nameId;
+        ConstraintFlags = constraintFlags;
+    }
+}
+
 public readonly struct ConcreteField
 {
     public readonly int NameId;
@@ -91,6 +116,7 @@ public struct TypeTable
 {
     public Vec<TypeInfo> Items;
     public Vec<int> TypeArgs;
+    public Vec<TypeParamInfo> TypeParams;
     public Vec<ConcreteField> Fields;
     public Vec<int> ConcreteUserTypes;
     private StrMap<int> _byKey;
@@ -99,6 +125,7 @@ public struct TypeTable
     {
         Items = new Vec<TypeInfo>(capacity);
         TypeArgs = new Vec<int>(128);
+        TypeParams = new Vec<TypeParamInfo>(32);
         Fields = new Vec<ConcreteField>(256);
         ConcreteUserTypes = new Vec<int>(64);
         _byKey = new StrMap<int>(capacity);
@@ -210,18 +237,25 @@ public struct TypeTable
         return InternType(kb.AsUtf8(), new TypeInfo(TypeKinds.Enum, declId, 0, 0));
     }
 
-    public int MakeTypeParam(int nameId, ReadOnlySpan<byte> nameText, bool isUnmanaged) =>
-        MakeTypeParam(nameId, nameText, isUnmanaged ? DeclFlags.UnmanagedConstraint : 0);
-
-    public int MakeTypeParam(int nameId, ReadOnlySpan<byte> nameText, int constraintFlags)
+    public int MakeOwnerTypeParam(int ownerKind, int ownerId, int ordinal, int nameId, int constraintFlags)
     {
-        var kb = new StringBuf(48);
-        kb.Append("TP:"u8);
-        kb.AppendInt(constraintFlags);
-        kb.AppendAscii((byte)':');
-        kb.Append(nameText);
-        bool isUnmanaged = (constraintFlags & DeclFlags.UnmanagedConstraint) != 0;
-        return InternType(kb.AsUtf8(), new TypeInfo(TypeKinds.TypeParam, isUnmanaged ? 1 : 0, nameId, constraintFlags));
+        var kb = new StringBuf(32);
+        if (ownerKind == TypeParamOwnerKinds.CanonicalSig)
+        {
+            kb.Append("TPC:"u8);
+        }
+        else
+        {
+            kb.Append(ownerKind == TypeParamOwnerKinds.Type ? "TPT:"u8 : "TPF:"u8);
+            kb.AppendInt(ownerId);
+            kb.AppendAscii((byte)':');
+        }
+        kb.AppendInt(ordinal);
+        int existing = _byKey.Find(kb.AsUtf8());
+        if (existing >= 0) return existing;
+        int infoIndex = TypeParams.Count;
+        TypeParams.Push(new TypeParamInfo(ownerKind, ownerId, ordinal, nameId, constraintFlags));
+        return InternType(kb.AsUtf8(), new TypeInfo(TypeKinds.TypeParam, infoIndex, nameId, constraintFlags));
     }
 
     // CLR unmanaged is stricter than Vibranium Copy: strings and owned buffers
@@ -281,6 +315,8 @@ public struct TypeTable
     {
         if (typeId == TypeIds.Error) return true;
         if (typeId < 0 || typeId >= Items.Count) return false;
+        // No user type parameter admits ref structs (CS9244).
+        if (IsView(typeId)) return false;
         TypeInfo ti = Items[typeId];
         if ((flags & DeclFlags.UnmanagedConstraint) != 0 && !IsUnmanaged(typeId)) return false;
         if ((flags & DeclFlags.ClassConstraint) != 0)
@@ -294,7 +330,7 @@ public struct TypeTable
             {
                 if ((ti.C & (DeclFlags.StructConstraint | DeclFlags.UnmanagedConstraint)) == 0) return false;
             }
-            else if (typeId == TypeIds.Str || typeId == TypeIds.Void || ti.Kind == TypeKinds.Class || IsView(typeId))
+            else if (typeId == TypeIds.Str || typeId == TypeIds.Void || ti.Kind == TypeKinds.Class)
             {
                 return false;
             }
@@ -331,13 +367,17 @@ public struct TypeTable
         return InternType(kb.AsUtf8(), new TypeInfo(kind, declId, argStart, args.Length));
     }
 
-    public readonly bool ContainsTypeParam(int typeId)
+    public readonly bool ContainsTypeParam(int typeId) => ContainsTypeParam(typeId, false);
+
+    public readonly bool ContainsCanonicalSigTypeParam(int typeId) => ContainsTypeParam(typeId, true);
+
+    private readonly bool ContainsTypeParam(int typeId, bool canonicalOnly)
     {
         TypeInfo ti = Items[typeId];
         switch (ti.Kind)
         {
             case TypeKinds.TypeParam:
-                return true;
+                return !canonicalOnly || TypeParams[ti.A].OwnerKind == TypeParamOwnerKinds.CanonicalSig;
             case TypeKinds.Option:
             case TypeKinds.OptionRef:
             case TypeKinds.OptionMut:
@@ -349,14 +389,14 @@ public struct TypeTable
             case TypeKinds.ReadOnlySpan:
             case TypeKinds.Ref:
             case TypeKinds.RefReadOnly:
-                return ContainsTypeParam(ti.A);
+                return ContainsTypeParam(ti.A, canonicalOnly);
             case TypeKinds.Result:
-                return ContainsTypeParam(ti.A) || ContainsTypeParam(ti.B);
+                return ContainsTypeParam(ti.A, canonicalOnly) || ContainsTypeParam(ti.B, canonicalOnly);
             case TypeKinds.Class:
             case TypeKinds.Struct:
                 for (int i = 0; i < ti.C; i++)
                 {
-                    if (ContainsTypeParam(TypeArgs[ti.B + i])) return true;
+                    if (ContainsTypeParam(TypeArgs[ti.B + i], canonicalOnly)) return true;
                 }
                 return false;
             default:
@@ -469,7 +509,7 @@ public struct TypeTable
             case TypeKinds.RefReadOnly:
                 return true;
             case TypeKinds.TypeParam:
-                return ti.A == 1; // unmanaged constraint
+                return (ti.C & DeclFlags.UnmanagedConstraint) != 0;
             case TypeKinds.Class:
             case TypeKinds.Vec:
             case TypeKinds.OptionMut:

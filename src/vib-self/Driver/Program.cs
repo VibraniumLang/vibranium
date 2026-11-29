@@ -446,35 +446,45 @@ static void ApplyAsanAttributes(ReadOnlySpan<byte> src, ref StringBuf dst)
     ReadOnlySpan<byte> pAttr2 = ") #2 {"u8;
     ReadOnlySpan<byte> pDefAttr2 = "attributes #2 = { nounwind }"u8;
 
-    int k = 0;
-    while (k < src.Length)
+    // Rewrite only IR declarations, never spellings embedded in a byte constant or quoted symbol.
+    int start = 0;
+    while (start < src.Length)
     {
-        if (MatchesAt(src, k, pCold))
-        {
-            dst.Append(") #3 {"u8);
-            k += pCold.Length;
-            continue;
-        }
-        if (MatchesAt(src, k, pNounwind))
-        {
-            dst.Append(") #1 {"u8);
-            k += pNounwind.Length;
-            continue;
-        }
-        if (MatchesAt(src, k, pAttr2))
-        {
-            dst.Append(") #1 {"u8);
-            k += pAttr2.Length;
-            continue;
-        }
-        if (MatchesAt(src, k, pDefAttr2))
+        int end = start;
+        while (end < src.Length && src[end] != (byte)'\n') end += 1;
+        ReadOnlySpan<byte> line = src.Slice(start, end - start);
+        bool hasCr = line.Length > 0 && line[line.Length - 1] == (byte)'\r';
+        ReadOnlySpan<byte> core = hasCr ? line.Slice(0, line.Length - 1) : line;
+        if (Bytes.Eq(core, pDefAttr2))
         {
             dst.Append("attributes #1 = { nounwind sanitize_address }\nattributes #3 = { noreturn cold nounwind sanitize_address }"u8);
-            k += pDefAttr2.Length;
-            continue;
         }
-        dst.AppendAscii(src[k]);
-        k += 1;
+        else if (!MatchesAt(core, 0, "define "u8))
+        {
+            dst.Append(core);
+        }
+        else if (core.Length >= pCold.Length && MatchesAt(core, core.Length - pCold.Length, pCold))
+        {
+            dst.Append(core.Slice(0, core.Length - pCold.Length));
+            dst.Append(") #3 {"u8);
+        }
+        else if (core.Length >= pNounwind.Length && MatchesAt(core, core.Length - pNounwind.Length, pNounwind))
+        {
+            dst.Append(core.Slice(0, core.Length - pNounwind.Length));
+            dst.Append(") #1 {"u8);
+        }
+        else if (core.Length >= pAttr2.Length && MatchesAt(core, core.Length - pAttr2.Length, pAttr2))
+        {
+            dst.Append(core.Slice(0, core.Length - pAttr2.Length));
+            dst.Append(") #1 {"u8);
+        }
+        else
+        {
+            dst.Append(core);
+        }
+        if (hasCr) dst.AppendAscii((byte)'\r');
+        if (end < src.Length) dst.AppendAscii((byte)'\n');
+        start = end + 1;
     }
 }
 
