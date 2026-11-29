@@ -6020,85 +6020,9 @@ internal sealed partial class CfgMirLowerer
         }
     }
 
-    private ITypeSymbol? SubstituteType(ITypeSymbol? type)
-    {
-        if (type is null || _typeMap.IsEmpty)
-        {
-            return type;
-        }
+    private ITypeSymbol? SubstituteType(ITypeSymbol? type) => GenericSubstitution.SubstituteType(type, _typeMap);
 
-        if (type is ITypeParameterSymbol tp && _typeMap.TryGetValue(tp.OriginalDefinition, out var mapped))
-        {
-            return mapped;
-        }
-
-        if (type is INamedTypeSymbol named && named.IsGenericType)
-        {
-            var args = named.TypeArguments;
-            var newArgs = new ITypeSymbol[args.Length];
-            bool changed = false;
-            for (int i = 0; i < args.Length; i++)
-            {
-                newArgs[i] = SubstituteType(args[i])!;
-                if (!SymbolEqualityComparer.Default.Equals(newArgs[i], args[i]))
-                {
-                    changed = true;
-                }
-            }
-            if (changed)
-            {
-                return named.OriginalDefinition.Construct(newArgs);
-            }
-        }
-
-        return type;
-    }
-
-    private IMethodSymbol SubstituteMethod(IMethodSymbol method)
-    {
-        if (_typeMap.IsEmpty)
-        {
-            return method;
-        }
-
-        IMethodSymbol result = method;
-        if (result.ContainingType is { IsGenericType: true } owner)
-        {
-            var substOwner = (INamedTypeSymbol)SubstituteType(owner)!;
-            if (!SymbolEqualityComparer.Default.Equals(substOwner, owner))
-            {
-                foreach (var m in substOwner.GetMembers(result.Name).OfType<IMethodSymbol>())
-                {
-                    if (SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, result.OriginalDefinition))
-                    {
-                        result = m;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (result.IsGenericMethod)
-        {
-            var tArgs = result.TypeArguments;
-            var newArgs = new ITypeSymbol[tArgs.Length];
-            bool changed = false;
-            for (int i = 0; i < tArgs.Length; i++)
-            {
-                newArgs[i] = SubstituteType(tArgs[i])!;
-                if (!SymbolEqualityComparer.Default.Equals(newArgs[i], tArgs[i]))
-                {
-                    changed = true;
-                }
-            }
-            if (changed)
-            {
-                result = result.ConstructedFrom.Construct(newArgs);
-            }
-        }
-
-        return result;
-    }
+    private IMethodSymbol SubstituteMethod(IMethodSymbol method) => GenericSubstitution.SubstituteMethod(method, _typeMap);
 
     private static bool ContainsTypeParameters(ITypeSymbol type)
     {

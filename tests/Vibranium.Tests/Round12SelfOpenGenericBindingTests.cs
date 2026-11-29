@@ -10,6 +10,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
+using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
 using Xunit;
 
@@ -18,7 +19,9 @@ namespace Vibranium.Tests;
 // Open-generic Step 2a binding + Step 2b replay parity tests for self-fix-generic (N119 + N137).
 public sealed class Round12SelfOpenGenericBindingTests
 {
-    internal static async Task AssertSelfRuntimeStage0CheckOnlyAsync(string source, string expected, string? csharpWarning = null)
+    // vib-self leg always; Stage-0 `vib build` leg (opt-18 verify, -O0 and -O3 with ASan/LSan against .NET 11) only when
+    // stage0Native. Rows whose Stage-0 build is still blocked by roslyn-generic-mir RC-4 stay check-only until MR 2.
+    internal static async Task AssertSelfRuntimeAndStage0Async(string source, string expected, string? csharpWarning, bool stage0Native)
     {
         var check = await Round12RuleWitness.CheckAllAsync(source, requireNoWarnings: csharpWarning is null);
         Assert.True(check.Stage0.Length == 0, "Stage-0 check rejected: " + string.Join(",", check.Stage0));
@@ -53,6 +56,23 @@ public sealed class Round12SelfOpenGenericBindingTests
             string dotnet = Round11AuditAssertions.DotnetExe;
             var managed = Round12RuleWitness.Run(dotnet, null, managedDll);
             Assert.Equal((0, expected, ""), managed);
+
+            if (stage0Native)
+            {
+                var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
+                Assert.True(stage0.Success, string.Join("\n", stage0.Errors));
+                string stage0Ir = Path.Combine(temp, "stage0.ll");
+                File.WriteAllText(stage0Ir, stage0.LlvmIr);
+                var stage0Verify = Round12RuleWitness.Run("opt-18", null, "-passes=verify", "-disable-output", stage0Ir);
+                Assert.True(stage0Verify.Exit == 0, stage0Verify.Err);
+                string stage0Binary = Path.Combine(temp, "stage0-program");
+                foreach (string optimization in new[] { "-O0", "-O3" })
+                {
+                    var stage0Build = Round12RuleWitness.Run("clang-18", null, optimization, stage0Ir, "-o", stage0Binary, "-fsanitize=address,leak");
+                    Assert.True(stage0Build.Exit == 0, stage0Build.Err);
+                    Assert.Equal(managed, Round12RuleWitness.Run(stage0Binary, null));
+                }
+            }
 
             string ir = Path.Combine(temp, "self.ll");
             var lower = Round12RuleWitness.Run(dotnet, null, Round11AuditAssertions.SelfCompiler,
@@ -291,18 +311,32 @@ public sealed class Round12SelfOpenGenericBindingTests
         return Round12RuleWitness.AcceptAsync(source, expected, csharpWarning: csharpWarning);
     }
 
-    public static IEnumerable<object?[]> OpenGenericStage0CheckOnlyAccepted()
+    // Rows fixed by roslyn-generic-mir MR 1 (RC-2 / RC-3): full Stage-0 native parity next to the vib-self parity.
+    public static IEnumerable<object?[]> OpenGenericStage0NativeAccepted()
     {
         yield return ["p15_chained_field_prop", "var b = new Box<int>(5);\nWriteLine(b.Go());\nstruct Box<T> where T : unmanaged {\n    public T Val;\n    public Box(T v) { Val = v; }\n    public T Prop => Val;\n    public int Go() {\n        var a = Val;\n        var b = Prop;\n        return Use(a) * 10 + Use(b);\n    }\n    static int Use<U>(U a) where U : unmanaged => 1;\n    static int Use(int a) => 2;\n}\n", "11\n", null];
         yield return ["p18_generic_method_in_generic_type", "var p = new P<int>();\nWriteLine(p.M(5, 6));\nstruct P<T> where T : unmanaged {\n    public int M<U>(T x, U y) where U : unmanaged => Pick([x], y);\n    public int Pick<A>(Span<T> s, A b) where A : unmanaged => 1;\n    public int Pick<A>(ReadOnlySpan<A> s, A b) where A : unmanaged => 2;\n}\n", "1\n", null];
         yield return ["p50_shadowed_T_picks_generic", "var c = new C<int>();\nWriteLine(c.M(5));\nstruct C<T> where T : unmanaged {\n    public int F(T a) => 1;\n    public int F<U>(U a) where U : unmanaged => 2;\n    public int M<T>(T x) where T : unmanaged => F(x);\n}\n", "2\n", "CS0693"];
         yield return ["p56_nested_generic_in_nongeneric", "var inner = new Outer.Inner<int>();\nWriteLine(inner.Go(5));\nstruct Outer {\n    public struct Inner<T> where T : unmanaged {\n        public int Go(T x) => F(x);\n        static int F<U>(U a) where U : unmanaged => 1;\n        static int F(int a) => 2;\n    }\n}\n", "1\n", null];
         yield return ["staticref", "WriteLine(H<int>.G(2)); static class H<T> { static int F<U>(U a, T v) => 72; public static int G(T v) => F<int>(3, v); }\n", "72\n", null];
-        yield return ["r16_generic_local_in_generic_class", "using Vibranium;\nusing static Vibranium.Prelude;\nclass Box<T> {\n    public int Run() {\n        static int L<U>(U u) where U : unmanaged => H.Pick([u]);\n        return L(5);\n    }\n}\nstatic class H {\n    public static int Pick(Span<int> values) => 1;\n    public static int Pick<V>(ReadOnlySpan<V> values) where V : unmanaged => 2;\n}\nclass P {\n    static void Main() {\n        var b = new Box<string>();\n        WriteLine(b.Run());\n    }\n}\n", "2\n", null];
         yield return ["r32_static_prop_generic_body_overload", "using Vibranium;\nusing static Vibranium.Prelude;\nclass Box<T> {\n    static Option<T> Def => None;\n    static int Pick(Option<int> o) => 1;\n    static int Pick<U>(Option<U> o) => 2;\n    public int Run() {\n        var v = Def;\n        return Pick(v);\n    }\n}\nclass P {\n    static void Main() {\n        var b = new Box<int>();\n        WriteLine(b.Run());\n    }\n}\n", "2\n", null];
-        yield return ["ctrl_generic_local_external_helper", "WriteLine(new Box<string>().Run());\nstatic class ExternalHelper\n{\n    public static int Pick(int x) => 1;\n    public static int Pick<V>(V x) => 2;\n}\nsealed class Box<T>\n{\n    public int Run()\n    {\n        static int L<U>(U u) => ExternalHelper.Pick(u);\n        return L(5);\n    }\n}\n", "2\n", null];
         yield return ["q27_static_local_generic_calls_enclosing_private_overloads", "WriteLine(H.G(4));\nWriteLine(H.G(4L));\nstatic class H {\n    static int F(int a) => 1;\n    static int F<U>(U a) => 20;\n    public static int G<T>(T x) where T : unmanaged {\n        static int L<U>(U y) where U : unmanaged => F(y) + F(3);\n        static int M(int y) => F(y) + 5;\n        return L(x) * 100 + F(x) + M(1) * 10000;\n    }\n}\n", "62120\n62120\n", null];
         yield return ["q33_generic_local_func_calls_enclosing_private_overloads", "WriteLine(H.G(4));\nstatic class H {\n    static int F(int a) => 1;\n    static int F<U>(U a) => 20;\n    public static int G(int x) {\n        static int M(int y) => F(y) + 5;\n        static int L<U>(U y) where U : unmanaged => F(y) + F(3);\n        return M(x) * 1000 + L(x);\n    }\n}\n", "6021\n", null];
+    }
+
+    [Theory]
+    [MemberData(nameof(OpenGenericStage0NativeAccepted))]
+    public Task OpenGenericBinding_GenericMemberInGenericOwner_MatchesNet11AndStage0Native(string name, string source, string expected, string? csharpWarning)
+    {
+        _ = name;
+        return AssertSelfRuntimeAndStage0Async(source, expected, csharpWarning, stage0Native: true);
+    }
+
+    // Local functions in generic scopes (roslyn-generic-mir RC-4, MR 2): Stage-0 `vib build` still fails on these rows.
+    public static IEnumerable<object?[]> OpenGenericStage0CheckOnlyAccepted()
+    {
+        yield return ["r16_generic_local_in_generic_class", "using Vibranium;\nusing static Vibranium.Prelude;\nclass Box<T> {\n    public int Run() {\n        static int L<U>(U u) where U : unmanaged => H.Pick([u]);\n        return L(5);\n    }\n}\nstatic class H {\n    public static int Pick(Span<int> values) => 1;\n    public static int Pick<V>(ReadOnlySpan<V> values) where V : unmanaged => 2;\n}\nclass P {\n    static void Main() {\n        var b = new Box<string>();\n        WriteLine(b.Run());\n    }\n}\n", "2\n", null];
+        yield return ["ctrl_generic_local_external_helper", "WriteLine(new Box<string>().Run());\nstatic class ExternalHelper\n{\n    public static int Pick(int x) => 1;\n    public static int Pick<V>(V x) => 2;\n}\nsealed class Box<T>\n{\n    public int Run()\n    {\n        static int L<U>(U u) => ExternalHelper.Pick(u);\n        return L(5);\n    }\n}\n", "2\n", null];
     }
 
     [Theory]
@@ -310,7 +344,7 @@ public sealed class Round12SelfOpenGenericBindingTests
     public Task OpenGenericBinding_GenericMemberInGenericOwner_MatchesNet11AndStage0Check(string name, string source, string expected, string? csharpWarning)
     {
         _ = name;
-        return AssertSelfRuntimeStage0CheckOnlyAsync(source, expected, csharpWarning);
+        return AssertSelfRuntimeAndStage0Async(source, expected, csharpWarning, stage0Native: false);
     }
 
     public static IEnumerable<object[]> OpenGenericCSharpInvalid()

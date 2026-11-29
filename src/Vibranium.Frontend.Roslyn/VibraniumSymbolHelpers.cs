@@ -1041,6 +1041,12 @@ internal static class VibraniumSymbolHelpers
 
     public static string GetMethodKey(IMethodSymbol method)
     {
+        string key = GetMethodKeyCore(method);
+        return HasClosedOverloadCollision(method) ? key + GetDeclaredSignatureSuffix(method.OriginalDefinition) : key;
+    }
+
+    private static string GetMethodKeyCore(IMethodSymbol method)
+    {
         string owner;
         if (method.MethodKind == MethodKind.LocalFunction && method.ContainingSymbol is IMethodSymbol parentMethod)
         {
@@ -1064,18 +1070,99 @@ internal static class VibraniumSymbolHelpers
         var paramParts = new List<string>(method.Parameters.Length);
         foreach (var p in method.Parameters)
         {
-            string prefix = p.RefKind switch
-            {
-                RefKind.In or RefKind.RefReadOnlyParameter => "in ",
-                RefKind.Ref => "ref ",
-                RefKind.Out => "out ",
-                _ => string.Empty,
-            };
-            paramParts.Add(prefix + GetTypeKey(p.Type));
+            paramParts.Add(GetParameterKey(p));
         }
 
         return $"{owner}.{name}{typeArgs}({string.Join(", ", paramParts)})";
     }
+
+    private static string GetParameterKey(IParameterSymbol p)
+    {
+        string prefix = p.RefKind switch
+        {
+            RefKind.In or RefKind.RefReadOnlyParameter => "in ",
+            RefKind.Ref => "ref ",
+            RefKind.Out => "out ",
+            _ => string.Empty,
+        };
+        return prefix + GetTypeKey(p.Type);
+    }
+
+    // N140: overloads of a constructed generic owner (G<int>.Sel(T) / G<int>.Sel(int)), or generic overloads that get the
+    // same type arguments (M<int>.G<int>(T, U) / M<int>.G<int>(U, T), K.F<int>(A) / K.F<int>(int)), can share a closed
+    // key. Only then is the declared signature appended, so the key of every other member, and the IR of every program
+    // that works today, stays byte-identical. The answer depends only on the symbol and on the set of its siblings,
+    // never on their discovery order, so every overload of a colliding group gets its own suffix.
+    private static bool HasClosedOverloadCollision(IMethodSymbol method)
+    {
+        // Declared signatures are unique (CS0111), and a local function cannot be overloaded. This also keeps the common
+        // case (a member of a non-generic type that is not a constructed generic method) free of any sibling lookup.
+        if (method.IsDefinition || method.MethodKind == MethodKind.LocalFunction || method.ContainingType is not { } owner)
+        {
+            return false;
+        }
+
+        foreach (var member in owner.GetMembers(method.Name))
+        {
+            if (member is not IMethodSymbol sibling ||
+                sibling.Arity != method.Arity ||
+                sibling.Parameters.Length != method.Parameters.Length ||
+                SymbolEqualityComparer.Default.Equals(sibling.OriginalDefinition, method.OriginalDefinition))
+            {
+                continue;
+            }
+
+            // Same owner, same name and the same parameter count: the keys are equal exactly when every parameter has the
+            // same pass kind and the same closed type. A generic sibling is closed over the call's type arguments first.
+            if (!HaveSamePassKinds(sibling, method))
+            {
+                continue;
+            }
+
+            var closedSibling = sibling.Arity > 0 ? sibling.Construct(method.TypeArguments.ToArray()) : sibling;
+            if (HaveSameParameterTypes(closedSibling, method))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HaveSamePassKinds(IMethodSymbol a, IMethodSymbol b)
+    {
+        for (int i = 0; i < a.Parameters.Length; i++)
+        {
+            if (GetParamPassKind(a.Parameters[i]) != GetParamPassKind(b.Parameters[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HaveSameParameterTypes(IMethodSymbol a, IMethodSymbol b)
+    {
+        for (int i = 0; i < a.Parameters.Length; i++)
+        {
+            if (!SymbolEqualityComparer.Default.Equals(a.Parameters[i].Type, b.Parameters[i].Type))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // "~<A, B>(A, B)": the declaration's own type-parameter names in order plus its declared parameter list. Two declarations
+    // with the same name list and the same displayed parameters are the same C# signature (CS0111), so the suffix is
+    // injective. Positional swaps such as F<A, B>(A, B) vs F<B, A>(A, B) differ in the name list. "~" never appears in a
+    // GetTypeKey display string, and the emitter's MangleIdentifier turns it into "_" before hashing the whole key.
+    private static string GetDeclaredSignatureSuffix(IMethodSymbol definition) =>
+        "~" +
+        (definition.TypeParameters.Length > 0 ? "<" + string.Join(", ", definition.TypeParameters.Select(tp => tp.Name)) + ">" : string.Empty) +
+        "(" + string.Join(", ", definition.Parameters.Select(GetParameterKey)) + ")";
 
     public static MirPassKind GetParamPassKind(IParameterSymbol param) =>
         param.RefKind switch
