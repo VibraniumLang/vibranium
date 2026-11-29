@@ -1738,6 +1738,7 @@ public static class OwnershipChecker
                     if (inst.Op == MirOp.AssignUse && (inst.Flags & 8) != 0)
                     {
                         MirOperand reborrow = mir.Operands[inst.A];
+                        CheckMutableSpanTake(reborrow.PlaceOrLitIdx, reborrow.TypeId, tok, emitDiags, in fn, in types, in mir, ref diags);
                         CheckBorrowCreationConflicts(reborrow.PlaceOrLitIdx, isExclusive: true, excluded, tok, emitDiags,
                             in fn, in mir, in curLoans, in liveSlice, ref diags, deferCallOperandOverlap: true);
                         ComputeLoansForPlaceBorrow(reborrow.PlaceOrLitIdx, isMut: true, in curLoans, in mir, ref rhsLoans);
@@ -2148,6 +2149,7 @@ public static class OwnershipChecker
                 if (isSpanReborrow && cop.Kind == MirOpKinds.CopyOrMove)
                 {
                     // Reborrowing Span<T> as a Span<T> call argument freezes parent Span<T> and conflicts with active sub-slices!
+                    CheckMutableSpanTake(cop.PlaceOrLitIdx, cop.TypeId, argTok, emitDiags, in fn, in types, in mir, ref diags);
                     CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags);
                     ComputeLoansForPlaceBorrow(cop.PlaceOrLitIdx, isMut: true, in curLoans, in mir, ref thisArgLoans);
                 }
@@ -2348,6 +2350,8 @@ public static class OwnershipChecker
                 MirOperand vop0 = mir.Operands[vOp];
                 if (vop0.Kind == MirOpKinds.CopyOrMove)
                 {
+                    if (intr == MirIntrinsic.SpanSlice && spanExcl)
+                        CheckMutableSpanTake(vop0.PlaceOrLitIdx, vop0.TypeId, tok, emitDiags, in fn, in types, in mir, ref diags);
                     bool reserveSpanRef = intr == MirIntrinsic.SpanIndexRef && spanExcl && isTwoPhase;
                     CheckBorrowCreationConflicts(vop0.PlaceOrLitIdx, spanExcl && !reserveSpanRef, destCarrier, tok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags, deferCallOperandOverlap: operandViewPreparation);
                     MirPlace spl0 = mir.Places[vop0.PlaceOrLitIdx];
@@ -2597,6 +2601,25 @@ public static class OwnershipChecker
         }
 
         return false;
+    }
+
+    // N118 (Q-INSPAN): a mutable span reached through a read-only path is a read-only view; taking it as a mutable Span
+    // value without a move (a by-value argument, its reborrow temp, a mutable slice) is VIB004. Pattern bindings stay VIB005.
+    private static void CheckMutableSpanTake(
+        int placeId,
+        int typeId,
+        Token tok,
+        bool emitDiags,
+        in MirFunc fn,
+        in TypeTable types,
+        in MirModuleArena mir,
+        ref DiagnosticBag diags)
+    {
+        if (emitDiags && types.Items[typeId].Kind == TypeKinds.Span &&
+            IsMutatingThroughShared(placeId, isMethodOrRef: true, in fn, in types, in mir, isReceiverCall: true))
+        {
+            diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot take a mutable span through a read-only path."u8);
+        }
     }
 
     private static void CopyLoansOfCarrier(int carrierId, in Vec<CarrierLoan> curLoans, ref Vec<Loan> outLoans)
