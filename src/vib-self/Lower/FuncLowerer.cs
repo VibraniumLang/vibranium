@@ -1014,6 +1014,9 @@ public static class FuncLowerer
         // Give operand captures a structural activation identity before analysis.
         AssignCallActivationIdentities(ref fctx, in types, in mir);
 
+        // Record two-phase reservations on their temps for the ownership checker (N105).
+        RecordTwoPhaseReservations(ref fctx, in types, in mir);
+
         // Materialize MirFunc into MirModuleArena
         int locStart = mir.Locals.Count;
         for (int i = 0; i < fctx.Locals.Count; i++) mir.Locals.Push(fctx.Locals[i]);
@@ -1150,6 +1153,58 @@ public static class FuncLowerer
                 for (int p = 0; p < placeCount; p++)
                     MarkCallActivationPlace(mir.ExtraLists[placeStart + p], activation, i, ref fctx, in mir);
             }
+        }
+    }
+
+    // N105: each two-phase reservation (Roslyn Reservation, BorrowAndMoveAnalyzer.cs:3528), by MIR form, not by producer:
+    // a mutable two-phase BindRef reserves its target; a mutable two-phase VecIndexRef/SpanIndexRef the element of its
+    // receiver; a non-consuming Span call-operand reborrow (AssignUse flag 8) the span it copies.
+    private static void RecordTwoPhaseReservations(ref FuncLowerCtx fctx, in TypeTable types, in MirModuleArena mir)
+    {
+        for (int i = 0; i < fctx.StagedInsts.Count; i++)
+        {
+            MirInst inst = fctx.StagedInsts[i];
+            int temp = -1;
+            int reserved = -1;
+            bool element = false;
+            if (inst.Op == MirOp.BindRef && (inst.Flags & 3) == 3)
+            {
+                temp = inst.A;
+                reserved = inst.B;
+            }
+            else if (inst.Op == MirOp.Intrinsic && (inst.Flags & 3) == 3 && inst.RefDestLocalId >= 0)
+            {
+                MirIntrinsic intr = (MirIntrinsic)inst.A;
+                if (intr == MirIntrinsic.VecIndexRef && (inst.D >>> 20) > 0)
+                {
+                    temp = inst.RefDestLocalId;
+                    reserved = mir.ExtraLists[inst.D & 0xFFFFF];
+                    element = true;
+                }
+                else if (intr == MirIntrinsic.SpanIndexRef && inst.C > 0)
+                {
+                    MirOperand elemSpan = mir.Operands[mir.ExtraLists[inst.B]];
+                    if (elemSpan.Kind == MirOpKinds.CopyOrMove)
+                    {
+                        temp = inst.RefDestLocalId;
+                        reserved = elemSpan.PlaceOrLitIdx;
+                        element = true;
+                    }
+                }
+            }
+            else if (inst.Op == MirOp.AssignUse && (inst.Flags & 8) != 0 && inst.DestPlaceId >= 0 &&
+                mir.Places[inst.DestPlaceId].ProjCount == 0)
+            {
+                MirOperand copiedSpan = mir.Operands[inst.A];
+                if (copiedSpan.Kind == MirOpKinds.CopyOrMove && types.Items[copiedSpan.TypeId].Kind == TypeKinds.Span)
+                {
+                    temp = mir.Places[inst.DestPlaceId].LocalId;
+                    reserved = copiedSpan.PlaceOrLitIdx;
+                }
+            }
+            if (temp < 0 || temp >= fctx.Locals.Count || reserved < 0) continue;
+            MirLocal reservingLocal = fctx.Locals[temp];
+            fctx.Locals[temp] = reservingLocal.WithReservation(reserved, element);
         }
     }
 
