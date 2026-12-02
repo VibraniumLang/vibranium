@@ -112,21 +112,21 @@ public static class OwnershipChecker
     private struct MoveRejections
     {
         private Vec<int> _byOperand;
-        public bool Any;
+        public int Count;
 
         public MoveRejections(int operandCount)
         {
             _byOperand = new Vec<int>(operandCount);
             _byOperand.Resize(operandCount, 0);
-            Any = false;
+            Count = 0;
         }
 
         public readonly int Get(int operandId) => _byOperand[operandId];
 
         public void Set(int operandId, int encodedOwner)
         {
+            if (_byOperand[operandId] == 0 && encodedOwner != 0) Count += 1;
             _byOperand[operandId] = encodedOwner;
-            Any = true;
         }
     }
 
@@ -1491,13 +1491,16 @@ public static class OwnershipChecker
         while (changed)
         {
             changed = false;
+            int rejectionCount = rejectedMoves.Count;
             for (int b = 0; b < bc; b++)
             {
-                if (blockState[b] == BorrowUnreached || (blockState[b] == BorrowClean && !rejectedMoves.Any)) continue;
+                if (blockState[b] == BorrowUnreached || (blockState[b] == BorrowClean && rejectedMoves.Count == 0)) continue;
                 blockState[b] = BorrowClean;
                 LoadBlockLoans(b, in blockLoanHead, in blockInLoans, ref curLoans);
                 TransferBorrowBlock(b, emitDiags: false, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveOut, ref curLoans, ref instLiveAfter, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed, in names, ref wholeRefReturns, ref rejectedMoves, ref diags);
             }
+            // Earlier uses of a newly rejected operand must also keep its loans.
+            if (rejectedMoves.Count != rejectionCount) changed = true;
         }
 
         bool dummyChanged = false;

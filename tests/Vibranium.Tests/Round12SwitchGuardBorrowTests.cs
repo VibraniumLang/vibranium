@@ -984,7 +984,7 @@ public sealed class Round12SwitchGuardBorrowTests
             public sealed class R(int id) : IDisposable { public int Id = id; public void Dispose() { WriteLine(-Id); } }
             """, "VIB000,VIB006");
 
-    internal static async Task AssertRoslynIdsAsync(string shape, string source, string ids)
+    internal static async Task AssertRoslynIdsAsync(string shape, string source, string ids, params int[] vib003Lines)
     {
         string dir = Path.Combine(Path.GetTempPath(), $"vibranium-switch-guard-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -1003,6 +1003,12 @@ public sealed class Round12SwitchGuardBorrowTests
                 $"{shape}: Stage-0 reported {string.Join(", ", stage0)}");
             Assert.True(analyzer.Select(d => d.Id).Distinct().Order(StringComparer.Ordinal).SequenceEqual(expected),
                 $"{shape}: Analyzer reported {string.Join(", ", analyzer)}");
+            if (vib003Lines.Length > 0)
+            {
+                Assert.Equal(vib003Lines, stage0.Where(d => d.Id == "VIB003").Select(d => d.Span.Line).Distinct().Order().ToArray());
+                Assert.Equal(vib003Lines, analyzer.Where(d => d.Id == "VIB003")
+                    .Select(d => d.Location.GetLineSpan().StartLinePosition.Line + 1).Distinct().Order().ToArray());
+            }
         }
         finally
         {

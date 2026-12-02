@@ -3818,6 +3818,10 @@ public sealed class Round12RefCycleTests
         {{CallPairTypes}}
         """;
 
+    private const string DistinctResultsRow = "fp-call-distinct-results-prefixed";
+
+    internal static int[] ControlVib003Lines(string shape) => shape == DistinctResultsRow ? [4, 5] : [];
+
     public static IEnumerable<object[]> ControlRows()
     {
         yield return ["fp-call-other-arg-subplace", OtherArgumentSubplace("return ref b.A.B;"), "VIB003"];
@@ -3831,7 +3835,7 @@ public sealed class Round12RefCycleTests
             static ref Middle GetA(ref Outer s) => ref s.A;
             {{CallPairTypes}}
             """, "VIB003"];
-        yield return ["fp-call-distinct-results-prefixed", $$"""
+        yield return [DistinctResultsRow, $$"""
             var value = new Outer(0, new Middle(new Pair(1, 2)));
             ref Pair first = ref GetB(ref value.A);
             ref readonly int ro = ref first.Left;
@@ -4083,7 +4087,7 @@ public sealed class Round12RefCycleTests
     [Theory]
     [MemberData(nameof(ControlRows))]
     public Task Controls_HaveExactRoslynIds(string shape, string source, string ids) =>
-        Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, ids);
+        Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, ids, ControlVib003Lines(shape));
 
     public static IEnumerable<object[]> AcceptedRows()
     {
