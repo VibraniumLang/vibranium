@@ -570,19 +570,29 @@ public static class VibraniumFrontend
         }
     }
 
-    private static int GetTypeNestingDepth(ITypeSymbol type)
+    private static int GetTypeNestingDepth(ITypeSymbol? type)
     {
-        if (type is INamedTypeSymbol named && named.IsGenericType)
+        switch (type)
         {
-            int maxArg = 0;
-            foreach (var ta in named.TypeArguments)
-            {
-                int d = GetTypeNestingDepth(ta);
-                if (d > maxArg) maxArg = d;
-            }
-            return 1 + maxArg;
+            case INamedTypeSymbol named:
+                // An argument on a containing type (Host<T>.Tag) still contributes to the depth.
+                // Core wrappers and tuples expose their elements as named type arguments.
+                int namedDepth = GetTypeNestingDepth(named.ContainingType);
+                foreach (var argument in named.TypeArguments)
+                    namedDepth = Math.Max(namedDepth, 1 + GetTypeNestingDepth(argument));
+                return namedDepth;
+            case IArrayTypeSymbol array:
+                return 1 + GetTypeNestingDepth(array.ElementType);
+            case IPointerTypeSymbol pointer:
+                return 1 + GetTypeNestingDepth(pointer.PointedAtType);
+            case IFunctionPointerTypeSymbol functionPointer:
+                int signatureDepth = GetTypeNestingDepth(functionPointer.Signature.ReturnType);
+                foreach (var parameter in functionPointer.Signature.Parameters)
+                    signatureDepth = Math.Max(signatureDepth, GetTypeNestingDepth(parameter.Type));
+                return 1 + signatureDepth;
+            default:
+                return 0;
         }
-        return 0;
     }
 
     private static int GetMethodNestingDepth(IMethodSymbol method)
@@ -942,12 +952,18 @@ public static class VibraniumFrontend
             IsInternalHelper: isInternalHelper);
     }
 
-    internal static void EnqueueTypeAndArguments(ITypeSymbol? type, Action<INamedTypeSymbol> enqueueType)
+    internal static void EnqueueTypeAndArguments(ITypeSymbol? type, Action<INamedTypeSymbol> enqueueType, bool fieldLayoutOnly = false)
     {
         if (type is not INamedTypeSymbol named) return;
         enqueueType(named);
-        // Core wrappers (Option, Result, Vec, Span, etc.) need no layout of their own, but their payloads might.
-        foreach (var argument in named.TypeArguments) EnqueueTypeAndArguments(argument, enqueueType);
+        // Keep direct field requests, but do not instantiate classes merely because they are generic field payloads.
+        // Their storage is a pointer; allocation and field access request the concrete class when it is used.
+        if (fieldLayoutOnly && named.TypeKind == TypeKind.Class) return;
+        foreach (var argument in named.TypeArguments)
+        {
+            if (!fieldLayoutOnly || argument.TypeKind != TypeKind.Class)
+                EnqueueTypeAndArguments(argument, enqueueType, fieldLayoutOnly);
+        }
     }
 
     private static void DrainTypeRegistrationQueue(
@@ -967,7 +983,7 @@ public static class VibraniumFrontend
             var fields = new List<MirFieldDef>();
             foreach (var f in VibraniumSymbolHelpers.GetInstanceFields(typeSym, compilation))
             {
-                EnqueueTypeAndArguments(f.Type, enqueueType);
+                EnqueueTypeAndArguments(f.Type, enqueueType, fieldLayoutOnly: true);
                 fields.Add(new MirFieldDef(f.Name, VibraniumSymbolHelpers.MapType(f.Type, module), f.IsReadOnly));
             }
 

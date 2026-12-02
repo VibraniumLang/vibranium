@@ -768,6 +768,15 @@ public sealed class Round12Stage0GenericMirTests
         return Round11AuditAssertions.AssertDifferential(source, expected, includeSelf: false);
     }
 
+    [Fact]
+    public Task UnconstructedRecursiveOptionField_Stage0NativeMatchesNet11() =>
+        Round11AuditAssertions.AssertDifferential("""
+            WriteLine(0);
+            sealed class Seed { public Option<Link<int>> First = None; }
+            static class Host<T> { public struct Tag { } }
+            sealed class Link<T> { public Option<Link<Host<T>.Tag>> Next = None; }
+            """, "0\n", includeSelf: false, stage0ViaCli: true);
+
     private const string UNUSED_LOCAL_MOVES_BORROWED = """
         WriteLine(0);
         struct Box<U> { public U Value; public Box(U value) { Value = value; } }
