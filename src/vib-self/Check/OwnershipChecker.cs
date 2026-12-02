@@ -1957,7 +1957,18 @@ public static class OwnershipChecker
                     }
                     else
                     {
-                        ComputeLoansForPlaceBorrow(inst.B, isMut, in curLoans, in mir, ref rhsLoans, reserveTwoPhase, (inst.Flags & 4) != 0);
+                        bool isAssignmentTargetSnapshot = (inst.Flags & 4) != 0;
+                        if (isAssignmentTargetSnapshot && (destFlags & MirLocalFlags.IsOutReservation) != 0)
+                        {
+                            MirPlace target = mir.Places[inst.B];
+                            int targetFlags = mir.Locals[fn.LocalStart + target.LocalId].Flags;
+                            // N145: a bare `out r` borrows through the named ref itself, not just its old referent.
+                            // Keep the ordinary place loan on `*r`, but leave projected target snapshots alone.
+                            if (target.ProjCount == 1 && mir.Projs[target.ProjStart].Kind == MirProjKinds.Deref &&
+                                (targetFlags & (MirLocalFlags.IsRefLocal | MirLocalFlags.IsTemp)) == MirLocalFlags.IsRefLocal)
+                                isAssignmentTargetSnapshot = false;
+                        }
+                        ComputeLoansForPlaceBorrow(inst.B, isMut, in curLoans, in mir, ref rhsLoans, reserveTwoPhase, isAssignmentTargetSnapshot);
                     }
                     if ((destFlags & MirLocalFlags.IsTemp) != 0)
                         CollectRefAccessPath(inst.B, in fn, in mir, in curLoans, ref rhsLoans);
