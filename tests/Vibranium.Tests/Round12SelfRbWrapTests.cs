@@ -125,6 +125,20 @@ public sealed class Round12SelfRbWrapTests
     public void SelfAcceptsValidRow(string shape, string source) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, "");
 
+    [Theory]
+    [InlineData("self-n116-out-deep-sibling", "Y", "")]
+    [InlineData("self-n116-out-deep-same-leaf", "X", "VIB003")]
+    public void SelfDeepOutRead_HasExpectedIds(string shape, string readField, string ids) =>
+        SelfRefCycleParity.AssertSelfIds(shape, $$"""
+            Root r = new Root();
+            r.M.L.Y = 7;
+            WriteLine(F(out r.M.L.X, r.M.L.{{readField}}));
+            static int F(out int a, int b) { a = 5; return b; }
+            public struct Root { public Mid M; }
+            public struct Mid { public Leaf L; }
+            public struct Leaf { public int X; public int Y; }
+            """, ids);
+
     // A stale override (a renamed row, or one that now equals Stage-0's set) fails here instead of silently going unused.
     [Fact]
     public void SelfOverridesAreExact()
