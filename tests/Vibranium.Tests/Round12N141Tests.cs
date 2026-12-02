@@ -9,6 +9,8 @@ using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
+using Vibranium.Analysis;
+using Vibranium.Compiler.Core;
 using Vibranium.Analyzer;
 using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
@@ -433,6 +435,30 @@ public sealed class Round12N141Tests
             "WriteLine(q);",
             "WriteLine(h.B[0]);",
             MkFn, HType)];
+        // The two branches lend the same h to h2, but only the direct ref is exact. The joined prefix must
+        // survive in either predecessor order, so the snapshot of h2.B still overlaps the borrow of h.A.
+        const string exact = "h2 = ref h;";
+        const string prefix = "h2 = ref SameH(ref h);";
+        foreach (var (shape, thenBranch, elseBranch) in new[]
+        {
+            ("join-exact-then-prefix", exact, prefix),
+            ("join-prefix-then-exact", prefix, exact),
+        })
+        {
+            yield return [shape, Prog("""
+                int z = 0;
+                Vec<int> a0 = [10, 20];
+                Vec<int> b0 = [30];
+                H h = new H(a0, b0);
+                ref readonly int q = ref z;
+                ref H h2 = ref h;
+                """,
+                $"if (Flag()) {{ {thenBranch} }} else {{ {elseBranch} }}",
+                "h2.B = Mk((q = ref h.A[0]) + 1);",
+                "WriteLine(q);",
+                "static bool Flag() => true;",
+                SameHFn, MkFn, HType)];
+        }
         // fp2: `ro` borrows the sibling field A through the receiver and keeps the owner `h` it copied. The store frees h.B only.
         yield return ["fp2-sibling-through-receiver", Prog(H2,
             "r2.B = Mk((ro = ref r2.A[0]) + 1);",
@@ -512,7 +538,7 @@ public sealed class Round12N141Tests
             static ref Vec<int> ChooseV(ref Vec<int> s, in int r) => ref s;
             """, "7\n3\n"];
 
-        // The window re-points that stay sound. `ro` is re-bound inside a reservation window, but never to the reserved region.
+        // The window re-points that stay sound: no re-point overlapping the reserved region remains live at activation.
         // s5: to an unrelated local. s6: back to the `in` origin. s7: into the region and away again before the activation
         // (the taint dies with the re-bind; Id() reads each re-point at its own call). s8d (below): a plain holder `q` of the sibling
         // field A of the stored B.
@@ -550,6 +576,20 @@ public sealed class Round12N141Tests
             "WriteLine(q);",
             "WriteLine(h.B[0]);",
             MkFn, HType), "10\n11\n"];
+
+        // Copying an int through a shared ref does not lend its source to the destination's ref chain.
+        yield return ["projected-store-scalar-copy-does-not-lend-source", """
+            Pair p = new Pair(1, 2);
+            Pair source = new Pair(3, 4);
+            ref Pair first = ref p;
+            ref Pair second = ref first;
+            ref readonly Pair read = ref source;
+            second.X = read.Y;
+            source.X = 9;
+            WriteLine(first.X);
+            WriteLine(source.X);
+            public struct Pair(int x, int y) { public int X = x; public int Y = y; }
+            """, "4\n9\n"];
 
         // PR #4 mg01-mg05 and mh01-mh03, verbatim. mg02-mg05 re-reserve a reserved receiver for a [Mut] getter while the outer
         // reservation stays live for the setter: the inner reservation holds a loan rooted at the outer one, so the recorder
@@ -670,6 +710,51 @@ public sealed class Round12N141Tests
             [return: LifetimeOf("s", "r")]
             static Span<int> ChooseS(Span<int> s, in int r) => s;
             """, "10\n5\n"];
+    }
+
+    [Fact]
+    public void ProjectedStoreOfSpanField_KeepsBorrowAlive()
+    {
+        // The source subset bans user-defined ref structs. Exercise the borrow-carrying store directly in MIR:
+        // carrier.View = source.AsReadOnlySpan() (via a temporary); source.Clear(); return carrier.View.Length.
+        var span = new VibraniumSpan("projected-store", 0, 1, 1, 1);
+        var clearSpan = span with { Start = 1, Column = 2 };
+        var vecType = new MirType.VecType(MirType.Int32);
+        var viewType = new MirType.SpanType(MirType.Int32, IsReadOnly: true);
+        var holderType = new MirType.StructType("Holder", IsRefStruct: true);
+        var source = MirPlace.Local(0);
+        var view = MirPlace.Local(1);
+        var carrier = MirPlace.Local(2);
+        var length = MirPlace.Local(3);
+        var field = new MirPlace(carrier.LocalId, [new MirProjection.Field("View", 0, viewType, false, false)]);
+        var module = new MirModule();
+        module.Structs.Add(holderType.Name, new MirStructDef(holderType.Name, false, true, false,
+            [new MirFieldDef("View", viewType, false)]));
+        var signature = new MirFunctionSignature("Store", "Store", [new MirParamSig("source", vecType, MirPassKind.ByValue, false, false)],
+            MirType.Int32, ReturnsByRef: false, ReturnRefIsMutable: false);
+        var block = new MirBasicBlock(0,
+        [
+            new MirStatement.Assign(carrier, new MirRvalue.Use(new MirOperand.Const(new MirConstant.ZeroDefault(holderType), holderType, span)), span),
+            new MirStatement.Intrinsic(MirIntrinsicKind.VecAsReadOnlySpan, view, null, false, [], [source], viewType, span),
+            new MirStatement.Assign(field, new MirRvalue.Use(new MirOperand.CopyOrMove(view, viewType, span)), span),
+            new MirStatement.Intrinsic(MirIntrinsicKind.VecClear, null, null, false, [], [source], MirType.Void, clearSpan),
+            new MirStatement.Intrinsic(MirIntrinsicKind.SpanLength, length, null, false, [], [field], MirType.Int32, span),
+        ], new MirTerminator.Return(new MirOperand.CopyOrMove(length, MirType.Int32, span), null, span));
+        var function = new MirFunction(signature, false,
+        [
+            Local(source, "source", vecType, isParam: true),
+            Local(view, "view", viewType),
+            Local(carrier, "carrier", holderType),
+            Local(length, "length", MirType.Int32),
+        ], [block], span);
+
+        var diagnostic = Assert.Single(BorrowAndMoveAnalyzer.AnalyzeFunction(module, function));
+        Assert.Equal(VibraniumDiagnosticIds.ConflictWithActiveBorrow, diagnostic.Id);
+        Assert.Equal(clearSpan, diagnostic.Span);
+
+        MirLocal Local(MirPlace place, string name, MirType type, bool isParam = false) =>
+            new(place.LocalId, name, type, isParam, MirPassKind.ByValue, IsScoped: false, IsUsingVar: false,
+                IsRefLocal: false, IsRefMutable: false, IsPatternBinding: false, IsCompilerTemp: false, span);
     }
 
     [Theory]

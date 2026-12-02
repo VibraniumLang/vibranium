@@ -333,10 +333,9 @@ public static class BorrowAndMoveAnalyzer
         public bool IsTwoPhaseReserved { get; }
 
         // N141: a PlaceBorrow whose path is exactly the region `*carrier` denotes, so a field projection taken through the
-        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot). Every other path is
-        // only a prefix of the referent (a loan inherited through a field projection, or returned by a call or an intrinsic:
-        // `ref H r = ref GetF(ref o)` holds `o`, the referent is `o.F`), and appending `.B` to it names `o.B`, a region
-        // disjoint from the real `o.F.B`. A prefix is always compared whole, which only over-approximates.
+        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot). Other loans
+        // may cover a prefix (`ref H r = ref GetF(ref o)` holds `o` for `o.F`) or a place borrowed by a value stored
+        // in the carrier. They are compared whole: appending `.B` to `o` would name `o.B`, disjoint from `o.F.B`.
         public bool IsExactReferent { get; }
 
         public bool IsActiveExclusive => IsExclusive && !IsTwoPhaseReserved;
@@ -373,8 +372,7 @@ public static class BorrowAndMoveAnalyzer
         public Loan AsActivated() =>
             IsTwoPhaseReserved ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, isTwoPhaseReserved: false, isExactReferent: IsExactReferent) : this;
 
-        // N141: the same loan with the path demoted to a prefix of the referent (a call or an intrinsic hands back a borrow
-        // of the region it was lent, not of the exact place the returned reference denotes).
+        // N141: the same loan without permission to narrow its path through the carrier.
         public Loan AsPrefix() =>
             IsExactReferent ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, IsTwoPhaseReserved, isExactReferent: false) : this;
 
@@ -899,13 +897,9 @@ public static class BorrowAndMoveAnalyzer
             for (int i = 0; i < _localCount; i++)
             {
                 var local = _fn.Locals[i];
-                bool isRefStruct = local.Type is MirType.StructType st &&
-                    (st.IsRefStruct || (_module.Structs.TryGetValue(st.Name, out var sdef) && sdef.IsRefStruct));
-
                 _isBorrowCarrier[i] =
                     local.IsRefLocal ||
-                    _module.IsViewLike(local.Type) ||
-                    isRefStruct ||
+                    IsBorrowCarryingValue(local.Type) ||
                     _isBorrowedPatternBinding[i];
 
                 _isLinearOwnedLocal[i] =
@@ -914,6 +908,11 @@ public static class BorrowAndMoveAnalyzer
                     (!local.IsParam || local.PassKind == MirPassKind.ByValue);
             }
         }
+
+        private bool IsBorrowCarryingValue(MirType type) =>
+            _module.IsViewLike(type) ||
+            (type is MirType.StructType st &&
+                (st.IsRefStruct || (_module.Structs.TryGetValue(st.Name, out var sdef) && sdef.IsRefStruct)));
 
         private bool MatchBindsIndependentCopy(MirMatchScrutinee scrutinee, int bindingId)
         {
@@ -3329,8 +3328,8 @@ public static class BorrowAndMoveAnalyzer
             return loans;
         }
 
-        // N141: the loans of a carrier whose referent is a sub-place of what the loans name (a call result, an intrinsic's
-        // reference or view, a pattern binding) are prefixes: they must never be extended by a field projection.
+        // N141: loans inherited from a call, an intrinsic, a pattern binding or a value stored in a carrier do not
+        // necessarily name its exact referent. Compare their full paths rather than extending them by a field.
         private static HashSet<Loan> AsPrefixLoans(IEnumerable<Loan> loans)
         {
             var result = new HashSet<Loan>();
@@ -3371,7 +3370,21 @@ public static class BorrowAndMoveAnalyzer
 
         private void PropagateProjectedWriteLoans(MirPlace destPlace, HashSet<Loan> rhsLoans, ProvenanceState prov)
         {
-            if (rhsLoans.Count == 0 || destPlace.LocalId < 0 || destPlace.LocalId >= _localCount)
+            if (rhsLoans.Count == 0 || destPlace.Projections.Count == 0 || destPlace.LocalId < 0 || destPlace.LocalId >= _localCount)
+            {
+                return;
+            }
+
+            // The final projection gives the type being stored, not the type of the carrier used to reach it.
+            // Reading through a borrow does not put that borrow into a scalar (or other non-borrowing value).
+            MirType? storedType = destPlace.Projections[^1] switch
+            {
+                MirProjection.Deref d => d.ResultType,
+                MirProjection.Field f => f.FieldType,
+                MirProjection.Index i => i.ElementType,
+                _ => null,
+            };
+            if (storedType is not null && !IsBorrowCarryingValue(storedType))
             {
                 return;
             }
@@ -3382,7 +3395,7 @@ public static class BorrowAndMoveAnalyzer
                 targetCarriers.Add(destPlace.LocalId);
             }
 
-            if (destPlace.Projections.Count > 0 && destPlace.Projections[0] is MirProjection.Deref)
+            if (destPlace.Projections[0] is MirProjection.Deref)
             {
                 foreach (var aliasLoan in prov.GetLoans(destPlace.LocalId))
                 {
@@ -3399,7 +3412,8 @@ public static class BorrowAndMoveAnalyzer
 
             foreach (int carrierId in targetCarriers)
             {
-                var filtered = new HashSet<Loan>(rhsLoans);
+                // The stored value can borrow a different place from the enclosing carrier's referent.
+                var filtered = AsPrefixLoans(rhsLoans);
                 filtered.RemoveWhere(l =>
                     (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == carrierId) ||
                     (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == carrierId));
@@ -3419,10 +3433,7 @@ public static class BorrowAndMoveAnalyzer
             }
             if (!returnsBorrow && sig is not null)
             {
-                returnsBorrow = sig.ReturnsByRef ||
-                    _module.IsViewLike(sig.ReturnType) ||
-                    (sig.ReturnType is MirType.StructType rst &&
-                        (rst.IsRefStruct || (_module.Structs.TryGetValue(rst.Name, out var rsdef) && rsdef.IsRefStruct)));
+                returnsBorrow = sig.ReturnsByRef || IsBorrowCarryingValue(sig.ReturnType);
             }
             if (!returnsBorrow)
             {
@@ -4019,9 +4030,7 @@ public static class BorrowAndMoveAnalyzer
         {
             bool returnsBorrowOrView = ret.RefReturnPlace is not null ||
                 _fn.Signature.ReturnsByRef ||
-                _module.IsViewLike(_fn.Signature.ReturnType) ||
-                (_fn.Signature.ReturnType is MirType.StructType st &&
-                    (st.IsRefStruct || (_module.Structs.TryGetValue(st.Name, out var sdef) && sdef.IsRefStruct)));
+                IsBorrowCarryingValue(_fn.Signature.ReturnType);
 
             if (!returnsBorrowOrView || returnedLoans.Count == 0)
             {
@@ -4122,9 +4131,7 @@ public static class BorrowAndMoveAnalyzer
                 case MirPassKind.ByValue:
                     // Only view-like parameters (Span, ReadOnlySpan, OptionRef, OptionMut) borrow caller memory;
                     // by-value owners (ClassType, Vec, Option<Node>, primitives, structs) die at callee return!
-                    return _module.IsViewLike(local.Type) ||
-                        (local.Type is MirType.StructType st &&
-                            (st.IsRefStruct || (_module.Structs.TryGetValue(st.Name, out var sdef) && sdef.IsRefStruct)));
+                    return IsBorrowCarryingValue(local.Type);
 
                 default:
                     return false;
