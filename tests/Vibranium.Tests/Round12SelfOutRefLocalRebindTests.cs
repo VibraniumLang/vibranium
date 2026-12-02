@@ -75,6 +75,23 @@ public sealed class Round12SelfOutRefLocalRebindTests
         """ + "\n" + Helpers, "209\n");
 
     [Fact]
+    public async Task OriginalOwnerSiblingReadIsAKnownPreciseDivergence()
+    {
+        var result = await Round12RuleWitness.CheckAllAsync("""
+            var s1 = new S(10, 20);
+            var s2 = new S(30, 40);
+            ref S r = ref s1;
+            long k = F(out r.A, 1 + (r = ref s2).B + s1.B);
+            WriteLine(k + s1.A + s1.B + s2.A + s2.B);
+            static long F(out int a, int b) { a = 700; return b * 10000; }
+            struct S(int a, int b) { public int A = a; public int B = b; }
+            """);
+        Assert.Equal(new[] { "VIB003" }, result.Stage0);
+        Assert.Equal(new[] { "VIB003" }, result.Analyzer);
+        Assert.True(result.Self.Length == 0, $"known sound divergence: vib-self keeps only s1.A reserved:\n{result.SelfOutput}");
+    }
+
+    [Fact]
     public Task CanReadSiblingFieldAfterRebindingRefLocal() =>
         Round12RuleWitness.AcceptAsync(ProjectedFieldWitness("B"), "410790\n");
 
