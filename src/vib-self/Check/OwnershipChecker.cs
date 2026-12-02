@@ -2275,6 +2275,15 @@ public static class OwnershipChecker
             }
 
             MirCallArg ca = mir.CallArgs[inst.B + a];
+            // N116: an `out` target is borrowed exclusively until the call, so a later by-value argument that reads it conflicts.
+            if (ca.Mode == PassMode.ByValue)
+            {
+                for (int j = 0; j < a; j++)
+                {
+                    MirCallArg earlier = mir.CallArgs[inst.B + j];
+                    if (earlier.Mode == PassMode.Out) MarkPlaceRead(earlier.OperandOrPlaceId, in mir, ref remLive);
+                }
+            }
             Token argTok = ta.Tokens[ca.TokIdx];
             MirParamSig psig = a < callee.ParamSigCount ? mir.ParamSigs[callee.ParamSigStart + a] : new MirParamSig(-1, TypeIds.I32, ca.Mode, 0);
             bool paramIsScoped = (psig.Flags & 1) != 0;
@@ -3443,13 +3452,13 @@ public static class OwnershipChecker
             CarrierLoan cl = curLoans[i];
             int liveId = cl.CarrierId;
             if (liveId == excludedCarrier || liveId == tpl.LocalId || liveAfter[liveId] == 0) continue;
-            if ((mir.Locals[fn.LocalStart + liveId].Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
+            MirLocal liveLocal = mir.Locals[fn.LocalStart + liveId];
+            if ((liveLocal.Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
             if (IgnoreRedundantGuardLoan(ignoreGuardLoan, liveId, in fn, in mir)) continue;
             // Pure preparations of sibling operands activate together (VIB002).
             // An enclosing invocation has a distinct identity and stays active.
             int activation = excludedCarrier >= 0 ? mir.Locals[fn.LocalStart + excludedCarrier].CallActivationId : -1;
-            if (deferCallOperandOverlap && activation >= 0 &&
-                mir.Locals[fn.LocalStart + liveId].CallActivationId == activation) continue;
+            if (deferCallOperandOverlap && activation >= 0 && liveLocal.CallActivationId == activation) continue;
             bool inForceAny = true;
             bool inForceExcl = true;
             if (throughCarrier)
@@ -3477,6 +3486,10 @@ public static class OwnershipChecker
                 if (tl.Kind == LoanKinds.Place && tlInForce &&
                     LoansOverlap(in active, in tl, in mir))
                 {
+                    // Roslyn rejects an unassigned read before borrow checking. On self, source validity
+                    // has already diagnosed the same read; the `out` loan itself must remain exclusive.
+                    if ((liveLocal.Flags & MirLocalFlags.IsOutReservation) != 0 &&
+                        SourceValidityChecker.HasUnassignedRead(tok, in diags)) break;
                     diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Borrow conflicts with an active borrow."u8);
                     return;
                 }
@@ -3598,13 +3611,32 @@ public static class OwnershipChecker
                     }
                 }
             }
-            else if (!isRebindingViewParam)
+            else if (!isRebindingViewParam || IsWholeLocalGuardWindow(liveId, tpl.LocalId, in fn, in mir))
             {
                 if (LoansOverlap(in active, in directTarget, in mir))
                 {
                     if (emitDiags) diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, isMove ? "Cannot move value while borrowed."u8 : "Cannot mutate value while borrowed."u8);
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    // N91: rebinding a view parameter is free, but a switch guard window over the whole parameter (BindRef flag 0 of the
+    // local itself) borrows it through the guard. Rvalue-view windows (flag 4) and element or field scrutinees stay exempt.
+    private static bool IsWholeLocalGuardWindow(int carrier, int localId, in MirFunc fn, in MirModuleArena mir)
+    {
+        if ((mir.Locals[fn.LocalStart + carrier].Flags & MirLocalFlags.IsSwitchGuardBorrow) == 0) return false;
+        for (int b = 0; b < fn.BlockCount; b++)
+        {
+            MirBlock blk = mir.Blocks[fn.BlockStart + b];
+            for (int k = 0; k < blk.InstCount; k++)
+            {
+                MirInst inst = mir.Insts[blk.InstStart + k];
+                if (inst.Op != MirOp.BindRef || inst.A != carrier) continue;
+                MirPlace place = mir.Places[inst.B];
+                return (inst.Flags & 4) == 0 && place.LocalId == localId && place.ProjCount == 0;
             }
         }
         return false;

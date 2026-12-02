@@ -504,9 +504,23 @@ public static class SourceValidityChecker
     {
         if (report && slot >= 0 && state[slot] == 0)
         {
-            diags.ReportTok(VibCodes.UseAfterMove, ta.Tokens[tokIdx],
-                "C# requires this variable or struct field to be definitely assigned before it is read (CS0165/CS0170)."u8);
+            diags.ReportTok(VibCodes.UseAfterMove, ta.Tokens[tokIdx], UnassignedReadMessage());
         }
+    }
+
+    private static ReadOnlySpan<byte> UnassignedReadMessage() =>
+        "C# requires this variable or struct field to be definitely assigned before it is read (CS0165/CS0170)."u8;
+
+    public static bool HasUnassignedRead(Token tok, in DiagnosticBag diags)
+    {
+        for (int i = 0; i < diags.Items.Count; i++)
+        {
+            DiagEntry entry = diags.Items[i];
+            if (entry.Code == VibCodes.UseAfterMove && entry.SourceId == tok.SourceId &&
+                entry.ByteOffset == tok.Start && entry.Length == tok.Length &&
+                Bytes.Eq(diags.MsgPool.Get(entry.Message), UnassignedReadMessage())) return true;
+        }
+        return false;
     }
 
     private static bool ArgumentIsOperand(int calleeId, int argIndex, PassMode mode, in TypeTable types, in MirModuleArena mir)

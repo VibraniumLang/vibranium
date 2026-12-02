@@ -129,6 +129,7 @@ public static class MirLocalFlags
     public const int IsRepointLoanSnapshot = 1 << 16;
     // Borrow window on a moved !Copy intrinsic receiver: writes conflict (VIB003), while uses of the moved place report only VIB001.
     public const int IsMovedReceiverWindow = 1 << 17;
+    public const int IsOutReservation = 1 << 18;
 }
 
 public readonly struct MirLocal

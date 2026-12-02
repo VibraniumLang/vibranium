@@ -362,10 +362,12 @@ public struct FuncLowerCtx
         return lid;
     }
 
-    public int NewTempRef(int targetTypeId, bool isMut, int tokIdx)
+    public int NewTempRef(int targetTypeId, bool isMut, int tokIdx) => NewTempRef(targetTypeId, isMut, tokIdx, 0);
+
+    public int NewTempRef(int targetTypeId, bool isMut, int tokIdx, int flags)
     {
         int rFlags = MirLocalFlags.IsTemp | MirLocalFlags.IsRefLocal | (isMut ? MirLocalFlags.IsRefMut : 0);
-        return AddLocal(-1, targetTypeId, PassMode.ByValue, rFlags, tokIdx);
+        return AddLocal(-1, targetTypeId, PassMode.ByValue, rFlags | flags, tokIdx);
     }
 
     public readonly int FindVar(int nameId, out bool isConst, out int constTypeId, out long constVal)
@@ -9766,7 +9768,8 @@ public static class FuncLowerer
         return t1;
     }
 
-    private static int ReserveReceiverPlace(int recvPlaceId, int recvTypeId, bool isMut, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir) => ReserveReceiverPlace(recvPlaceId, recvTypeId, isMut, isTwoPhase, tokIdx, ref fctx, ref mir, false);
+    private static int ReserveReceiverPlace(int recvPlaceId, int recvTypeId, bool isMut, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir) =>
+        ReserveReceiverPlace(recvPlaceId, recvTypeId, isMut, isTwoPhase, tokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: false, isOutReservation: false);
 
     private static int ReserveReceiverPlace(
         int recvPlaceId,
@@ -9776,9 +9779,10 @@ public static class FuncLowerer
         int tokIdx,
         ref FuncLowerCtx fctx,
         ref MirModuleArena mir,
-        bool isAssignmentTargetSnapshot)
+        bool isAssignmentTargetSnapshot,
+        bool isOutReservation)
     {
-        int resRefTmp = fctx.NewTempRef(recvTypeId, isMut, tokIdx);
+        int resRefTmp = fctx.NewTempRef(recvTypeId, isMut, tokIdx, isOutReservation ? MirLocalFlags.IsOutReservation : 0);
         int flags = (isMut ? 1 : 0) | (isTwoPhase ? 2 : 0) | (isAssignmentTargetSnapshot ? 4 : 0);
         fctx.Emit(new MirInst(MirOp.BindRef, -1, resRefTmp, flags, recvTypeId, resRefTmp, recvPlaceId, 0, 0, tokIdx));
         var deref = new Vec<MirProj>(1);
@@ -13143,7 +13147,8 @@ public static class FuncLowerer
             outPl = LowerOutCallArgPlace(in resArg, expectedOutT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             if (resArg.C == -2 && mir.Places[outPl].ProjCount > 0)
             {
-                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: true, resArg.TokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
+                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: false, resArg.TokIdx, ref fctx, ref mir,
+                    isAssignmentTargetSnapshot: true, isOutReservation: true);
                 callFlagsTwoPhase = true;
             }
             bytesOp = sArgT == TypeIds.Str
@@ -13788,7 +13793,8 @@ public static class FuncLowerer
                 int outPl = LowerOutCallArgPlace(in cArg, psig.TypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (hasSubsequentExplicitArgs)
                 {
-                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: true, argTok, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
+                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: false, argTok, ref fctx, ref mir,
+                        isAssignmentTargetSnapshot: true, isOutReservation: true);
                     hasTwoPhaseArg = true;
                 }
                 slotArgs[p] = new MirCallArg(PassMode.Out, outPl, argTok);
@@ -18610,7 +18616,8 @@ public static class FuncLowerer
         bool startsWithDeref = dpl.ProjCount > 0 && mir.Projs[dpl.ProjStart].Kind == MirProjKinds.Deref;
         if ((startsWithDeref || traversesHeap) && !readonlyDestination)
         {
-            destPl = ReserveReceiverPlace(destPl, destType, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir, startsWithDeref);
+            destPl = ReserveReceiverPlace(destPl, destType, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir,
+                isAssignmentTargetSnapshot: startsWithDeref, isOutReservation: false);
         }
 
         if (op == TokKind.Eq)
