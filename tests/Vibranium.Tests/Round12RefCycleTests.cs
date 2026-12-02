@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Text;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -10,8 +11,31 @@ namespace Vibranium.Tests;
 // `out` argument, a [Mut] call, a move, another match on the cursor) is exactly VIB003.
 public sealed class Round12RefCycleTests
 {
+    internal const string SweepRow = "fp-sweep-128-reverse-joins";
+    internal const string SweepWrite = "v = [9];";
+
+    // The lowerer allocates each if's merge before lowering its body. The shared Vec loan
+    // travels from the innermost merge to the outermost, one backward edge per forward sweep.
+    private static string ReverseJoinSource()
+    {
+        var source = new StringBuilder("Run(true);\nstatic void Run(bool flag)\n{\n    Vec<int> v = [1];\n    int seed = 0;\n    ref readonly int ro = ref seed;\n");
+        for (int i = 0; i < 128; i++) source.Append("    if (flag)\n");
+        return source.Append("        ro = ref v[0];\n    ").Append(SweepWrite).Append("\n    WriteLine(ro);\n}\n").ToString();
+    }
+
     public static IEnumerable<object[]> UseAfterFreeRows()
     {
+        yield return [SweepRow, ReverseJoinSource()];
+        yield return ["fp-call-field-vec-uaf", """
+            var value = new Outer(0, new Middle([1]));
+            ref Middle m = ref GetA(ref value);
+            ref readonly int ro = ref m.V[0];
+            value.A.V = [9];
+            WriteLine(ro);
+            static ref Middle GetA(ref Outer s) => ref s.A;
+            public struct Middle(Vec<int> v) { public Vec<int> V = v; }
+            public struct Outer(int pad, Middle a) { public int Pad = pad; public Middle A = a; }
+            """];
         yield return ["a01-write", """
             Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
             ref Option<Node> rx = ref a;
@@ -3776,8 +3800,65 @@ public sealed class Round12RefCycleTests
     public Task UseWhileRepointedRefIsLive_IsExactlyVib003(string shape, string source) =>
         Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB003");
 
+    private const string CallPairTypes = """
+        public struct Pair(int left, int right) { public int Left = left; public int Right = right; }
+        public struct Middle(Pair b) { public Pair B = b; }
+        public struct Outer(int pad, Middle a) { public int Pad = pad; public Middle A = a; }
+        """;
+
+    private static string OtherArgumentSubplace(string pickBody) => $$"""
+        var value = new Outer(0, new Middle(new Pair(1, 2)));
+        var p = new Pair(5, 6);
+        ref Pair q = ref Pick(false, ref p, ref value);
+        ref readonly int ro = ref q.Left;
+        value.A.B.Left = 9;
+        WriteLine(ro);
+        [return: LifetimeOf("a", "b")]
+        static ref Pair Pick(bool whole, ref Pair a, ref Outer b) { {{pickBody}} }
+        {{CallPairTypes}}
+        """;
+
     public static IEnumerable<object[]> ControlRows()
     {
+        yield return ["fp-call-other-arg-subplace", OtherArgumentSubplace("return ref b.A.B;"), "VIB003"];
+        yield return ["fp-call-mixed-returns", OtherArgumentSubplace("if (whole) return ref a; return ref b.A.B;"), "VIB003"];
+        yield return ["fp-call-same-result-sibling", $$"""
+            var value = new Outer(0, new Middle(new Pair(1, 2)));
+            ref Middle m = ref GetA(ref value);
+            ref readonly int ro = ref m.B.Left;
+            m.B.Right = 5;
+            WriteLine(ro);
+            static ref Middle GetA(ref Outer s) => ref s.A;
+            {{CallPairTypes}}
+            """, "VIB003"];
+        yield return ["fp-call-distinct-results-prefixed", $$"""
+            var value = new Outer(0, new Middle(new Pair(1, 2)));
+            ref Pair first = ref GetB(ref value.A);
+            ref readonly int ro = ref first.Left;
+            ref Pair second = ref GetB(ref value.A);
+            second.Right = 5;
+            WriteLine(ro);
+            static ref Pair GetB(ref Middle m) => ref m.B;
+            {{CallPairTypes}}
+            """, "VIB003"];
+        yield return ["fp-call-identity-open-caller", """
+            Run<int>();
+            static void Run<T>()
+            {
+                var p0 = new Pair(None, 0);
+                var p = new Pair(Some(new Box(new Pair(None, 2))), 1);
+                ref readonly Pair ro = ref p0;
+                ref Pair r2 = ref ChooseP(ref p, in ro);
+                if (r2.X.AsRef() is Some<Box>(var bx)) ro = ref bx.P;
+                r2.V = 5;
+                WriteLine(ro.V);
+                WriteLine(p.V);
+            }
+            [return: LifetimeOf("s", "r")]
+            static ref Pair ChooseP(ref Pair s, in Pair r) => ref s;
+            public struct Pair(Option<Box> x, int v) { public Option<Box> X = x; public int V = v; }
+            public sealed class Box(Pair p) { public Pair P = p; }
+            """, ""];
         yield return ["c08-no-repoint-parent-read-child-live", """
             Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
             ref Option<Node> rx = ref a;

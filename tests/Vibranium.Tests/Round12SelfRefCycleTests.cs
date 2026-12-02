@@ -23,10 +23,13 @@ internal static class SelfRefCycleParity
             string path = Path.Combine(dir, "Program.cs");
             File.WriteAllText(path, source, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             string[] expected = ids.Length == 0 ? [] : ids.Split(',');
+            int writeLine = shape == Round12RefCycleTests.SweepRow
+                ? 1 + source[..source.IndexOf(Round12RefCycleTests.SweepWrite, StringComparison.Ordinal)].Count(c => c == '\n')
+                : 0;
             AssertIds(shape, "vib-self", Round12RuleWitness.Run(Round11AuditAssertions.DotnetExe, null,
-                Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src), expected);
+                Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src), expected, writeLine);
             if (Environment.GetEnvironmentVariable("VIBRANIUM_TEST_STAGE2") is string stage2 && stage2.Length > 0)
-                AssertIds(shape, "vib-stage2", Round12RuleWitness.Run(stage2, null, "check", path, "--sysroot", Src), expected);
+                AssertIds(shape, "vib-stage2", Round12RuleWitness.Run(stage2, null, "check", path, "--sysroot", Src), expected, writeLine);
         }
         finally
         {
@@ -34,12 +37,15 @@ internal static class SelfRefCycleParity
         }
     }
 
-    private static void AssertIds(string shape, string who, (int Exit, string Out, string Err) run, string[] expected)
+    private static void AssertIds(string shape, string who, (int Exit, string Out, string Err) run, string[] expected, int writeLine)
     {
         string output = run.Out + run.Err;
         string[] actual = Regex.Matches(output, @"VIB\d{3}").Select(m => m.Value).Distinct().Order(StringComparer.Ordinal).ToArray();
         Assert.True((run.Exit != 0) == (actual.Length > 0), $"{shape}: {who} exit {run.Exit} disagrees with its diagnostics:\n{output}");
         Assert.True(actual.SequenceEqual(expected), $"{shape}: {who} reported [{string.Join(",", actual)}], expected [{string.Join(",", expected)}]\n{output}");
+        if (writeLine != 0)
+            Assert.Equal([$"Program.cs({writeLine},7): error VIB003:"],
+                Regex.Matches(output, @"Program\.cs\(\d+,\d+\): error VIB003:").Select(m => m.Value).ToArray());
     }
 }
 

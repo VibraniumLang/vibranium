@@ -439,6 +439,14 @@ public static class FuncLowerer
             _ = LowerFunctionInstance(instId, true, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out _, out _);
             DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         }
+
+        // Check temporary open MIR after the concrete queue drains so resolved callee
+        // bodies can prove identity, without changing which MIR is emitted or its order.
+        for (int i = 0; i < bctx.OpenGenericOwnershipChecks.Count; i++)
+        {
+            MirFunc fn = bctx.OpenGenericOwnershipChecks[i];
+            OwnershipChecker.CheckFunction(in fn, in ast, in ta, in names, in types, in mir, ref diags);
+        }
     }
 
     private static void CheckUninstantiatedOpenGenerics(
@@ -1055,8 +1063,7 @@ public static class FuncLowerer
         }
         else
         {
-            // Check open-generic temporary function directly for VIB001..VIB008
-            OwnershipChecker.CheckFunction(in mirFn, in ast, in ta, in names, in types, in mir, ref diags);
+            bctx.OpenGenericOwnershipChecks.Push(mirFn);
         }
         hadOpenBindError = fctx.HadOpenBindError;
         return fctx.HasGenericPatternCut;
