@@ -9769,25 +9769,33 @@ public static class FuncLowerer
     }
 
     private static int ReserveReceiverPlace(int recvPlaceId, int recvTypeId, bool isMut, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir) =>
-        ReserveReceiverPlace(recvPlaceId, recvTypeId, isMut, isTwoPhase, tokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: false, isOutReservation: false);
+        ReserveReceiverPlace(recvPlaceId, recvTypeId, isMut, isTwoPhase, tokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: false);
 
-    private static int ReserveReceiverPlace(
-        int recvPlaceId,
-        int recvTypeId,
+    private static int ReserveReceiverPlace(int recvPlaceId, int recvTypeId, bool isMut, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir, bool isAssignmentTargetSnapshot) =>
+        ReservePlace(recvPlaceId, recvTypeId, isMut, isTwoPhase, tokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot, isOutReservation: false, extraFlags: 0);
+
+    private static int ReserveMutableCallArgumentPlace(int placeId, int typeId, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir, bool isOut) =>
+        ReservePlace(placeId, typeId, isMut: true, isTwoPhase: !isOut, tokIdx, ref fctx, ref mir,
+            isAssignmentTargetSnapshot: isOut, isOutReservation: isOut, extraFlags: MirInst.BindRefMutableCallArgument);
+
+    private static int ReservePlace(
+        int placeId,
+        int typeId,
         bool isMut,
         bool isTwoPhase,
         int tokIdx,
         ref FuncLowerCtx fctx,
         ref MirModuleArena mir,
         bool isAssignmentTargetSnapshot,
-        bool isOutReservation)
+        bool isOutReservation,
+        int extraFlags)
     {
-        int resRefTmp = fctx.NewTempRef(recvTypeId, isMut, tokIdx, isOutReservation ? MirLocalFlags.IsOutReservation : 0);
-        int flags = (isMut ? 1 : 0) | (isTwoPhase ? 2 : 0) | (isAssignmentTargetSnapshot ? 4 : 0);
-        fctx.Emit(new MirInst(MirOp.BindRef, -1, resRefTmp, flags, recvTypeId, resRefTmp, recvPlaceId, 0, 0, tokIdx));
+        int resRefTmp = fctx.NewTempRef(typeId, isMut, tokIdx, isOutReservation ? MirLocalFlags.IsOutReservation : 0);
+        int flags = (isMut ? 1 : 0) | (isTwoPhase ? 2 : 0) | (isAssignmentTargetSnapshot ? 4 : 0) | extraFlags;
+        fctx.Emit(new MirInst(MirOp.BindRef, -1, resRefTmp, flags, typeId, resRefTmp, placeId, 0, 0, tokIdx));
         var deref = new Vec<MirProj>(1);
-        deref.Push(new MirProj(MirProjKinds.Deref, 0, recvTypeId, -1, 0));
-        return mir.AddPlace(resRefTmp, deref.AsReadOnlySpan(), recvTypeId);
+        deref.Push(new MirProj(MirProjKinds.Deref, 0, typeId, -1, 0));
+        return mir.AddPlace(resRefTmp, deref.AsReadOnlySpan(), typeId);
     }
 
     private static bool IsNamespaceChainExpr(
@@ -13147,8 +13155,7 @@ public static class FuncLowerer
             outPl = LowerOutCallArgPlace(in resArg, expectedOutT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             if (resArg.C == -2 && mir.Places[outPl].ProjCount > 0)
             {
-                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: false, resArg.TokIdx, ref fctx, ref mir,
-                    isAssignmentTargetSnapshot: true, isOutReservation: true);
+                outPl = ReserveMutableCallArgumentPlace(outPl, expectedOutT, resArg.TokIdx, ref fctx, ref mir, isOut: true);
                 callFlagsTwoPhase = true;
             }
             bytesOp = sArgT == TypeIds.Str
@@ -13783,7 +13790,7 @@ public static class FuncLowerer
                 CheckSourceReferencePlace(refPl, psig.TypeId, true, argTok, in fctx, in ta, in types, in mir, ref diags);
                 if (hasSubsequentExplicitArgs)
                 {
-                    refPl = ReserveReceiverPlace(refPl, psig.TypeId, isMut: true, isTwoPhase: true, argTok, ref fctx, ref mir);
+                    refPl = ReserveMutableCallArgumentPlace(refPl, psig.TypeId, argTok, ref fctx, ref mir, isOut: false);
                     hasTwoPhaseArg = true;
                 }
                 slotArgs[p] = new MirCallArg(PassMode.Ref, refPl, argTok);
@@ -13793,8 +13800,7 @@ public static class FuncLowerer
                 int outPl = LowerOutCallArgPlace(in cArg, psig.TypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (hasSubsequentExplicitArgs)
                 {
-                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: false, argTok, ref fctx, ref mir,
-                        isAssignmentTargetSnapshot: true, isOutReservation: true);
+                    outPl = ReserveMutableCallArgumentPlace(outPl, psig.TypeId, argTok, ref fctx, ref mir, isOut: true);
                     hasTwoPhaseArg = true;
                 }
                 slotArgs[p] = new MirCallArg(PassMode.Out, outPl, argTok);
@@ -14009,7 +14015,7 @@ public static class FuncLowerer
         int refPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: hasLaterExplicitArgs || outerTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
         if (hasLaterExplicitArgs)
         {
-            refPl = ReserveReceiverPlace(refPl, psig0.TypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
+            refPl = ReserveMutableCallArgumentPlace(refPl, psig0.TypeId, tokIdx, ref fctx, ref mir, isOut: false);
             hasTwoPhaseArg = true;
         }
         return new MirCallArg(PassMode.Ref, refPl, tokIdx);
@@ -18616,8 +18622,7 @@ public static class FuncLowerer
         bool startsWithDeref = dpl.ProjCount > 0 && mir.Projs[dpl.ProjStart].Kind == MirProjKinds.Deref;
         if ((startsWithDeref || traversesHeap) && !readonlyDestination)
         {
-            destPl = ReserveReceiverPlace(destPl, destType, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir,
-                isAssignmentTargetSnapshot: startsWithDeref, isOutReservation: false);
+            destPl = ReserveReceiverPlace(destPl, destType, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: startsWithDeref);
         }
 
         if (op == TokKind.Eq)

@@ -309,6 +309,8 @@ public enum MirOp
 
 public readonly struct MirInst
 {
+    public const int BindRefMutableCallArgument = 16;
+
     public readonly MirOp Op;
     public readonly int DestPlaceId;
     public readonly int RefDestLocalId;
