@@ -1,15 +1,15 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Xunit;
 
 namespace Vibranium.Tests;
 
-// Self-hosted diagnostics for guard borrows (N91) and out reservations (N116).
+// Self-hosted diagnostics for wrapper holds (N90), guard borrows (N91) and out reservations (N116).
 public sealed class Round12SelfRbWrapTests
 {
-    private static bool IsMr2Row(string shape) =>
-        shape.StartsWith("a91-", StringComparison.Ordinal) || shape.StartsWith("a116-", StringComparison.Ordinal);
+    // N143: self keeps the old Vec buffer alive here but doesn't hold the wrapper through the returned view.
+    // The twin also checks that reading through the view still returns the old buffer's first element.
+    private const string RoSliceReinit = "r3-vec-roslice-ret-view-call-reinit";
 
     // Rows whose vib-self ID set differs from Stage-0's (Round12RbWrapTests.RejectRows are exactly VIB003; ControlRows carry
     // their own set). a116-l01 has no override: both frontends report {VIB002}.
@@ -21,16 +21,64 @@ public sealed class Round12SelfRbWrapTests
     // - a116-q3-01 (control): Stage-0 reports {VIB002,VIB003}; self defers sibling preparation overlaps to the pairwise
     //   call check and rejects with {VIB002}. Changing that deferral for all `out` pairs would also change straight-line calls.
     // - a116-x03 (control): Stage-0 reports {VIB000,VIB003,VIB006}. Self reports only VIB000, a subset cut on the row.
+    // - RoSliceReinit (N143): Stage-0 reports VIB003. Self accepts because its receiver window ends before ReadOnlySlice,
+    //   and the returned view refers to the moved buffer.
+    // - a90-c10 (N143): Stage-0 accepts ref readonly payload locals; self cuts them and reports VIB007 on the temporary.
+    // - a90-q1-05 (N143): the payload AsRef is cut, and the later by-value use sees an already moved wrapper.
+    // - a90-q1-07 (N143): the payload AsRef is cut, and the later ref argument sees an already moved wrapper.
+    // - a90-q2-04 (N143): explicit in on the payload is cut, and passing the moved wrapper by ref still gives VIB001.
+    // - a90-q2-06 (N143): the payload AsRef is cut, and the last direct ref of the moved wrapper gives VIB001 only
+    //   besides the cut, not Stage-0's additional VIB002.
     private static readonly (string Shape, string Ids)[] Overrides =
     [
         ("a91-t04-optref-var-arm", "VIB003,VIB005"),
         ("a91-k34-L7-operand-then-rebind", "VIB003"),
         ("a116-q3-01-outvar-out-tail-cond", "VIB002"),
         ("a116-x03-linear-cond-assign", "VIB000"),
+        (RoSliceReinit, ""),
+        ("a90-c10-ref-readonly-local-read", "VIB000,VIB007"),
+        ("a90-q1-05-asref-move", "VIB000,VIB001"),
+        ("a90-q1-07-asref-ref", "VIB000,VIB001"),
+        ("a90-q2-04-noncopy-last-inarg-ref", "VIB000,VIB001"),
+        ("a90-q2-06-noncopy-last-asref-ref", "VIB000,VIB001"),
+    ];
+
+    // N143: self cuts explicit `in` payload arguments, payload setter/compound destinations, and payload
+    // `AsRef` receivers. These rows pin VIB000; none is accepted.
+    // Reject rows first, then control rows.
+    private static readonly string[] CutRows =
+    [
+        "a90-f03-subfield-in-arg-plain", "a90-f04-subfield-in-arg-cond", "a90-f13-subfield-err-in",
+        "a90-f15-subfield-scalar-in", "a90-n01-in-arg-plain", "a90-n02-in-arg-cond",
+        "a90-n03-writeonly-indexer-setter-in-cond", "a90-n04-subfield-in-indexer-setter", "a90-ns02-vib-in-arg-cond",
+        "a90-ns04-vib-ctor-in-cond", "a90-ns05-vib-class-ctor-in-cond", "a90-ns07-vib-ro-prop-setter-cond",
+        "a90-ns08-vib-ro-idx-setter-cond", "a90-ns09-vib-writeonly-idx-setter-in-cond", "a90-p01-ro-prop-setter-rhs",
+        "a90-p02-ro-prop-setter-rhs-cond", "a90-p03-ro-indexer-setter-idx", "a90-p04-ro-indexer-setter-rhs",
+        "a90-p05-ro-indexer-setter-rhs-cond", "a90-p06-ro-indexer-setter-idx-cond", "a90-p07-ro-indexer-setter-double-branch-rhs",
+        "a90-p08-subfield-ro-prop-setter-cond", "a90-v04-chain-static-in-refret-read", "a90-v08-asref-arg-before-set",
+        "a90-v09-asref-subfield-arg-before-set", "a90-v10-asref-cond-arg", "a90-k03-noncopy-in-arg-out-reinit",
+        "a90-k06-noncopy-subfield-in-arg", "a90-k09-noncopy-ro-prop-setter", "a90-k10-noncopy-ro-prop-setter-cond",
+        "a90-k11-noncopy-ro-indexer-setter", "a90-k13-noncopy-asref-arg-before-set", "p03-n90-idx-in-compound-noncopy",
+        "p04b-n90-idx-in-compound-noncopy-cond", "p04d-n90-idx-in-compound-noncopy-subfield", "p04e-n90-idx-in-compound-noncopy-ok",
+        "p04f-n90-idx-in-compound-noncopy-err", "p04g-n90-idx-in-compound-noncopy-branch-idx", "p04h-n90-idx-in-compound-noncopy-vec",
+        "p05-n90-idx-in-compound-copy", "p36-n90-idx-in-compound-copy-branch-idx", "p46c-n90-idx-in-compound-noncopy-plain-assign-in-lambda-free-rhs",
+        "p54-n90-idx-in-compound-sub-noncopy", "r3-p21-double-branch-in-arg-compound", "r3-p21-double-branch-plain-setter",
+        "a90-c03-later-args-read", "a90-c05-in-arg-dest-same", "a90-c13-noncopy-in-arg-then-reassign",
+        "a90-c24-ro-prop-setter-ok-ctrl", "a90-c26-compound-ro-prop-ctrl", "a90-c27-noncopy-compound-idx-cond-ctrl",
+        "a90-c28-noncopy-prop-setter-then-reassign", "a90-c29-noncopy-prop-setter-cond-then-reassign", "a90-c30-noncopy-indexer-setter-cond-then-reassign",
+        "a90-c33-noncopy-asref-then-reassign", "a90-c34-noncopy-compound-prop-cond-ctrl", "a90-c36-ns-vib-ctor-in-ctrl",
+        "r3-35-nested-branch-some", "r3-36-nested-branch-ok", "r3-37-nested-branch-err",
+        "r3-38-nested-branch-some", "p55-n90-idx-in-compound-noncopy-ctrl-then-reassign", "r-idx-arg-cmp-copy-out",
+        "r-idx-arg-inc-branch-nc-out", "r-idx-rhs-branch-nc-out", "r-implicit-arg-cmp-copy-out",
+        "r-implicit-arg-inc-copy-out", "r-implicit-rhs-branch-nc-out", "r-prop-rhs-branch-nc-out",
+        "r-prop-rhs-copy-out", "r-subfield-rhs-branch-nc", "z-in-arg-inc-release",
+        "a90-l03-in-then-ref", "a90-l04-in-then-out", "a90-l08-subfield-in-then-ref",
+        "a90-l11-asref-ref-last", "a90-q2-05-noncopy-last-asref-out", "a90-q2-03-noncopy-last-inarg-out",
     ];
 
     private static string SelfIds(string shape, string stage0Ids)
     {
+        if (Array.IndexOf(CutRows, shape) >= 0) return "VIB000";
         foreach ((string overrideShape, string overrideIds) in Overrides)
         {
             if (overrideShape == shape) return overrideIds;
@@ -43,21 +91,61 @@ public sealed class Round12SelfRbWrapTests
         foreach (object[] row in Round12RbWrapTests.RejectRows())
         {
             string shape = (string)row[0];
-            if (IsMr2Row(shape)) yield return [shape, row[1], SelfIds(shape, "VIB003")];
+            yield return [shape, row[1], SelfIds(shape, "VIB003")];
         }
+
+        // Self-only N90 rows. Stage-0 pins for implicit `in` and the class field wrapper
+        // follow in a separate Stage-0 test PR.
+        yield return ["self-n90-implicit-in-arg", """
+            Some<P> s = Some(new P(1));
+            WriteLine(F(s.Value, Set(ref s)));
+            static int F(in P p, int d) => p.X + d;
+            static int Set(ref Some<P> x) { x = Some(new P(40)); return 5; }
+            public readonly struct P(int x) { public readonly int X = x; }
+            """, "VIB003"];
+        yield return ["self-n90-implicit-in-last-ref", """
+            Some<P> s = Some(new P(1));
+            WriteLine(G(s.Value, ref s));
+            static int G(in P p, ref Some<P> x) { x = Some(new P(40)); return p.X; }
+            public readonly struct P(int x) { public readonly int X = x; }
+            """, "VIB002"];
+        yield return ["self-n90-implicit-in-setter-index", """
+            var sink = new Sink();
+            var s = Some(new Pt(1));
+            sink[s.Value, Set(ref s)] = 10;
+            static int Set(ref Some<Pt> s) { s = Some(new Pt(5)); return 0; }
+            public struct Pt(int x) { public int X = x; }
+            public sealed class Sink { public int Last; [Mut] public int this[in Pt p, int y] { set { Last = p.X + y + value; } } }
+            """, "VIB003"];
+        yield return ["self-n90-implicit-in-compound-index", """
+            var sink = new Sink();
+            var s = Some(new Pt(1));
+            sink[s.Value] += Set(ref s);
+            static int Set(ref Some<Pt> s) { s = Some(new Pt(5)); return 10; }
+            public struct Pt(int x) { public int X = x; }
+            public struct Sink { public readonly int this[in Pt p] { get => p.X; set { WriteLine(p.X * 100 + value); } } }
+            """, "VIB003"];
+        yield return ["self-n90-class-field-wrapper", """
+            var box = new Box(Some(new P(1)));
+            WriteLine(box.W.Value.Plus(Set(ref box.W)));
+            static int Set(ref Some<P> x) { x = Some(new P(40)); return 5; }
+            public readonly struct P(int x) { public readonly int X = x; public int Plus(int d) => X + d; }
+            public sealed class Box(Some<P> w) { public Some<P> W = w; }
+            """, "VIB003"];
     }
 
     [Theory]
     [MemberData(nameof(SelfRejectRows))]
     public void SelfRejectRow_HasExpectedIds(string shape, string source, string ids) =>
-        SelfRefCycleParity.AssertSelfIds(shape, source, ids);
+        SelfRefCycleParity.AssertSelfIds(shape, source, ids,
+            expectedStdout: shape == RoSliceReinit ? "10\n" : null);
 
     public static IEnumerable<object[]> SelfControlRows()
     {
         foreach (object[] row in Round12RbWrapTests.ControlRows())
         {
             string shape = (string)row[0];
-            if (IsMr2Row(shape)) yield return [shape, row[1], SelfIds(shape, (string)row[2])];
+            yield return [shape, row[1], SelfIds(shape, (string)row[2])];
         }
     }
 
@@ -74,6 +162,24 @@ public sealed class Round12SelfRbWrapTests
     // N91 only covers the guard: after it ends, the arm body may rebind the scrutinee parameter again.
     public static IEnumerable<object[]> SelfAcceptedRows()
     {
+        // N90: shared reads under a hold and receivers that are conditional values stay accepted.
+        yield return ["self-n90-implicit-in-read", """
+            Some<P> s = Some(new P(1));
+            WriteLine(F(s.Value, s.Value.X));
+            static int F(in P p, int d) => p.X + d;
+            public readonly struct P(int x) { public readonly int X = x; }
+            """];
+        yield return ["self-n90-cond-payload-receiver", """
+            WriteLine(Run(true));
+            static int Run(bool c)
+            {
+                Some<P> a = Some(new P(1));
+                Some<P> b = Some(new P(2));
+                return (c ? a.Value : b.Value).Plus(Set(ref b));
+            }
+            static int Set(ref Some<P> x) { x = Some(new P(40)); return 5; }
+            public readonly struct P(int x) { public readonly int X = x; public int Plus(int d) => X + d; }
+            """];
         yield return ["self-n116-out-field-through-ref-local", """
             S s = new S();
             ref S rs = ref s;
@@ -166,9 +272,14 @@ public sealed class Round12SelfRbWrapTests
         }
         foreach ((string shape, string ids) in Overrides)
         {
-            Assert.True(IsMr2Row(shape), $"{shape}: override is outside the a91-/a116- rows this file covers");
             Assert.True(stage0.TryGetValue(shape, out string? stage0Ids), $"{shape}: override names no RejectRows or ControlRows row");
             Assert.NotEqual(stage0Ids, ids);
+        }
+        foreach (string shape in CutRows)
+        {
+            Assert.True(stage0.TryGetValue(shape, out string? stage0Ids), $"{shape}: cut names no RejectRows or ControlRows row");
+            Assert.NotEqual("VIB000", stage0Ids);
+            Assert.DoesNotContain(Overrides, o => o.Shape == shape);
         }
     }
 
@@ -186,16 +297,5 @@ public sealed class Round12SelfRbWrapTests
         Assert.Equal("VIB002", SelfIds("a116-q3-01-outvar-out-tail-cond", control["a116-q3-01-outvar-out-tail-cond"]));
         Assert.Equal("VIB002", SelfIds("a116-l01-outvar-then-out-same-call", control["a116-l01-outvar-then-out-same-call"]));
         Assert.DoesNotContain(Overrides, o => o.Shape.StartsWith("a116-l01", StringComparison.Ordinal));
-    }
-
-    // The a91-/a116- rows of Round12RbWrapTests: 47 reject + 13 control are pinned above, and 49 accepted rows run vib-self there.
-    [Fact]
-    public void AllMr2RowsAreCovered()
-    {
-        Assert.Equal(47, SelfRejectRows().Count());
-        Assert.Equal(13, SelfControlRows().Count());
-        Assert.Equal(49, Round12RbWrapTests.AcceptedRows().Count(row => IsMr2Row((string)row[0])));
-        Assert.Equal(10, SelfRejectRows().Count(row => ((string)row[0]).StartsWith("a91-", StringComparison.Ordinal)));
-        Assert.Equal(6, SelfControlRows().Count(row => ((string)row[0]).StartsWith("a91-", StringComparison.Ordinal)));
     }
 }

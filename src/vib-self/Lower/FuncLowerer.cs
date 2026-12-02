@@ -139,6 +139,9 @@ public struct FuncLowerCtx
     public bool InFieldInitializer;
     public int UncheckedDepth;
     public int InferDepth;
+    // N90: the payload read BeginWrapperRead marked (an AST node, else -1) and its wrapper's storage once lowered (else -1).
+    public int WrapperRead;
+    public int WrapperPlace;
     // Arm and collection-element facts of the last natural-type inference of
     // each conditional, switch, and collection expression; conversions and
     // overload betterness read them without re-typing (N106, N112, N115).
@@ -204,6 +207,8 @@ public struct FuncLowerCtx
         InFieldInitializer = false;
         UncheckedDepth = 0;
         InferDepth = 0;
+        WrapperRead = -1;
+        WrapperPlace = -1;
         BranchFactSlots = new IntMap<int>(0);
         BranchArmFacts = new Vec<BranchArmFact>();
         BranchArmScopes = new Vec<VarBinding>();
@@ -4592,7 +4597,7 @@ public static class FuncLowerer
             int gInst = DeclBinder.EnsureFuncInstance(getEnumFId, collType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
             PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
             int recvPl = LowerPlaceOrTemp(collExpr, collType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            int viewOp = EmitZeroArgInstanceCall(gInst, recvPl, collType, tokIdx, ref fctx, in types, ref mir);
+            int viewOp = EmitZeroArgInstanceCall(gInst, recvPl, collType, -1, tokIdx, ref fctx, in types, ref mir);
             int viewTmp = fctx.NewTemp(viewTypeId, tokIdx, ref mir);
             viewPl = mir.AddPlaceLocal(viewTmp, viewTypeId);
             fctx.Emit(new MirInst(MirOp.AssignUse, viewPl, -1, 0, viewTypeId, viewOp, 0, 0, 0, tokIdx));
@@ -5029,6 +5034,66 @@ public static class FuncLowerer
     private static void EndBorrowWindow(int loan, int tokIdx, ref FuncLowerCtx fctx)
     {
         if (loan >= 0) fctx.Emit(new MirInst(MirOp.KeepBorrowAlive, -1, -1, 0, TypeIds.Void, loan, 0, 0, 0, tokIdx));
+    }
+
+    private static bool IsPayloadMember(in TypeInfo wrapper, int member, in BinderCtx bctx) =>
+        ((wrapper.Kind == TypeKinds.SomeWrap || wrapper.Kind == TypeKinds.OkWrap) && member == bctx.IdValue) ||
+        (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
+
+    // N90 (F14): C# reads a Core wrapper's payload, or a struct field chain inside it, in place when it is a receiver or
+    // an `in` argument. Mark the root-most such read of `expr` (a class hop on the payload side ends the chain, as in
+    // Stage-0's BeginWrapperRead); LowerMemberAccessAsOperand records its wrapper's storage; EndWrapperRead returns it.
+    private static int BeginWrapperRead(int expr, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names,
+        ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        int saved = fctx.WrapperRead;
+        fctx.WrapperRead = -1;
+        fctx.WrapperPlace = -1;
+        while (expr >= 0 && ast.Nodes[expr].Kind == AstKind.ExprMember)
+        {
+            AstNode n = ast.Nodes[expr];
+            int type = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            TypeInfo ti = types.Items[type];
+            if (IsPayloadMember(in ti, n.B, in bctx)) fctx.WrapperRead = expr;
+            else if (ti.Kind != TypeKinds.Struct || FindInstanceFieldIndex(type, n.B, in types) < 0) break;
+            expr = n.A;
+        }
+        return saved;
+    }
+
+    private static int EndWrapperRead(int saved, ref FuncLowerCtx fctx)
+    {
+        int place = fctx.WrapperPlace;
+        fctx.WrapperRead = saved;
+        fctx.WrapperPlace = -1;
+        return place;
+    }
+
+    // A window over a receiver's storage. A !Copy by-value local is moved by the read, so its window only keeps writes
+    // out (IsMovedReceiverWindow); every other window is a shared borrow.
+    private static int BeginReceiverWindow(int place, int tokIdx, ref FuncLowerCtx fctx, in AstArena ast, in TypeTable types, in MirModuleArena mir)
+    {
+        int windowFlag = 0;
+        if (place >= 0 && !types.IsCopy(mir.Places[place].TypeId, in ast) && mir.Places[place].ProjCount == 0)
+        {
+            MirLocal loc = fctx.Locals[mir.Places[place].LocalId];
+            if ((loc.Flags & MirLocalFlags.IsRefLocal) == 0 && loc.Mode == PassMode.ByValue)
+                windowFlag = MirLocalFlags.IsMovedReceiverWindow;
+        }
+        return BeginBorrowWindow(place, tokIdx, windowFlag, ref fctx, in mir);
+    }
+
+    // F14: a readonly struct member reads its receiver in place after its arguments, or through the borrow it returns.
+    private static int HoldPayloadReceiver(int wrapper, int instId, int argCount, int tokIdx, ref FuncLowerCtx fctx,
+        in AstArena ast, in TypeTable types, in MirModuleArena mir)
+    {
+        if (wrapper < 0) return -1;
+        FuncInstance fnInst = mir.FuncInstances[instId];
+        MirParamSig recv = mir.ParamSigs[fnInst.ParamSigStart];
+        bool returnsBorrow = (fnInst.Flags & DeclFlags.ReturnsByRef) != 0 || types.IsView(fnInst.ReturnTypeId);
+        if (types.Items[fnInst.OwnerTypeId].Kind != TypeKinds.Struct || recv.Mode != PassMode.ThisShared ||
+            (argCount == 0 && !(returnsBorrow && (recv.Flags & 2) != 0))) return -1;
+        return BeginReceiverWindow(wrapper, tokIdx, ref fctx, in ast, in types, in mir);
     }
 
     private static void CheckGuardedCursorPayloadBinding(int pat, int guard, TypeInfo scrutType,
@@ -9882,7 +9947,7 @@ public static class FuncLowerer
         int callRecvPl = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode == PassMode.ThisMut
             ? ReserveReceiverPlace(recvPlaceId, ownerTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir)
             : recvPlaceId;
-        cachedTotalOp = EmitZeroArgInstanceCall(gInst, callRecvPl, ownerTypeId, tokIdx, ref fctx, in types, ref mir);
+        cachedTotalOp = EmitZeroArgInstanceCall(gInst, callRecvPl, ownerTypeId, -1, tokIdx, ref fctx, in types, ref mir);
         return cachedTotalOp;
     }
 
@@ -10282,7 +10347,9 @@ public static class FuncLowerer
                         }
                         PassMode recvMode = mir.ParamSigs[fnInst.ParamSigStart].Mode;
                         bool mutRecv = recvMode == PassMode.ThisMut;
+                        int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                         int recvPl = LowerPlaceOrTemp(n.A, baseType, mutRecv, mutRecv && isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        int wrapper = EndWrapperRead(outerRead, ref fctx);
                         int caStart = mir.CallArgs.Count;
                         if (bti.Kind == TypeKinds.Class)
                         {
@@ -10291,7 +10358,8 @@ public static class FuncLowerer
                         }
                         else
                         {
-                            mir.CallArgs.Push(new MirCallArg(recvMode, recvPl, tokIdx));
+                            int hold = HoldPayloadReceiver(wrapper, gInst, 0, tokIdx, ref fctx, in ast, in types, in mir);
+                            mir.CallArgs.Push(new MirCallArg(recvMode, recvPl, tokIdx, hold));
                         }
                         int refTmp = fctx.NewTempRef(fnInst.ReturnTypeId, rMut, tokIdx);
                         fctx.EmitCall(new MirInst(MirOp.Call, -1, refTmp, (rMut ? 1 : 0) | ((mutRecv && isTwoPhase) ? 2 : 0), fnInst.ReturnTypeId, gInst, caStart, 1, 0, tokIdx), in mir);
@@ -10395,7 +10463,9 @@ public static class FuncLowerer
                             lenNeedsMut = DeclBinder.GetReceiverPassMode(ast.Funcs[lenGetId], targetType, in ast, in types, bctx.IdDispose) == PassMode.ThisMut;
                         }
                         bool needMut = mutRecv || lenNeedsMut;
+                        int outerRead = BeginWrapperRead(isFromEnd ? -1 : n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                         int recvPl = LowerPlaceOrTemp(n.A, targetType, needMut, needMut || isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        int wrapper = EndWrapperRead(outerRead, ref fctx);
                         recvPl = ReserveReceiverPlace(recvPl, targetType, isMut: needMut, isTwoPhase: needMut, tokIdx, ref fctx, ref mir);
 
                         var loweredArgs = new Vec<MirCallArg>(idxInst.ParamSigCount);
@@ -10406,7 +10476,8 @@ public static class FuncLowerer
                         }
                         else
                         {
-                            loweredArgs.Push(new MirCallArg(recvMode, recvPl, tokIdx));
+                            int hold = HoldPayloadReceiver(wrapper, instId, n.C, tokIdx, ref fctx, in ast, in types, in mir);
+                            loweredArgs.Push(new MirCallArg(recvMode, recvPl, tokIdx, hold));
                         }
 
                         bool hasTwoPhaseArg = needMut;
@@ -10720,8 +10791,8 @@ public static class FuncLowerer
             if (entry.Kind == GenericBindKinds.UserCall)
             {
                 int place = LowerBoundCallReceiver(entry, in callee, owner, argCount, isTwoPhase, tokIdx,
-                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool twoPhase);
-                return EmitResolvedRefUserCallWithTypeArgs(entry.TargetA, owner, place, args.AsReadOnlySpan(), callNode.B, argCount, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool twoPhase, out int wrapper);
+                return EmitResolvedRefUserCallWithTypeArgs(entry.TargetA, owner, place, wrapper, args.AsReadOnlySpan(), callNode.B, argCount, tokIdx,
                     ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, twoPhase, out targetTypeId);
             }
             return -1;
@@ -10742,7 +10813,7 @@ public static class FuncLowerer
                 {
                     RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestLf, -1, localRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsLocalFunc | GenericBindFlags.IsRefCall),
                         localArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                    return EmitResolvedRefUserCallWithTypeArgs(bestLf, -1, -1, localArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                    return EmitResolvedRefUserCallWithTypeArgs(bestLf, -1, -1, -1, localArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
                 }
                 return -1;
             }
@@ -10778,7 +10849,7 @@ public static class FuncLowerer
                     }
                     RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, mId, ownerTid, enclosingRet, (isInst ? GenericBindFlags.IsUserCallOnEnclosing : GenericBindFlags.IsStaticCall) | GenericBindFlags.IsRefCall),
                         enclosingArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                    return EmitResolvedRefUserCallWithTypeArgs(mId, ownerTid, recvPl, enclosingArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
+                    return EmitResolvedRefUserCallWithTypeArgs(mId, ownerTid, recvPl, -1, enclosingArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
                 }
                 return -1;
             }
@@ -10787,7 +10858,7 @@ public static class FuncLowerer
             {
                 RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, usRefId, usRefOwnerTid, usingStaticRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsRefCall),
                     usingStaticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                return EmitResolvedRefUserCallWithTypeArgs(usRefId, usRefOwnerTid, -1, usingStaticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                return EmitResolvedRefUserCallWithTypeArgs(usRefId, usRefOwnerTid, -1, -1, usingStaticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
             }
             return -1;
         }
@@ -10817,7 +10888,7 @@ public static class FuncLowerer
                     {
                         RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, smId, stTid, staticRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsRefCall),
                             staticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                        return EmitResolvedRefUserCallWithTypeArgs(smId, stTid, -1, staticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
+                        return EmitResolvedRefUserCallWithTypeArgs(smId, stTid, -1, -1, staticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, isTwoPhase, out targetTypeId);
                     }
                 }
                 return -1;
@@ -10838,12 +10909,14 @@ public static class FuncLowerer
                 }
                 PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], instRecvT, in ast, in types, bctx.IdDispose);
                 bool useTwoPhase = recvMode == PassMode.ThisMut && (argCount > 0 || isTwoPhase);
+                int outerRead = BeginWrapperRead(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                 int recvPl = LowerPlaceOrTemp(callee.A, instRecvT, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int recvWrapper = EndWrapperRead(outerRead, ref fctx);
                 if (argCount > 0)
                     recvPl = ReserveReceiverPlace(recvPl, instRecvT, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, ref mir);
                 RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, methodId, instRecvT, memberRet, 0 | GenericBindFlags.IsRefCall),
                     memberArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                return EmitResolvedRefUserCallWithTypeArgs(methodId, instRecvT, recvPl, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
+                return EmitResolvedRefUserCallWithTypeArgs(methodId, instRecvT, recvPl, recvWrapper, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase, out targetTypeId);
             }
         }
         return -1;
@@ -10868,16 +10941,20 @@ public static class FuncLowerer
 
     private static int LowerBoundCallReceiver(GenericBindEntry entry, in AstNode callee, int owner, int count, bool requestedTwoPhase, int tokIdx,
         ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types,
-        ref MirModuleArena mir, ref DiagnosticBag diags, out bool twoPhase)
+        ref MirModuleArena mir, ref DiagnosticBag diags, out bool twoPhase, out int wrapper)
     {
+        wrapper = -1;
         twoPhase = false;
         if ((entry.Flags & GenericBindFlags.IsStaticCall) != 0) return -1;
         PassMode mode = DeclBinder.GetReceiverPassMode(ast.Funcs[entry.TargetA], owner, in ast, in types, bctx.IdDispose);
         bool mut = mode == PassMode.ThisMut;
         twoPhase = mut && (count > 0 || requestedTwoPhase);
-        int place = (entry.Flags & GenericBindFlags.IsUserCallOnEnclosing) != 0
+        bool enclosing = (entry.Flags & GenericBindFlags.IsUserCallOnEnclosing) != 0;
+        int outerRead = BeginWrapperRead(enclosing ? -1 : callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        int place = enclosing
             ? mir.AddPlaceLocal(fctx.ThisLocalId, owner)
             : LowerPlaceOrTemp(callee.A, owner, mut, twoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        wrapper = EndWrapperRead(outerRead, ref fctx);
         return count == 0 ? place : ReserveReceiverPlace(place, owner, mut, twoPhase, tokIdx, ref fctx, ref mir);
     }
 
@@ -11090,7 +11167,7 @@ public static class FuncLowerer
                     {
                         var emptyM = new Vec<int>();
                         int gInstId = DeclBinder.EnsureFuncInstance(propGet, fctx.OwnerTypeId, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-                        int gOp = EmitZeroArgInstanceCall(gInstId, mir.AddPlaceLocal(fctx.ThisLocalId, fctx.OwnerTypeId), fctx.OwnerTypeId, tokIdx, ref fctx, in types, ref mir);
+                        int gOp = EmitZeroArgInstanceCall(gInstId, mir.AddPlaceLocal(fctx.ThisLocalId, fctx.OwnerTypeId), fctx.OwnerTypeId, -1, tokIdx, ref fctx, in types, ref mir);
                         return ConvertOperandIfNeeded(gOp, expectedTypeId, tokIdx, ref fctx, in ast, in ta, in names, in bctx, in types, ref mir, ref diags, exprId, diags.Items.Count > diagCountBefore);
                     }
                 }
@@ -11979,7 +12056,7 @@ public static class FuncLowerer
         return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId, tokIdx));
     }
 
-    private static int EmitZeroArgInstanceCall(int instId, int recvPlaceId, int recvTypeId, int tokIdx, ref FuncLowerCtx fctx, in TypeTable types, ref MirModuleArena mir)
+    private static int EmitZeroArgInstanceCall(int instId, int recvPlaceId, int recvTypeId, int hold, int tokIdx, ref FuncLowerCtx fctx, in TypeTable types, ref MirModuleArena mir)
     {
         FuncInstance fnInst = mir.FuncInstances[instId];
         PassMode recvMode = mir.ParamSigs[fnInst.ParamSigStart].Mode;
@@ -11991,7 +12068,7 @@ public static class FuncLowerer
         }
         else
         {
-            mir.CallArgs.Push(new MirCallArg(recvMode, recvPlaceId, tokIdx));
+            mir.CallArgs.Push(new MirCallArg(recvMode, recvPlaceId, tokIdx, hold));
         }
 
         if ((fnInst.Flags & DeclFlags.ReturnsByRef) != 0)
@@ -12143,18 +12220,11 @@ public static class FuncLowerer
 
         TypeInfo rti = types.Items[recvType];
 
-        // Some<T>.Value, Ok<T>.Value, Err<E>.Error
-        if ((rti.Kind == TypeKinds.SomeWrap || rti.Kind == TypeKinds.OkWrap) && n.B == bctx.IdValue)
+        // Some<T>.Value, Ok<T>.Value, Err<E>.Error. N90: record the wrapper's storage for the read BeginWrapperRead marked.
+        if (IsPayloadMember(in rti, n.B, in bctx))
         {
-            int wOp = LowerExprAsOperand(n.A, recvType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            int uTmp = fctx.NewTemp(rti.A, tokIdx, ref mir);
-            int uPl = mir.AddPlaceLocal(uTmp, rti.A);
-            fctx.Emit(new MirInst(MirOp.UnwrapWrap, uPl, -1, 0, rti.A, wOp, 0, 0, 0, tokIdx));
-            return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, uPl, 0, rti.A, tokIdx));
-        }
-        if (rti.Kind == TypeKinds.ErrWrap && n.B == bctx.IdError)
-        {
-            int wOp = LowerExprAsOperand(n.A, recvType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int wOp = LowerBorrowWindowInput(n.A, recvType, snapshotIndex: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int wrapperPlace);
+            if (exprId == fctx.WrapperRead) fctx.WrapperPlace = wrapperPlace;
             int uTmp = fctx.NewTemp(rti.A, tokIdx, ref mir);
             int uPl = mir.AddPlaceLocal(uTmp, rti.A);
             fctx.Emit(new MirInst(MirOp.UnwrapWrap, uPl, -1, 0, rti.A, wOp, 0, 0, 0, tokIdx));
@@ -12275,8 +12345,11 @@ public static class FuncLowerer
                 var emptyM = new Vec<int>();
                 int gInst = DeclBinder.EnsureFuncInstance(propGet, recvType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
                 PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
+                int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                 int recvPl = LowerPlaceOrTemp(n.A, recvType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-                return EmitZeroArgInstanceCall(gInst, recvPl, recvType, tokIdx, ref fctx, in types, ref mir);
+                int wrapper = EndWrapperRead(outerRead, ref fctx);
+                int hold = HoldPayloadReceiver(wrapper, gInst, 0, tokIdx, ref fctx, in ast, in types, in mir);
+                return EmitZeroArgInstanceCall(gInst, recvPl, recvType, hold, tokIdx, ref fctx, in types, ref mir);
             }
         }
 
@@ -12339,7 +12412,7 @@ public static class FuncLowerer
                 {
                     RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestLf, -1, localRet, GenericBindFlags.IsStaticCall | GenericBindFlags.IsLocalFunc),
                         localArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                    return EmitResolvedUserCallWithTypeArgs(bestLf, -1, -1, localArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
+                    return EmitResolvedUserCallWithTypeArgs(bestLf, -1, -1, -1, localArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                 }
                 diags.ReportTok(VibCodes.Unsupported, tok, lfAmb
                     ? "Ambiguous local function invocation in Vibranium."u8
@@ -12401,7 +12474,7 @@ public static class FuncLowerer
                     }
                     RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, mId, ownerTid, enclosingRet, (isInst ? GenericBindFlags.IsUserCallOnEnclosing : GenericBindFlags.IsStaticCall)),
                         enclosingArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                    return EmitResolvedUserCallWithTypeArgs(mId, ownerTid, recvPl, enclosingArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
+                    return EmitResolvedUserCallWithTypeArgs(mId, ownerTid, recvPl, -1, enclosingArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
                 }
 
                 // C# method-group hiding: an accessible method group on an enclosing type hides outer scopes and `using static` imports!
@@ -12421,7 +12494,7 @@ public static class FuncLowerer
                 {
                     RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestUsId, bestUsOwnerTid, usingStaticRet, GenericBindFlags.IsStaticCall),
                         usingStaticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                    int usCallOp = EmitResolvedUserCallWithTypeArgs(bestUsId, bestUsOwnerTid, -1, usingStaticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
+                    int usCallOp = EmitResolvedUserCallWithTypeArgs(bestUsId, bestUsOwnerTid, -1, -1, usingStaticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                     CheckViewReturnAllowedContext(mir.Operands[usCallOp].TypeId, expectedTypeId, tok, ref diags);
                     return usCallOp;
                 }
@@ -12487,7 +12560,7 @@ public static class FuncLowerer
                     {
                         RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, smId, stTid, staticRet, GenericBindFlags.IsStaticCall),
                             staticArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                        int stCallOp = EmitResolvedUserCallWithTypeArgs(smId, stTid, -1, staticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
+                        int stCallOp = EmitResolvedUserCallWithTypeArgs(smId, stTid, -1, -1, staticArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                         CheckViewReturnAllowedContext(mir.Operands[stCallOp].TypeId, expectedTypeId, tok, ref diags);
                         return stCallOp;
                     }
@@ -12674,7 +12747,7 @@ public static class FuncLowerer
                             {
                                 RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, bestMe, -1, memoryRet, GenericBindFlags.IsStaticCall),
                                     memoryArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                                return EmitResolvedUserCallWithTypeArgs(bestMe, -1, -1, memoryArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
+                                return EmitResolvedUserCallWithTypeArgs(bestMe, -1, -1, -1, memoryArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                             }
                         }
                     }
@@ -12738,12 +12811,14 @@ public static class FuncLowerer
                 {
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], recvType, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut && argCount > 0;
+                    int outerRead = BeginWrapperRead(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                     int recvPl = LowerPlaceOrTemp(callee.A, recvType, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    int recvWrapper = EndWrapperRead(outerRead, ref fctx);
                     if (argCount > 0)
                         recvPl = ReserveReceiverPlace(recvPl, recvType, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, ref mir);
                     RecordGenericBind(callExprId, SimpleGenericBind(GenericBindKinds.UserCall, methodId, recvType, memberRet, 0),
                         memberArgs.AsReadOnlySpan(), ref fctx, ref bctx, ref diags, ta.Tokens[tokIdx]);
-                    callOp = EmitResolvedUserCallWithTypeArgs(methodId, recvType, recvPl, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
+                    callOp = EmitResolvedUserCallWithTypeArgs(methodId, recvType, recvPl, recvWrapper, memberArgs.AsReadOnlySpan(), callNode.B, argCount, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, useTwoPhase);
                 }
                 CheckViewReturnAllowedContext(mir.Operands[callOp].TypeId, expectedTypeId, tok, ref diags);
                 return callOp;
@@ -12797,8 +12872,8 @@ public static class FuncLowerer
             else
             {
                 int place = LowerBoundCallReceiver(entry, in callee, owner, call.C, false, tokIdx,
-                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool twoPhase);
-                op = EmitResolvedUserCallWithTypeArgs(entry.TargetA, owner, place, methodArgs.AsReadOnlySpan(), call.B, call.C, tokIdx,
+                    ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out bool twoPhase, out int wrapper);
+                op = EmitResolvedUserCallWithTypeArgs(entry.TargetA, owner, place, wrapper, methodArgs.AsReadOnlySpan(), call.B, call.C, tokIdx,
                     ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, twoPhase);
             }
             CheckViewReturnAllowedContext(mir.Operands[op].TypeId, expected, tok, ref diags);
@@ -13755,6 +13830,7 @@ public static class FuncLowerer
                 if (refReadonly && sourceMode == PassMode.ByValue)
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[argTok], "A direct 'ref readonly' argument must be a variable with an explicit 'in' or 'ref' modifier."u8);
                 int inPl;
+                int wrapper = -1;
                 if (!refReadonly && sourceMode == PassMode.ByValue &&
                     InArgumentNeedsConversion(cArg.B, psig.TypeId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
                 {
@@ -13768,8 +13844,10 @@ public static class FuncLowerer
                 }
                 else
                 {
+                    int outerRead = BeginWrapperRead(!refReadonly && sourceMode == PassMode.ByValue ? cArg.B : -1, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                     inPl = LowerPlaceOrTemp(cArg.B, psig.TypeId, isMut: sourceMode == PassMode.Ref, isTwoPhase: false, argTok, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags,
                         requireVariable: refReadonly || sourceMode == PassMode.In);
+                    wrapper = EndWrapperRead(outerRead, ref fctx);
                 }
                 if (sourceMode == PassMode.Ref)
                 {
@@ -13781,7 +13859,7 @@ public static class FuncLowerer
                 {
                     inPl = ReserveReceiverPlace(inPl, psig.TypeId, isMut: false, isTwoPhase: false, argTok, ref fctx, ref mir);
                 }
-                slotArgs[p] = new MirCallArg(PassMode.In, inPl, argTok);
+                slotArgs[p] = new MirCallArg(PassMode.In, inPl, argTok, BeginReceiverWindow(wrapper, argTok, ref fctx, in ast, in types, in mir));
             }
             else if (psig.Mode == PassMode.Ref)
             {
@@ -13830,6 +13908,7 @@ public static class FuncLowerer
         int funcDeclId,
         int ownerTypeId,
         int preLoweredRecvPlace,
+        int recvWrapper,
         ReadOnlySpan<int> methodTypeArgs,
         int callArgExtraStart,
         int callArgCount,
@@ -13873,7 +13952,8 @@ public static class FuncLowerer
             }
             else
             {
-                loweredArgs.Push(new MirCallArg(recvMode, preLoweredRecvPlace, tokIdx));
+                int hold = HoldPayloadReceiver(recvWrapper, instId, callArgCount, tokIdx, ref fctx, in ast, in types, in mir);
+                loweredArgs.Push(new MirCallArg(recvMode, preLoweredRecvPlace, tokIdx, hold));
             }
         }
 
@@ -13911,6 +13991,7 @@ public static class FuncLowerer
         int funcDeclId,
         int ownerTypeId,
         int preLoweredRecvPlace,
+        int recvWrapper,
         ReadOnlySpan<int> methodTypeArgs,
         int callArgExtraStart,
         int callArgCount,
@@ -13955,7 +14036,8 @@ public static class FuncLowerer
             }
             else
             {
-                loweredArgs.Push(new MirCallArg(recvMode, preLoweredRecvPlace, tokIdx));
+                int hold = HoldPayloadReceiver(recvWrapper, instId, callArgCount, tokIdx, ref fctx, in ast, in types, in mir);
+                loweredArgs.Push(new MirCallArg(recvMode, preLoweredRecvPlace, tokIdx, hold));
             }
         }
 
@@ -14004,12 +14086,14 @@ public static class FuncLowerer
         }
         if (psig0.Mode == PassMode.In)
         {
+            int outerRead = BeginWrapperRead(requireVariable ? -1 : recvExprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             int inPl = LowerPlaceOrTemp(recvExprId, psig0.TypeId, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, requireVariable);
+            int wrapper = EndWrapperRead(outerRead, ref fctx);
             if (hasLaterExplicitArgs)
             {
                 inPl = ReserveReceiverPlace(inPl, psig0.TypeId, isMut: false, isTwoPhase: false, tokIdx, ref fctx, ref mir);
             }
-            return new MirCallArg(PassMode.In, inPl, tokIdx);
+            return new MirCallArg(PassMode.In, inPl, tokIdx, BeginReceiverWindow(wrapper, tokIdx, ref fctx, in ast, in types, in mir));
         }
         CheckNotDirectCapturedPrimaryParamWrite(recvExprId, "Cannot pass captured primary-constructor parameter by 'ref'."u8, in fctx, in ast, in ta, in types, ref diags);
         int refPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: hasLaterExplicitArgs || outerTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -15820,16 +15904,11 @@ public static class FuncLowerer
         ref MirModuleArena mir, ref DiagnosticBag diags, out int receiverLoan)
     {
         int tokIdx = ast.Nodes[receiver].TokIdx;
+        int outerRead = BeginWrapperRead(receiver, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         int input = LowerBorrowWindowInput(receiver, receiverType, snapshotIndex: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int place);
+        int wrapper = EndWrapperRead(outerRead, ref fctx);
         int snapshot = MaterializeByValueCallArgIfNeeded(input, true, tokIdx, ref fctx, in types, ref mir);
-        int windowFlag = 0;
-        if (!types.IsCopy(receiverType, in ast) && place >= 0 && mir.Places[place].ProjCount == 0)
-        {
-            MirLocal loc = fctx.Locals[mir.Places[place].LocalId];
-            if ((loc.Flags & MirLocalFlags.IsRefLocal) == 0 && loc.Mode == PassMode.ByValue)
-                windowFlag = MirLocalFlags.IsMovedReceiverWindow;
-        }
-        receiverLoan = BeginBorrowWindow(place, tokIdx, windowFlag, ref fctx, in mir);
+        receiverLoan = BeginReceiverWindow(place >= 0 ? place : wrapper, tokIdx, ref fctx, in ast, in types, in mir);
         return snapshot;
     }
 
@@ -16464,8 +16543,11 @@ public static class FuncLowerer
             if (CallArgBits.Mode(in raw0) != PassMode.ByValue || CallArgBits.Mode(in raw1) != PassMode.ByValue) return false;
             if (!TryMapTwoNamedArgs(in raw0, in raw1, "start"u8, "length"u8, in names, out int stIdx, out _)) return false;
             bool ro = Bytes.Eq(names.Text(mNameId), "ReadOnlySlice"u8);
+            int outerRead = BeginWrapperRead(ro ? recvExprId : -1, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             int vPl = LowerPlaceOrTemp(recvExprId, vecTypeId, isMut: !ro, isTwoPhase: !ro, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int wrapper = EndWrapperRead(outerRead, ref fctx);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: !ro, isTwoPhase: !ro, tokIdx, ref fctx, ref mir);
+            int hold = BeginReceiverWindow(wrapper, tokIdx, ref fctx, in ast, in types, in mir);
             int stOp;
             int lnOp;
             if (stIdx == 0)
@@ -16489,6 +16571,7 @@ public static class FuncLowerer
             int dstTmp = fctx.NewTemp(spT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, spT);
             MirIntrinsic intr = ro ? MirIntrinsic.VecReadOnlySlice : MirIntrinsic.VecSliceMut;
+            EndBorrowWindow(hold, tokIdx, ref fctx);
             fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, ro ? 0 : 2, spT, (int)intr, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, spT, tokIdx));
             return true;
@@ -16632,7 +16715,7 @@ public static class FuncLowerer
             {
                 DeclBinder.DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
                 var empty = new Vec<int>();
-                return EmitResolvedUserCallWithTypeArgs(entry.TargetA, targetType, -1, empty.AsReadOnlySpan(), n.B, n.C, tokIdx,
+                return EmitResolvedUserCallWithTypeArgs(entry.TargetA, targetType, -1, -1, empty.AsReadOnlySpan(), n.B, n.C, tokIdx,
                     ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
             }
         }
@@ -16829,7 +16912,7 @@ public static class FuncLowerer
                 {
                     RecordGenericBind(exprId, SimpleGenericBind(GenericBindKinds.Ctor, ctorId, targetType, targetType, 0), ref fctx, ref bctx, ref diags, tok);
                     var emptyCtorArgs = new Vec<int>();
-                    return EmitResolvedUserCallWithTypeArgs(ctorId, targetType, -1, emptyCtorArgs.AsReadOnlySpan(), n.B, argCount, tokIdx,
+                    return EmitResolvedUserCallWithTypeArgs(ctorId, targetType, -1, -1, emptyCtorArgs.AsReadOnlySpan(), n.B, argCount, tokIdx,
                         ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
                 }
             }
@@ -17514,7 +17597,7 @@ public static class FuncLowerer
         {
             if (cachedIdxModes[p] == PassMode.In)
             {
-                mir.CallArgs.Push(new MirCallArg(PassMode.In, cachedIdxPlaces[p], tokIdx));
+                mir.CallArgs.Push(new MirCallArg(PassMode.In, cachedIdxPlaces[p], tokIdx, rawIdxCallArgs[p].Hold));
             }
             else
             {
@@ -17573,7 +17656,7 @@ public static class FuncLowerer
         {
             if (cachedIdxModes[p] == PassMode.In)
             {
-                mir.CallArgs.Push(new MirCallArg(PassMode.In, cachedIdxPlaces[p], tokIdx));
+                mir.CallArgs.Push(new MirCallArg(PassMode.In, cachedIdxPlaces[p], tokIdx, rawIdxCallArgs[p].Hold));
             }
             else
             {
@@ -18571,7 +18654,7 @@ public static class FuncLowerer
                             }
                             else if (ma.Mode == PassMode.In)
                             {
-                                loweredArgs[k] = new MirCallArg(PassMode.In, ReserveReceiverPlace(ma.OperandOrPlaceId, pTid, isMut: false, isTwoPhase: false, ma.TokIdx, ref fctx, ref mir), ma.TokIdx);
+                                loweredArgs[k] = new MirCallArg(PassMode.In, ReserveReceiverPlace(ma.OperandOrPlaceId, pTid, isMut: false, isTwoPhase: false, ma.TokIdx, ref fctx, ref mir), ma.TokIdx, ma.Hold);
                             }
                         }
                     }
