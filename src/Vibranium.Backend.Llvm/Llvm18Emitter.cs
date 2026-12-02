@@ -191,8 +191,9 @@ internal sealed class ModuleEmitter
     private readonly Dictionary<string, string> _dropSymbols = new(StringComparer.Ordinal);
     private readonly Queue<string> _pendingLinearFrees = new();
     private readonly Dictionary<string, string> _linearFreeSymbols = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _definedFunctions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MirFunctionSignature> _definedFunctions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _referencedExternalFunctions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _functionSymbols;
 
     public ModuleEmitter(MirModule module, LlvmEmitOptions options)
     {
@@ -200,8 +201,12 @@ internal sealed class ModuleEmitter
         _options = options;
         foreach (MirFunction fn in _module.Functions)
         {
-            _definedFunctions.Add(fn.Signature.Key);
+            if (!_definedFunctions.ContainsKey(fn.Signature.Key))
+            {
+                _definedFunctions.Add(fn.Signature.Key, fn.Signature);
+            }
         }
+        _functionSymbols = BuildFunctionSymbols();
     }
 
     public string Emit()
@@ -271,33 +276,93 @@ internal sealed class ModuleEmitter
             return sig;
         }
 
-        foreach (MirFunction fn in _module.Functions)
-        {
-            if (string.Equals(fn.Signature.Key, key, StringComparison.Ordinal))
-            {
-                return fn.Signature;
-            }
-        }
-
-        return null;
+        return _definedFunctions.TryGetValue(key, out sig) ? sig : null;
     }
 
     internal void MarkCalleeReferenced(string calleeKey)
     {
-        if (!_definedFunctions.Contains(calleeKey))
+        if (!_definedFunctions.ContainsKey(calleeKey))
         {
             _referencedExternalFunctions.Add(calleeKey);
         }
     }
 
-    internal string GetFunctionSymbol(string key)
+    internal string GetFunctionSymbol(string key) => _functionSymbols[key];
+
+    private Dictionary<string, string> BuildFunctionSymbols()
     {
-        if (LookupSignature(key) is { NativeSymbol: { Length: > 0 } nativeSym })
+        var keys = new HashSet<string>(_definedFunctions.Keys, StringComparer.Ordinal);
+        if (ResolveEntryPointKey() is { } entryKey && LookupSignature(entryKey) is { } entrySig)
         {
-            return "@" + nativeSym;
+            keys.Add(entrySig.Key);
         }
 
-        return "@vib_fn_" + MangleIdentifier(key);
+        foreach (MirFunction fn in _module.Functions)
+        {
+            foreach (MirBasicBlock block in fn.Blocks)
+            {
+                foreach (MirStatement stmt in block.Statements)
+                {
+                    switch (stmt)
+                    {
+                        case MirStatement.Call call:
+                            keys.Add(call.CalleeKey);
+                            break;
+                        case MirStatement.DisposeResource dispose:
+                            keys.Add(dispose.DisposeMethodKey);
+                            break;
+                    }
+                }
+            }
+        }
+
+        var symbols = new Dictionary<string, string>(keys.Count, StringComparer.Ordinal);
+        var reserved = new HashSet<string>(StringComparer.Ordinal);
+        var collisions = new HashSet<string>(StringComparer.Ordinal);
+        var generatedKeys = new List<string>();
+        foreach (string key in keys)
+        {
+            string symbol;
+            if (LookupSignature(key) is { NativeSymbol: { Length: > 0 } nativeSym })
+            {
+                symbol = "@" + nativeSym;
+            }
+            else
+            {
+                symbol = "@vib_fn_" + MangleIdentifier(key);
+                generatedKeys.Add(key);
+            }
+            symbols.Add(key, symbol);
+            if (!reserved.Add(symbol))
+            {
+                collisions.Add(symbol);
+            }
+        }
+
+        if (collisions.Count > 0)
+        {
+            // Reserve every original name before allocating suffixes. Fixed native linkage is never renamed.
+            var collidingGroups = generatedKeys.Where(k => collisions.Contains(symbols[k]))
+                .GroupBy(k => symbols[k], StringComparer.Ordinal)
+                .OrderBy(g => g.Key, StringComparer.Ordinal);
+            foreach (var group in collidingGroups)
+            {
+                int suffix = 0;
+                foreach (string key in group.OrderBy(k => k, StringComparer.Ordinal))
+                {
+                    string symbol;
+                    do
+                    {
+                        symbol = group.Key + "_" + (++suffix).ToString(CultureInfo.InvariantCulture);
+                    }
+                    while (!reserved.Add(symbol));
+
+                    symbols[key] = symbol;
+                }
+            }
+        }
+
+        return symbols;
     }
 
     internal string GetStructTypeName(string structName) => "%struct." + MangleIdentifier(structName);

@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using Vibranium.Backend.Llvm;
+using Vibranium.Compiler.Core;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -298,6 +300,19 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
+    // Distinct raw keys with the same shortened LLVM symbol (48-character prefix and hash f2e85ff0).
+    private const string SHORTENED_SYMBOL_COLLISION = """
+        WriteLine(LongGenericOwnerForTestingStableFunctionIdentity<@int>.F26326701());
+        WriteLine(LongGenericOwnerForTestingStableFunctionIdentity<@int>.F5b73ee9a());
+
+        enum @int { One }
+        static class LongGenericOwnerForTestingStableFunctionIdentity<T>
+        {
+            public static int F26326701() => 1;
+            public static int F5b73ee9a() => 2;
+        }
+        """;
+
     // Authored (in_modifier): F(in T) vs F(in int) collide on the closed signature in G<int>.
     private const string IN_MODIFIER = """
         WriteLine(G<int>.Run(4));
@@ -358,6 +373,7 @@ public sealed class Round12Stage0GenericMirTests
         yield return ["swap_type_parameter_names", SWAP, "12\n"];
         yield return ["global_type_parameter_name", GLOBAL_TYPE_PARAMETER_NAME, "12\n"];
         yield return ["keyword_enum_name", KEYWORD_ENUM_NAME, "12\n"];
+        yield return ["shortened_symbol_collision", SHORTENED_SYMBOL_COLLISION, "1\n2\n"];
         yield return ["in_modifier", IN_MODIFIER, "12\n"];
         yield return ["nongeneric_owner", NONGENERIC_OWNER, "12\n"];
         yield return ["k10_reversed_order", K10_REVERSED, "201\n203\n"];
@@ -369,6 +385,30 @@ public sealed class Round12Stage0GenericMirTests
     {
         _ = name;
         return Round11AuditAssertions.AssertDifferential(source, expected, includeSelf: false);
+    }
+
+    [Fact]
+    public void LlvmFunctionSymbolCollisionUsesOrdinalKeysForDefinitionAndExternalCall()
+    {
+        const string owner = "LongGenericOwnerForTestingStableFunctionIdentity";
+        const string externalKey = owner + "<@int>.F26326701()";
+        const string entryKey = owner + "<@int>.F5b73ee9a()";
+        const string shortened = "@vib_fn_" + owner + "_f2e85ff0";
+        const string externalSymbol = shortened + "_1";
+        const string entrySymbol = shortened + "_2";
+        var module = new MirModule();
+        var entry = new MirFunctionSignature(entryKey, "F5b73ee9a", [], MirType.Void, false, false);
+        module.Signatures.Add(externalKey, new MirFunctionSignature(externalKey, "F26326701", [], MirType.Void, false, false));
+        var call = new MirStatement.Call(null, null, false, externalKey, [], default);
+        var block = new MirBasicBlock(0, [call], new MirTerminator.Return(null, null, default));
+        module.Functions.Add(new MirFunction(entry, true, [], [block], default));
+
+        string ir = Llvm18Backend.EmitModuleIr(module);
+
+        Assert.Contains($"declare void {externalSymbol}()", ir);
+        Assert.Contains($"call void {externalSymbol}()", ir);
+        Assert.Contains($"define void {entrySymbol}()", ir);
+        Assert.Contains($"call void {entrySymbol}()", ir);
     }
 
     public static IEnumerable<object[]> GenericMemberSignatures()

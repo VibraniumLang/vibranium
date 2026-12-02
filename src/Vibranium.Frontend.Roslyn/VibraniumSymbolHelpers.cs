@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Vibranium.Compiler.Core;
 using Microsoft.CodeAnalysis;
@@ -20,6 +21,8 @@ internal static class VibraniumSymbolHelpers
         genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
         miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes |
                               SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
+
+    private static readonly ConditionalWeakTable<INamedTypeSymbol, NonGenericOverloadIndex> s_nonGenericOverloadKeys = new();
 
     private static readonly SymbolDisplayFormat DeclaredTypeKeyFormat =
         TypeKeyFormat.WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Included);
@@ -1145,7 +1148,18 @@ internal static class VibraniumSymbolHelpers
             return false;
         }
 
-        foreach (var member in owner.GetMembers(method.Name))
+        if (method.Arity == 0)
+        {
+            return s_nonGenericOverloadKeys.GetValue(owner, static type => new NonGenericOverloadIndex(type))
+                .HasCollision(method, key);
+        }
+
+        return HasMatchingSibling(method, key, owner.GetMembers(method.Name));
+    }
+
+    private static bool HasMatchingSibling(IMethodSymbol method, string key, ImmutableArray<ISymbol> members)
+    {
+        foreach (var member in members)
         {
             if (member is not IMethodSymbol sibling ||
                 sibling.Arity != method.Arity ||
@@ -1164,6 +1178,52 @@ internal static class VibraniumSymbolHelpers
         }
 
         return false;
+    }
+
+    // Arity-zero siblings do not need per-call method type substitution. Keep the index with the exact owner symbol
+    // (already substituted for a constructed owner), without prolonging the lifetime of its compilation.
+    private sealed class NonGenericOverloadIndex(INamedTypeSymbol owner)
+    {
+        private readonly Dictionary<string, Dictionary<(int ParameterCount, string Key), IMethodSymbol?>> _groups =
+            new(StringComparer.Ordinal);
+
+        public bool HasCollision(IMethodSymbol method, string key)
+        {
+            lock (_groups)
+            {
+                if (!_groups.TryGetValue(method.Name, out var group))
+                {
+                    var members = owner.GetMembers(method.Name);
+                    if (members.Length <= 1)
+                    {
+                        return HasMatchingSibling(method, key, members);
+                    }
+
+                    group = new();
+                    foreach (ISymbol member in members)
+                    {
+                        if (member is IMethodSymbol { Arity: 0 } sibling)
+                        {
+                            // Tuple equality compares the string key ordinally. Null means multiple distinct originals.
+                            var tag = (sibling.Parameters.Length, GetMethodKeyCore(sibling));
+                            var original = sibling.OriginalDefinition;
+                            if (!group.TryGetValue(tag, out var prior))
+                            {
+                                group.Add(tag, original);
+                            }
+                            else if (!SymbolEqualityComparer.Default.Equals(prior, original))
+                            {
+                                group[tag] = null;
+                            }
+                        }
+                    }
+                    _groups.Add(method.Name, group);
+                }
+
+                return group.TryGetValue((method.Parameters.Length, key), out var definition) &&
+                    !SymbolEqualityComparer.Default.Equals(definition, method.OriginalDefinition);
+            }
+        }
     }
 
     // Same owner, name and arity are already encoded in the core key. The declared parameter list distinguishes the
