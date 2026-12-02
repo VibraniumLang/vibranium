@@ -1924,7 +1924,8 @@ public static class OwnershipChecker
                 {
                     bool isMut = (inst.Flags & 1) != 0;
                     bool reserveTwoPhase = isMut && isTwoPhase;
-                    bool throughShared = isMut && IsMutatingThroughShared(inst.B, isMethodOrRef: true, in fn, in types, in mir, isReceiverCall: reserveTwoPhase);
+                    bool isReceiverCall = reserveTwoPhase && (inst.Flags & MirInst.BindRefMutableCallArgument) == 0;
+                    bool throughShared = isMut && IsMutatingThroughShared(inst.B, isMethodOrRef: true, in fn, in types, in mir, isReceiverCall);
                     if (emitDiags && throughShared)
                     {
                         diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot take a mutable reference through a shared borrow."u8);
