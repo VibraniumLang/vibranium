@@ -263,7 +263,7 @@ public sealed class Round12Stage0GenericMirTests
         class C { int F(int x) => 3; static int F<U>(U x) => 9; public int Run<T>(T t) where T : unmanaged { static int L<V>(V v) => F(v); return L(t); } }
         """;
 
-    // Authored (swap_type_parameter_names): F<A, B>(A, B) vs F<B, A>(A, B) instantiated at <int, int>: the keys differ only in the declared type-parameter names.
+    // Authored (swap_type_parameter_names): at <int, int>, the two declarations differ by type-parameter position, not by displayed parameter names.
     private const string SWAP = """
         WriteLine(G<int, int>(1, 2) * 10 + H<int, int>(3, 4));
         static int G<X, Y>(X x, Y y) => K.F<X, Y>(x, y);
@@ -272,6 +272,29 @@ public sealed class Round12Stage0GenericMirTests
         {
             public static int F<A, B>(A a, B b) => 1;
             public static int F<B, A>(A a, B b) => 2;
+        }
+        """;
+
+    // A method type parameter and a global enum have the same source name.
+    private const string GLOBAL_TYPE_PARAMETER_NAME = """
+        WriteLine(H.Run(Token.One, Token.One));
+        enum Token { One }
+        static class H {
+            static int Pick<Token>(Token x) where Token : unmanaged => 1;
+            static int Pick<Token>(global::Token x) where Token : unmanaged => 2;
+            public static int Run<X>(X a, Token b) where X : unmanaged =>
+                10 * Pick<X>(a) + Pick<X>(b);
+        }
+        """;
+
+    // An escaped enum name must not share a key with the built-in int.
+    private const string KEYWORD_ENUM_NAME = """
+        WriteLine(G<@int>.Run(@int.One));
+        enum @int { One }
+        struct G<T> where T : unmanaged {
+            static int Pick(T x) => 1;
+            static int Pick(int x) => 2;
+            public static int Run(T x) => 10 * Pick(x) + Pick(3);
         }
         """;
 
@@ -333,6 +356,8 @@ public sealed class Round12Stage0GenericMirTests
     public static IEnumerable<object[]> AuthoredOverloadCollisions()
     {
         yield return ["swap_type_parameter_names", SWAP, "12\n"];
+        yield return ["global_type_parameter_name", GLOBAL_TYPE_PARAMETER_NAME, "12\n"];
+        yield return ["keyword_enum_name", KEYWORD_ENUM_NAME, "12\n"];
         yield return ["in_modifier", IN_MODIFIER, "12\n"];
         yield return ["nongeneric_owner", NONGENERIC_OWNER, "12\n"];
         yield return ["k10_reversed_order", K10_REVERSED, "201\n203\n"];
