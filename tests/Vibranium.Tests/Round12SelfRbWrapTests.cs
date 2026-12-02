@@ -5,21 +5,7 @@ using Xunit;
 
 namespace Vibranium.Tests;
 
-// Self-hosted twin of N91 + N116 (self-fix-rbwrap MR 2): managed vib-self (and vib-stage2 when VIBRANIUM_TEST_STAGE2 is set)
-// reports Stage-0's ID set on every `a91-` and `a116-` row of Round12RbWrapTests, except the rows listed in Overrides.
-//
-// N91 (F13): a switch guard borrows its scrutinee until the guard ends. Rebinding a by-value view parameter is otherwise free,
-// but when the scrutinee IS that parameter, a guard that rebinds it (`m switch { Some<Box> when Re(m = n) => ... }`) conflicts
-// with the guard's own borrow: VIB003. A scrutinee that is an element or a field of the parameter, or an rvalue view, is a
-// different place, and rebinding the parameter stays accepted (the D3 and k rows).
-// N116: an `out` argument borrows its target exclusively from the moment it is evaluated until the call returns, so a later
-// argument that reads, borrows or writes the same place can report VIB003. Two `out` arguments of the same place report
-// VIB002 (a pairwise overlap). With a branching tail argument, Stage-0 also reports VIB003.
-//
-// Rows are covered once, with no copied sources: the 47 reject rows (10 a91 + 37 a116) and the 13 control rows (6 a91 + 7 a116)
-// run here through SelfRefCycleParity.AssertSelfIds, and the 49 accepted rows (43 a91 + 6 a116) already run vib-self (and both
-// native pipelines) in Round12RbWrapTests.SoundRows_AcceptWithNativeParity, because Round12RuleWitness.AcceptAsync asserts that
-// vib-self accepts the witness. The a90- rows (N90, the wrapper payload hold) and the p*/r*/z*/pin- rows belong to MR 3.
+// Self-hosted diagnostics for guard borrows (N91) and out reservations (N116).
 public sealed class Round12SelfRbWrapTests
 {
     private static bool IsMr2Row(string shape) =>
@@ -109,21 +95,47 @@ public sealed class Round12SelfRbWrapTests
             WriteLine(y);
             static int F(int a, out int b) { b = a + 4; return a; }
             """];
-        yield return ["self-n91-rebind-in-arm-body-after-guard", """
-            Option<Box> x = Some(new Box(1));
-            Option<Box> y = None;
-            WriteLine(G(x.AsRef(), y.AsRef()));
-            static int G(OptionRef<Box> m, OptionRef<Box> n) => m switch { Some<Box> when Re() => 1, _ => Take(m = n) };
-            static bool Re() => false;
-            static int Take(OptionRef<Box> z) => z.IsSome ? 5 : 3;
-            public sealed class Box(int v) { public int V = v; }
-            """];
+        foreach ((string shape, string guarded, string fallback, string guardResult) in new[]
+        {
+            ("self-n91-rebind-in-arm-body-after-guard", "1", "Take(m = n)", "false"),
+            ("self-n91-rebind-in-selected-arm-after-guard", "Take(m = n)", "1", "true"),
+        })
+        {
+            yield return [shape, $$"""
+                Option<Box> x = Some(new Box(1));
+                Option<Box> y = None;
+                WriteLine(G(x.AsRef(), y.AsRef()));
+                static int G(OptionRef<Box> m, OptionRef<Box> n) => m switch { Some<Box> when Re() => {{guarded}}, _ => {{fallback}} };
+                static bool Re() => {{guardResult}};
+                static int Take(OptionRef<Box> z) => z.IsSome ? 5 : 3;
+                public sealed class Box(int v) { public int V = v; }
+                """];
+        }
     }
 
     [Theory]
     [MemberData(nameof(SelfAcceptedRows))]
     public void SelfAcceptsValidRow(string shape, string source) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, "");
+
+    [Theory]
+    [InlineData("self-assignment-snapshot-unassigned-target", "", "VIB001,VIB003")]
+    [InlineData("self-assignment-snapshot-initialized-target", " = 0", "VIB003")]
+    public void SelfAssignmentSnapshot_HasExpectedIds(string shape, string initializer, string ids) =>
+        SelfRefCycleParity.AssertSelfIds(shape, $$"""
+            WriteLine(Run(true));
+            WriteLine(Run(false));
+            static int Run(bool chooseX)
+            {
+                int x{{initializer}};
+                int other = 0;
+                ref int dest = ref other;
+                if (chooseX) { x = 3; dest = ref x; }
+                dest = Touch(ref x) + 1;
+                return 0;
+            }
+            static int Touch(ref int p) { p = 5; return 7; }
+            """, ids);
 
     [Theory]
     [InlineData("self-n116-out-deep-sibling", "Y", "")]
