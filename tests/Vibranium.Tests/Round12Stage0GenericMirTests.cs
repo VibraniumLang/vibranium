@@ -313,6 +313,20 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
+    private const string SHORTENED_CLASS_COLLISION = """
+        using var a = new LongGenericOwnerForTestingStableFunctionIdentity<@int, Ef6dd2cde>();
+        using var b = new LongGenericOwnerForTestingStableFunctionIdentity<@int, Eff5ddb89>();
+
+        enum @int { One }
+        enum Ef6dd2cde { One }
+        enum Eff5ddb89 { One }
+        sealed class LongGenericOwnerForTestingStableFunctionIdentity<T, U> : System.IDisposable
+            where T : unmanaged where U : unmanaged
+        {
+            public void Dispose() => WriteLine(7);
+        }
+        """;
+
     // Authored (in_modifier): F(in T) vs F(in int) collide on the closed signature in G<int>.
     private const string IN_MODIFIER = """
         WriteLine(G<int>.Run(4));
@@ -374,6 +388,7 @@ public sealed class Round12Stage0GenericMirTests
         yield return ["global_type_parameter_name", GLOBAL_TYPE_PARAMETER_NAME, "12\n"];
         yield return ["keyword_enum_name", KEYWORD_ENUM_NAME, "12\n"];
         yield return ["shortened_symbol_collision", SHORTENED_SYMBOL_COLLISION, "1\n2\n"];
+        yield return ["shortened_class_collision", SHORTENED_CLASS_COLLISION, "7\n7\n"];
         yield return ["in_modifier", IN_MODIFIER, "12\n"];
         yield return ["nongeneric_owner", NONGENERIC_OWNER, "12\n"];
         yield return ["k10_reversed_order", K10_REVERSED, "201\n203\n"];
@@ -409,6 +424,100 @@ public sealed class Round12Stage0GenericMirTests
         Assert.Contains($"call void {externalSymbol}()", ir);
         Assert.Contains($"define void {entrySymbol}()", ir);
         Assert.Contains($"call void {entrySymbol}()", ir);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LlvmClassStorageAndLinearCleanupCollisionUsesOrdinalKeys(bool reverseDiscovery)
+    {
+        const string owner = "LongGenericOwnerForTestingStableFunctionIdentity";
+        const string shortened = owner + "_ea0d0a6b";
+        const string storage = "%class." + shortened;
+        const string cleanup = "@__vib_free_linear_" + shortened;
+        var module = new MirModule();
+        var entry = new MirFunctionSignature("Entry()", "Entry", [], MirType.Void, false, false);
+        var vec = new MirFieldDef("Owned", new MirType.VecType(MirType.Int32), false);
+        var tag = new MirFieldDef("Tag", MirType.Int32, false);
+        var locals = new List<MirLocal>();
+        var statements = new List<MirStatement>();
+
+        void AddClass(int id, string name, IReadOnlyList<MirFieldDef> fields)
+        {
+            string dispose = name + ".Dispose()";
+            var type = new MirType.ClassType(name, true);
+            var receiver = new MirParamSig("this", type, MirPassKind.ImplicitThisMut, false, false);
+            module.Signatures.Add(dispose, new MirFunctionSignature(dispose, "Dispose", [receiver], MirType.Void, false, false));
+            module.Classes.Add(name, new MirClassDef(name, true, dispose, fields));
+            locals.Add(new MirLocal(id, "resource", type, IsParam: false, PassKind: MirPassKind.ByValue,
+                IsScoped: false, IsUsingVar: true, IsRefLocal: false, IsRefMutable: false,
+                IsPatternBinding: false, IsCompilerTemp: false, Span: default));
+            statements.Add(new MirStatement.Assign(MirPlace.Local(id), new MirRvalue.AllocClass(name, []), default));
+            statements.Add(new MirStatement.DisposeResource(id, dispose, default));
+        }
+
+        if (reverseDiscovery)
+        {
+            AddClass(1, owner + "<@int, Eff5ddb89>", [tag, vec]);
+            AddClass(0, owner + "<@int, Ef6dd2cde>", [vec]);
+        }
+        else
+        {
+            AddClass(0, owner + "<@int, Ef6dd2cde>", [vec]);
+            AddClass(1, owner + "<@int, Eff5ddb89>", [tag, vec]);
+        }
+
+        var block = new MirBasicBlock(0, statements, new MirTerminator.Return(null, null, default));
+        module.Functions.Add(new MirFunction(entry, true, locals, [block], default));
+
+        string ir = Llvm18Backend.EmitModuleIr(module);
+
+        Assert.DoesNotContain($"{storage} = type", ir);
+        Assert.DoesNotContain($"{cleanup}(", ir);
+        Assert.Contains($"{storage}_1 = type {{ {{ ptr, i32, i32 }} }}", ir);
+        Assert.Contains($"{storage}_2 = type {{ i32, {{ ptr, i32, i32 }} }}", ir);
+        Assert.Contains($"getelementptr {storage}_1, ptr null, i64 1", ir);
+        Assert.Contains($"getelementptr {storage}_2, ptr null, i64 1", ir);
+        Assert.Contains($"getelementptr inbounds {storage}_1, ptr %obj, i32 0, i32 0", ir);
+        Assert.Contains($"getelementptr inbounds {storage}_2, ptr %obj, i32 0, i32 1", ir);
+        Assert.Contains($"define internal void {cleanup}_1(ptr %slot)", ir);
+        Assert.Contains($"define internal void {cleanup}_2(ptr %slot)", ir);
+        Assert.Contains($"call void {cleanup}_1(ptr %loc_0)", ir);
+        Assert.Contains($"call void {cleanup}_2(ptr %loc_1)", ir);
+    }
+
+    [Fact]
+    public void LlvmWorklistAndStepReferencesUseAllocatedNamesWhenNativeNamesAreReserved()
+    {
+        const string mangled = "Class_Node_c8cca87f";
+        const string drop = "__vib_drop_" + mangled;
+        const string worklist = "__vib_drop_wl_" + mangled;
+        const string step = "__vib_step_" + mangled;
+        var module = new MirModule();
+        // Fixed native linkage reserves the original worklist/step names and the first step suffix.
+        foreach (string native in new[] { worklist, step, step + "_1" })
+        {
+            var sig = new MirFunctionSignature("native:" + native, native, [], MirType.Void, false, false, NativeSymbol: native);
+            module.Functions.Add(new MirFunction(sig, false, [], [], default));
+        }
+
+        var type = new MirType.ClassType("Node", false);
+        module.Classes.Add(type.Name, new MirClassDef(type.Name, false, null, []));
+        var entry = new MirFunctionSignature("Entry()", "Entry", [], type, false, false);
+        var value = new MirOperand.Const(new MirConstant.ZeroDefault(type), type, default);
+        var block = new MirBasicBlock(0, [], new MirTerminator.Return(value, null, default));
+        module.Functions.Add(new MirFunction(entry, true, [], [block], default));
+
+        string ir = Llvm18Backend.EmitModuleIr(module);
+
+        Assert.Contains($"define internal void @{drop}(ptr %slot)", ir);
+        Assert.Contains($"define void @{worklist}()", ir);
+        Assert.Contains($"define void @{step}()", ir);
+        Assert.Contains($"define void @{step}_1()", ir);
+        Assert.Contains($"define internal void @{worklist}_1(ptr %slot, ptr %wl)", ir);
+        Assert.Contains($"define internal void @{step}_2(ptr %obj, ptr %wl)", ir);
+        Assert.Contains($"call void @{worklist}_1(ptr %slot, ptr %wl)", ir);
+        Assert.Contains($"call void @__vib_wl_push(ptr %wl, ptr %obj, ptr @{step}_2)", ir);
     }
 
     public static IEnumerable<object[]> GenericMemberSignatures()
