@@ -14135,6 +14135,7 @@ public static class FuncLowerer
         }
         CheckNotDirectCapturedPrimaryParamWrite(recvExprId, "Cannot pass captured primary-constructor parameter by 'ref'."u8, in fctx, in ast, in ta, in types, ref diags);
         int refPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: hasLaterExplicitArgs || outerTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        CheckSourceReferencePlace(refPl, psig0.TypeId, true, tokIdx, in fctx, in ta, in types, in mir, ref diags);
         if (hasLaterExplicitArgs)
         {
             refPl = ReserveMutableCallArgumentPlace(refPl, psig0.TypeId, tokIdx, ref fctx, ref mir, isOut: false);
