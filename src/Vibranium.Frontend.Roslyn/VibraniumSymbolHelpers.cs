@@ -1359,9 +1359,10 @@ internal static class VibraniumSymbolHelpers
 
         if (type is ITypeParameterSymbol tp)
         {
+            // '!' keeps these analysis-only layouts disjoint from all source type names.
             if (tp.HasUnmanagedTypeConstraint)
             {
-                string unmanagedKey = $"__UnmanagedTypeParam_{tp.Name}";
+                string unmanagedKey = $"!UnmanagedTypeParam:{tp.Name}";
                 if (!module.Structs.ContainsKey(unmanagedKey))
                 {
                     module.Structs[unmanagedKey] = new MirStructDef(
@@ -1374,10 +1375,11 @@ internal static class VibraniumSymbolHelpers
                 return new MirType.StructType(unmanagedKey, false);
             }
 
-            string moveOnlyKey = $"__MoveTypeParam_{tp.Name}";
-            if (!module.Classes.ContainsKey("__OpaqueOwner"))
+            string moveOnlyKey = $"!MoveTypeParam:{tp.Name}";
+            const string opaqueOwnerKey = "!OpaqueOwner";
+            if (!module.Classes.ContainsKey(opaqueOwnerKey))
             {
-                module.Classes["__OpaqueOwner"] = new MirClassDef("__OpaqueOwner", false, null, Array.Empty<MirFieldDef>());
+                module.Classes[opaqueOwnerKey] = new MirClassDef(opaqueOwnerKey, false, null, Array.Empty<MirFieldDef>());
             }
             if (!module.Structs.ContainsKey(moveOnlyKey))
             {
@@ -1386,7 +1388,7 @@ internal static class VibraniumSymbolHelpers
                     IsReadOnly: false,
                     IsRefStruct: false,
                     IsDisposable: false,
-                    Fields: new[] { new MirFieldDef("_", new MirType.ClassType("__OpaqueOwner", false), false) });
+                    Fields: new[] { new MirFieldDef("_", new MirType.ClassType(opaqueOwnerKey, false), false) });
             }
             return new MirType.StructType(moveOnlyKey, false);
         }

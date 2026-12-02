@@ -295,9 +295,9 @@ public static class VibraniumFrontend
                 span));
         }
 
-        void EnqueueMethod(IMethodSymbol m) => RegisterMethod(m, module, enqueueBody: true);
+        void EnqueueMethod(IMethodSymbol m) => RegisterMethod(m, module, enqueueBody: true, enqueueSignatureType: EnqueueType);
 
-        void RegisterMethod(IMethodSymbol m, MirModule target, bool enqueueBody, Action<INamedTypeSymbol>? enqueueSignatureType = null)
+        void RegisterMethod(IMethodSymbol m, MirModule target, bool enqueueBody, Action<INamedTypeSymbol> enqueueSignatureType)
         {
             if (declarationCuts.Rejects(m) || m.ContainingType is not null && declarationCuts.Rejects(m.ContainingType)) return;
             bool inCurrentAsm = SymbolEqualityComparer.Default.Equals(m.ContainingAssembly, compilation.Assembly);
@@ -320,7 +320,7 @@ public static class VibraniumFrontend
                 string sysKey = VibraniumSymbolHelpers.GetMethodKey(m);
                 if (!target.Signatures.ContainsKey(sysKey))
                 {
-                    target.Signatures[sysKey] = BuildSignature(m, target, diagnostics, nativeSym, isInternalHelper: true, enqueueType: enqueueSignatureType);
+                    target.Signatures[sysKey] = BuildSignature(m, target, diagnostics, enqueueSignatureType, nativeSym, isInternalHelper: true);
                 }
                 return;
             }
@@ -349,7 +349,7 @@ public static class VibraniumFrontend
             string key = VibraniumSymbolHelpers.GetMethodKey(m);
             if (!target.Signatures.ContainsKey(key))
             {
-                target.Signatures[key] = BuildSignature(m, target, diagnostics, isInternalHelper: isStdHelper, enqueueType: enqueueSignatureType);
+                target.Signatures[key] = BuildSignature(m, target, diagnostics, enqueueSignatureType, isInternalHelper: isStdHelper);
             }
 
             // Definition-site analysis and metadata-only Vibranium.Std references need signatures but not bodies.
@@ -389,7 +389,7 @@ public static class VibraniumFrontend
             var localTypeMap = BuildLocalFunctionTypeMap(m, outerTypeMap);
             if (!module.Signatures.ContainsKey(key))
             {
-                module.Signatures[key] = BuildSignature(m, module, diagnostics, keyOverride: key, typeMap: localTypeMap);
+                module.Signatures[key] = BuildSignature(m, module, diagnostics, EnqueueType, keyOverride: key, typeMap: localTypeMap);
             }
 
             loweredMethodKeys.Add(key);
@@ -740,7 +740,7 @@ public static class VibraniumFrontend
         string key = localInstance?.Key ?? VibraniumSymbolHelpers.GetMethodKey(method);
         if (!module.Signatures.TryGetValue(key, out var signature))
         {
-            signature = BuildSignature(method, module, diagnostics, keyOverride: localInstance?.Key, typeMap: localInstance?.TypeMap, enqueueType: enqueueType);
+            signature = BuildSignature(method, module, diagnostics, enqueueType, keyOverride: localInstance?.Key, typeMap: localInstance?.TypeMap);
             module.Signatures[key] = signature;
         }
 
@@ -859,11 +859,11 @@ public static class VibraniumFrontend
         IMethodSymbol method,
         MirModule module,
         List<VibraniumDiagnostic> diagnostics,
+        Action<INamedTypeSymbol> enqueueType,
         string? nativeSymbol = null,
         bool isInternalHelper = false,
         string? keyOverride = null,
-        ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>? typeMap = null,
-        Action<INamedTypeSymbol>? enqueueType = null)
+        ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>? typeMap = null)
     {
         // RC-4: a local function instance is typed under its closed context. Without a map this is the identity, so every
         // other caller is unchanged.
@@ -871,8 +871,9 @@ public static class VibraniumFrontend
         MirType MapSignatureType(ITypeSymbol type)
         {
             type = Subst(type);
-            if (enqueueType is not null) EnqueueTypeAndArguments(type, enqueueType);
-            return VibraniumSymbolHelpers.MapType(type, module);
+            var layout = VibraniumSymbolHelpers.MapType(type, module);
+            if (type is INamedTypeSymbol named) EnqueueStorageLayout(named, layout, enqueueType);
+            return layout;
         }
 
         string key = keyOverride ?? VibraniumSymbolHelpers.GetMethodKey(method);
@@ -966,15 +967,15 @@ public static class VibraniumFrontend
         }
     }
 
-    private static void EnqueueFieldLayout(INamedTypeSymbol type, MirType layout, Action<INamedTypeSymbol> enqueueType)
+    private static void EnqueueStorageLayout(INamedTypeSymbol type, MirType layout, Action<INamedTypeSymbol> enqueueType)
     {
-        // Preserve direct field requests. Only follow payloads stored inline; Vec, spans, optional borrows,
-        // and nested class payloads have layout and Copy rules independent of their referents.
-        enqueueType(type);
+        // Only follow payloads stored inline. Vec, spans, optional borrows, and nested class payloads
+        // have storage and Copy rules independent of their referents.
+        if (layout is MirType.StructType or MirType.ClassType) enqueueType(type);
         void EnqueueInlinePayload(int index, MirType payload)
         {
             if (type.TypeArguments[index] is INamedTypeSymbol argument && argument.TypeKind != TypeKind.Class)
-                EnqueueFieldLayout(argument, payload, enqueueType);
+                EnqueueStorageLayout(argument, payload, enqueueType);
         }
 
         switch (layout)
@@ -1009,7 +1010,7 @@ public static class VibraniumFrontend
             foreach (var f in VibraniumSymbolHelpers.GetInstanceFields(typeSym, compilation))
             {
                 var fieldType = VibraniumSymbolHelpers.MapType(f.Type, module);
-                if (f.Type is INamedTypeSymbol named) EnqueueFieldLayout(named, fieldType, enqueueType);
+                if (f.Type is INamedTypeSymbol named) EnqueueStorageLayout(named, fieldType, enqueueType);
                 fields.Add(new MirFieldDef(f.Name, fieldType, f.IsReadOnly));
             }
 

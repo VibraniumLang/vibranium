@@ -585,10 +585,9 @@ internal sealed partial class CfgMirLowerer(
         }
 
         var ownerMirType = MapMirType(ownerType);
-        string typeKey = VibraniumSymbolHelpers.GetTypeKey(ownerType);
         MirRvalue allocRv = ownerType.TypeKind == TypeKind.Class
-            ? new MirRvalue.AllocClass(typeKey, fieldOperands)
-            : new MirRvalue.ConstructStruct(typeKey, fieldOperands);
+            ? new MirRvalue.AllocClass(VibraniumSymbolHelpers.GetTypeKey(ownerType), fieldOperands)
+            : new MirRvalue.ConstructStruct(VibraniumSymbolHelpers.GetStructLayoutKey(ownerType), fieldOperands);
 
         int resLocal = CreateTempLocal(ownerMirType, span);
         _currentStmts.Add(new MirStatement.Assign(MirPlace.Local(resLocal), allocRv, span));

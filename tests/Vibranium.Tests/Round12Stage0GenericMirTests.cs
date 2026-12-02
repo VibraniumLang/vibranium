@@ -787,6 +787,54 @@ public sealed class Round12Stage0GenericMirTests
             }
             """, "0\n", includeSelf: false);
 
+    // The vector field never supplies Tag<int>'s layout; each row isolates one storage use.
+    private const string TAG_VECTOR_FIELD = """
+
+        public struct Tag<T> { public int Bits; }
+        public struct Table { public Vec<Tag<int>> Items; }
+        """;
+
+    [Theory]
+    [InlineData("by_value_parameter", """
+        public static class H { public static void Ignore(Tag<int> value) { } }
+        """, null)]
+    [InlineData("specialized_local_parameter", """
+        H.Run(1);
+        public static class H {
+            public static void Run<T>(T value) where T : unmanaged {
+                static void Ignore(Tag<T> value) { }
+            }
+        }
+        """, "CS8321")]
+    [InlineData("unassigned_local", """
+        public static class H { public static void Ignore() { Tag<int> value; } }
+        """, "CS0168")]
+    [InlineData("default_value", """
+        public static class H { public static void Ignore() { _ = default(Tag<int>); } }
+        """, null)]
+    public Task NativeStorage_RegistersLayoutWithoutVectorElementWalk(string shape, string body, string? warning)
+    {
+        _ = shape;
+        return Round11AuditAssertions.AssertDifferential("WriteLine(0);\n" + body + TAG_VECTOR_FIELD,
+            "0\n", expectedWarning: warning, includeSelf: false);
+    }
+
+    [Fact]
+    public Task UnusedOpenVectorSignature_DoesNotDemandElementLayout() =>
+        Round11AuditAssertions.AssertDifferential("""
+            WriteLine(0);
+            public struct Tag<T> { public int Bits; }
+            public static class H {
+                public static int Ignore<T>(in Vec<
+                    Tag<Tag<Tag<Tag<
+                    Tag<Tag<Tag<Tag<
+                    Tag<Tag<Tag<Tag<
+                    Tag<Tag<Tag<Tag<
+                    Tag<T>
+                    >>>> >>>> >>>> >>>> > unused) where T : unmanaged => 0;
+            }
+            """, "0\n", includeSelf: false);
+
     [Fact]
     public void UnconstructedRecursiveNestedGenericField_TerminatesWithSubsetCut()
     {
@@ -870,8 +918,42 @@ public sealed class Round12Stage0GenericMirTests
             public static Bag<T> Bad<T>(in Bag<T> x) where T : unmanaged => x;
         }
         """)]
+    [InlineData("open_affine_field", """
+        WriteLine(0);
+        public struct __MoveTypeParam_T { public int Bits; }
+        public struct Box<T> { public T Value; }
+        static class H {
+            public static Box<T> Bad<T>(in Box<T> x) => x;
+        }
+        """)]
     public Task DefinitionSite_RejectsMoveFromBorrowedAggregate(string shape, string source) =>
         Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB005");
+
+    [Theory]
+    [InlineData("open_int_field", """
+        WriteLine(0);
+        public struct Box<T> { public int Value; }
+        static class H {
+            public static Box<T> Dup<T>(in Box<T> x) => x;
+        }
+        """)]
+    [InlineData("open_unmanaged_field", """
+        WriteLine(0);
+        public struct Box<T> where T : unmanaged { public T Value; }
+        static class H {
+            public static Box<T> Dup<T>(in Box<T> x) where T : unmanaged => x;
+        }
+        """)]
+    [InlineData("unmanaged_placeholder_collision", """
+        WriteLine(0);
+        public struct __UnmanagedTypeParam_T { public Vec<int> Items; }
+        public struct Box<U> { public U Value; }
+        static class H {
+            public static Box<T> Dup<T>(in Box<T> x) where T : unmanaged => x;
+        }
+        """)]
+    public Task DefinitionSite_AcceptsCopyFromBorrowedAggregate(string shape, string source) =>
+        Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, string.Empty);
 
     private const string UNUSED_LOCAL_CALLS_CLOSED_CALLEE = """
         WriteLine(0);
