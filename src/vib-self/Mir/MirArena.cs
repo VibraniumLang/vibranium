@@ -104,6 +104,40 @@ public static class MirBorrowProjections
         intrinsic == MirIntrinsic.SpanToReadOnly;
 }
 
+// The place a reference carrier's first BindRef binds (reservation and guard carriers have exactly one), or -1.
+public static class MirBindRefs
+{
+    public static int BoundPlace(int carrier, in MirFunc fn, in MirModuleArena mir, out int flags)
+    {
+        for (int b = 0; b < fn.BlockCount; b++)
+        {
+            MirBlock blk = mir.Blocks[fn.BlockStart + b];
+            for (int k = 0; k < blk.InstCount; k++)
+            {
+                MirInst inst = mir.Insts[blk.InstStart + k];
+                if (inst.Op == MirOp.BindRef && inst.A == carrier)
+                {
+                    flags = inst.Flags;
+                    return inst.B;
+                }
+            }
+        }
+        flags = 0;
+        return -1;
+    }
+
+    // N131: an `out` argument reserved before later arguments (`*t`, t an IsOutReservation temp) whose reserved
+    // place is a whole local; the init pass and the emitter write that local exactly like a lone `out` argument.
+    public static int OutReservedWholePlace(int placeId, in MirFunc fn, in MirModuleArena mir)
+    {
+        MirPlace place = mir.Places[placeId];
+        if (place.ProjCount != 1 || mir.Projs[place.ProjStart].Kind != MirProjKinds.Deref ||
+            (mir.Locals[fn.LocalStart + place.LocalId].Flags & MirLocalFlags.IsOutReservation) == 0) return -1;
+        int reserved = BoundPlace(place.LocalId, in fn, in mir, out _);
+        return reserved >= 0 && mir.Places[reserved].ProjCount == 0 ? reserved : -1;
+    }
+}
+
 public static class MirLocalFlags
 {
     public const int IsParam = 1 << 0;

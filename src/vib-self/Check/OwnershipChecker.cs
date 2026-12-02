@@ -483,7 +483,8 @@ public static class OwnershipChecker
                         else if (ca.Mode == PassMode.Out)
                         {
                             CheckIndexOpsInPlace(ca.OperandOrPlaceId, emitDiags, in fn, in ta, in mir, in slots, in snapshots, in curInit, ref diags);
-                            ApplyWritePlace(ca.OperandOrPlaceId, argTok, emitDiags, in fn, in ta, in mir, in isLinearOwned, in slots, in snapshots, ref curInit, ref curLin, ref diags);
+                            int outWrite = MirBindRefs.OutReservedWholePlace(ca.OperandOrPlaceId, in fn, in mir);
+                            ApplyWritePlace(outWrite >= 0 ? outWrite : ca.OperandOrPlaceId, argTok, emitDiags, in fn, in ta, in mir, in isLinearOwned, in slots, in snapshots, ref curInit, ref curLin, ref diags);
                         }
                     }
                     if (inst.RefDestLocalId >= 0)
@@ -3666,18 +3667,10 @@ public static class OwnershipChecker
     private static bool IsWholeLocalGuardWindow(int carrier, int localId, in MirFunc fn, in MirModuleArena mir)
     {
         if ((mir.Locals[fn.LocalStart + carrier].Flags & MirLocalFlags.IsSwitchGuardBorrow) == 0) return false;
-        for (int b = 0; b < fn.BlockCount; b++)
-        {
-            MirBlock blk = mir.Blocks[fn.BlockStart + b];
-            for (int k = 0; k < blk.InstCount; k++)
-            {
-                MirInst inst = mir.Insts[blk.InstStart + k];
-                if (inst.Op != MirOp.BindRef || inst.A != carrier) continue;
-                MirPlace place = mir.Places[inst.B];
-                return (inst.Flags & 4) == 0 && place.LocalId == localId && place.ProjCount == 0;
-            }
-        }
-        return false;
+        int placeId = MirBindRefs.BoundPlace(carrier, in fn, in mir, out int flags);
+        if (placeId < 0) return false;
+        MirPlace place = mir.Places[placeId];
+        return (flags & 4) == 0 && place.LocalId == localId && place.ProjCount == 0;
     }
 
     private static bool HasAnyCarrierLoan(int lid, in Vec<CarrierLoan> curLoans)
