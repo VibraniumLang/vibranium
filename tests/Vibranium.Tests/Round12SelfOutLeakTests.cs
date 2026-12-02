@@ -8,7 +8,8 @@ using Xunit;
 namespace Vibranium.Tests;
 
 // N131/N138/N139: reuse the Stage-0 tables for vib-self. Accepted rows run natively with ASan/LSan at -O0 and -O3;
-// rejected rows compare exact distinct diagnostic ID sets, allowing only the four N130 cursor-rebinding exceptions.
+// rejected rows compare exact distinct diagnostic ID sets, allowing only the four N130 cursor-rebinding exceptions
+// and two pre-existing vib-self subset cuts that stop at VIB000 before ownership checking.
 internal static class SelfOutLeakParity
 {
     internal static readonly (string Shape, string Ids)[] Overrides =
@@ -17,6 +18,8 @@ internal static class SelfOutLeakParity
         ("a25-cur-assign-call", "VIB004"),     // N130: rebind the cursor from a call.
         ("a53-rvcur-assign-new", "VIB004"),    // N130: rebind the rvalue cursor to a new value.
         ("q1k-assign-re-out-other", "VIB004"), // N130: rebind the cursor from a call with a disjoint out.
+        ("lin01-linear-out-param", "VIB000"),  // Pre-existing vib-self subset cut; Stage-0 also reports VIB006.
+        ("p68-later-interp-string", "VIB000"), // Pre-existing vib-self subset cut; Stage-0 also reports VIB004.
     ];
 
     private static string? Override(string shape)
@@ -153,13 +156,23 @@ public sealed class Round12SelfN139N138RejectTests
     [Fact]
     public void SelfOverridesAreExact()
     {
-        Assert.Equal(["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new", "q1k-assign-re-out-other"],
+        string[] n130 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new", "q1k-assign-re-out-other"];
+        string[] cuts = ["lin01-linear-out-param", "p68-later-interp-string"];
+        Assert.Equal(n130.Concat(cuts).Order(StringComparer.Ordinal).ToArray(),
             SelfOutLeakParity.Overrides.Select(row => row.Shape).Order(StringComparer.Ordinal).ToArray());
         var stage0Accepted = Round12N139N138Tests.CursorBindingControlRows().Select(row => (string)row[0]).ToHashSet(StringComparer.Ordinal);
         foreach ((string shape, string ids) in SelfOutLeakParity.Overrides)
         {
-            Assert.Contains(shape, stage0Accepted); // Stage-0's expected set is empty for these rows.
-            Assert.Equal("VIB004", ids);
+            if (n130.Contains(shape))
+            {
+                Assert.Contains(shape, stage0Accepted); // Stage-0's expected set is empty for these rows.
+                Assert.Equal("VIB004", ids);
+            }
+            else
+            {
+                Assert.DoesNotContain(shape, stage0Accepted);
+                Assert.Equal("VIB000", ids);
+            }
         }
     }
 }
