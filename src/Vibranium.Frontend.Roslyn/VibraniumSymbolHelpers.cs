@@ -1047,7 +1047,11 @@ internal static class VibraniumSymbolHelpers
     // be mistaken for named types even in the global namespace; declaration suffixes also spell out global::.
     public static string GetTypeKey(ITypeSymbol type) => FormatTypeKey(type, TypeKeyFormat);
 
-    private static string FormatTypeKey(ITypeSymbol type, SymbolDisplayFormat format)
+    // Open field shapes use different MIR placeholders for unmanaged and move-only parameters.
+    // Unrelated generic definitions can have the same parameter ordinals but different constraints.
+    internal static string GetStructLayoutKey(INamedTypeSymbol type) => FormatTypeKey(type, TypeKeyFormat, includeCopyConstraint: true);
+
+    private static string FormatTypeKey(ITypeSymbol type, SymbolDisplayFormat format, bool includeCopyConstraint = false)
     {
         var key = new StringBuilder();
         foreach (var part in type.ToDisplayParts(format))
@@ -1067,6 +1071,7 @@ internal static class VibraniumSymbolHelpers
                 key.Append(isMethod ? "!!" : "!")
                     .Append(level.ToString(CultureInfo.InvariantCulture)).Append(':')
                     .Append(parameter.Ordinal.ToString(CultureInfo.InvariantCulture));
+                if (includeCopyConstraint) key.Append(parameter.HasUnmanagedTypeConstraint ? 'u' : 'm');
             }
             else
             {
@@ -1096,33 +1101,67 @@ internal static class VibraniumSymbolHelpers
         string owner;
         if (method.MethodKind == MethodKind.LocalFunction && method.ContainingSymbol is IMethodSymbol parentMethod)
         {
-            var loc = method.Locations.FirstOrDefault(l => l.IsInSource);
-            string posSuffix = loc is not null ? $"@{loc.SourceSpan.Start}" : string.Empty;
-            owner = GetMethodKey(parentMethod) + posSuffix;
+            owner = GetMethodKey(parentMethod) + GetLocalFunctionPositionSuffix(method);
         }
         else
         {
             owner = method.ContainingType is not null ? GetTypeKey(method.ContainingType) : "<global>";
         }
 
+        return owner + "." + GetMethodKeyTail(method, null);
+    }
+
+    // "@<offset>" of a local function's declaration: a source offset, independent of the file path.
+    private static string GetLocalFunctionPositionSuffix(IMethodSymbol localFunction)
+    {
+        var loc = localFunction.Locations.FirstOrDefault(l => l.IsInSource);
+        return loc is not null ? $"@{loc.SourceSpan.Start}" : string.Empty;
+    }
+
+    // "name<type arguments>(parameters)". With `substitute`, every type argument and parameter type is rewritten first; a
+    // local function's parameters can mention the type parameters of its enclosing scope, which only the caller's closed
+    // substitution knows.
+    private static string GetMethodKeyTail(IMethodSymbol method, Func<ITypeSymbol, ITypeSymbol>? substitute)
+    {
         string name = method.MethodKind == MethodKind.Constructor ? ".ctor" : method.Name;
 
         string typeArgs = string.Empty;
         if (method.TypeArguments.Length > 0)
         {
-            typeArgs = "<" + string.Join(", ", method.TypeArguments.Select(GetTypeKey)) + ">";
+            typeArgs = "<" + string.Join(", ", method.TypeArguments.Select(t => GetTypeKey(substitute is null ? t : substitute(t)))) + ">";
         }
 
         var paramParts = new List<string>(method.Parameters.Length);
         foreach (var p in method.Parameters)
         {
-            paramParts.Add(GetParameterKey(p));
+            paramParts.Add(FormatParameterKey(p, substitute is null ? p.Type : substitute(p.Type)));
         }
 
-        return $"{owner}.{name}{typeArgs}({string.Join(", ", paramParts)})";
+        return $"{name}{typeArgs}({string.Join(", ", paramParts)})";
     }
 
-    private static string GetParameterKey(IParameterSymbol p) => FormatParameterKey(p, p.Type);
+    // The MIR key of a local function inside the closed generic context `typeMap` (RC-4). The key is the CLOSED parent chain
+    // followed by the local function's own closed tail, so one local function gets one instance per closed parent:
+    // "C<int>.Run()@N.L()", "H.Call<long>(long)@N.L<long>(long)", "H.Run<int>(int)@M.M<int>(int, int)@N.N<int>(int)".
+    // In a context without type parameters in scope every substitution is the identity and the result is exactly GetMethodKey.
+    internal static string GetLocalFunctionInstanceKey(IMethodSymbol localFunction, ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> typeMap)
+    {
+        string owner;
+        if (localFunction.ContainingSymbol is IMethodSymbol parent)
+        {
+            var closedParent = GenericSubstitution.SubstituteMethod(parent, typeMap);
+            string parentKey = parent.MethodKind == MethodKind.LocalFunction
+                ? GetLocalFunctionInstanceKey(closedParent, typeMap)
+                : GetMethodKey(closedParent);
+            owner = parentKey + GetLocalFunctionPositionSuffix(localFunction);
+        }
+        else
+        {
+            owner = localFunction.ContainingType is not null ? GetTypeKey(localFunction.ContainingType) : "<global>";
+        }
+
+        return owner + "." + GetMethodKeyTail(localFunction, t => GenericSubstitution.SubstituteType(t, typeMap)!);
+    }
 
     private static string FormatParameterKey(IParameterSymbol p, ITypeSymbol type, bool declaration = false)
     {
@@ -1320,9 +1359,10 @@ internal static class VibraniumSymbolHelpers
 
         if (type is ITypeParameterSymbol tp)
         {
+            // '!' keeps these analysis-only layouts disjoint from all source type names.
             if (tp.HasUnmanagedTypeConstraint)
             {
-                string unmanagedKey = $"__UnmanagedTypeParam_{tp.Name}";
+                string unmanagedKey = $"!UnmanagedTypeParam:{tp.Name}";
                 if (!module.Structs.ContainsKey(unmanagedKey))
                 {
                     module.Structs[unmanagedKey] = new MirStructDef(
@@ -1335,10 +1375,11 @@ internal static class VibraniumSymbolHelpers
                 return new MirType.StructType(unmanagedKey, false);
             }
 
-            string moveOnlyKey = $"__MoveTypeParam_{tp.Name}";
-            if (!module.Classes.ContainsKey("__OpaqueOwner"))
+            string moveOnlyKey = $"!MoveTypeParam:{tp.Name}";
+            const string opaqueOwnerKey = "!OpaqueOwner";
+            if (!module.Classes.ContainsKey(opaqueOwnerKey))
             {
-                module.Classes["__OpaqueOwner"] = new MirClassDef("__OpaqueOwner", false, null, Array.Empty<MirFieldDef>());
+                module.Classes[opaqueOwnerKey] = new MirClassDef(opaqueOwnerKey, false, null, Array.Empty<MirFieldDef>());
             }
             if (!module.Structs.ContainsKey(moveOnlyKey))
             {
@@ -1347,7 +1388,7 @@ internal static class VibraniumSymbolHelpers
                     IsReadOnly: false,
                     IsRefStruct: false,
                     IsDisposable: false,
-                    Fields: new[] { new MirFieldDef("_", new MirType.ClassType("__OpaqueOwner", false), false) });
+                    Fields: new[] { new MirFieldDef("_", new MirType.ClassType(opaqueOwnerKey, false), false) });
             }
             return new MirType.StructType(moveOnlyKey, false);
         }
@@ -1425,7 +1466,7 @@ internal static class VibraniumSymbolHelpers
                     onUnsupported?.Invoke(type);
                     return MirType.Int32;
                 }
-                return new MirType.StructType(GetTypeKey(named), named.IsRefLikeType);
+                return new MirType.StructType(GetStructLayoutKey(named), named.IsRefLikeType);
             }
         }
 
