@@ -483,9 +483,15 @@ public static class OwnershipChecker
                         else if (ca.Mode == PassMode.Out)
                         {
                             CheckIndexOpsInPlace(ca.OperandOrPlaceId, emitDiags, in fn, in ta, in mir, in slots, in snapshots, in curInit, ref diags);
-                            int outWrite = MirBindRefs.OutReservedWholePlace(ca.OperandOrPlaceId, in fn, in mir);
-                            ApplyWritePlace(outWrite >= 0 ? outWrite : ca.OperandOrPlaceId, argTok, emitDiags, in fn, in ta, in mir, in isLinearOwned, in slots, in snapshots, ref curInit, ref curLin, ref diags);
                         }
+                    }
+                    // An out write is visible only after all arguments have been evaluated.
+                    for (int a = 0; a < inst.C; a++)
+                    {
+                        MirCallArg ca = mir.CallArgs[inst.B + a];
+                        if (ca.Mode != PassMode.Out) continue;
+                        int outWrite = MirBindRefs.OutReservedWholePlace(ca.OperandOrPlaceId, in fn, in mir);
+                        ApplyWritePlace(outWrite >= 0 ? outWrite : ca.OperandOrPlaceId, ta.Tokens[ca.TokIdx], emitDiags, in fn, in ta, in mir, in isLinearOwned, in slots, in snapshots, ref curInit, ref curLin, ref diags);
                     }
                     if (inst.RefDestLocalId >= 0)
                     {

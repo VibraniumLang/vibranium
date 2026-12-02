@@ -64,7 +64,21 @@ public sealed class Round12SelfOutLeakFixedTests
 
 public sealed class Round12SelfOutLeakControlTests
 {
-    public static IEnumerable<object[]> Rows() => SelfOutLeakParity.Accepted(Round12OutLeakTests.BoundaryAndControlPositiveRows());
+    public static IEnumerable<object[]> Rows()
+    {
+        foreach (object[] row in SelfOutLeakParity.Accepted(Round12OutLeakTests.BoundaryAndControlPositiveRows()))
+            yield return row;
+        yield return ["moved-out-then-move-disjoint", """
+            var y = new Box(1);
+            Consume(y);
+            var other = new Box(2);
+            WriteLine(FMove(out y, other));
+            WriteLine(y.V);
+            static void Consume(Box b) { }
+            static int FMove(out Box dst, Box old) { dst = new Box(7); return old.V; }
+            sealed class Box(int v) { public int V = v; }
+            """, "2\n7\n", 0, ""];
+    }
 
     [Theory]
     [MemberData(nameof(Rows))]
@@ -74,7 +88,20 @@ public sealed class Round12SelfOutLeakControlTests
 
 public sealed class Round12SelfOutLeakRejectTests
 {
-    public static IEnumerable<object[]> Rows() => SelfOutLeakParity.Ids(Round12OutLeakTests.RejectRows(), []);
+    public static IEnumerable<object[]> Rows()
+    {
+        foreach (object[] row in SelfOutLeakParity.Ids(Round12OutLeakTests.RejectRows(), []))
+            yield return row;
+        // Stage-0 reports both the use of the moved value and the out reservation conflict.
+        yield return ["moved-out-then-move-same-local", """
+            var y = new Box(1);
+            Consume(y);
+            WriteLine(FMove(out y, y));
+            static void Consume(Box b) { }
+            static int FMove(out Box dst, Box old) { dst = new Box(7); return old.V; }
+            sealed class Box(int v) { public int V = v; }
+            """, "VIB001,VIB003"];
+    }
 
     [Theory]
     [MemberData(nameof(Rows))]
