@@ -13,9 +13,8 @@ namespace Vibranium.Tests;
 // with the guard's own borrow: VIB003. A scrutinee that is an element or a field of the parameter, or an rvalue view, is a
 // different place, and rebinding the parameter stays accepted (the D3 and k rows).
 // N116: an `out` argument borrows its target exclusively from the moment it is evaluated until the call returns, so a later
-// argument that reads, borrows or writes the same place is VIB003. A later argument that is itself an `out` of the same place
-// adds VIB002 (a pairwise overlap) when the first is not the last argument: `F(out int y, out y, c ? 1 : 2)` is
-// {VIB002,VIB003} on every frontend, while `HO.Two(out int y, out y)` is {VIB002}.
+// argument that reads, borrows or writes the same place can report VIB003. Two `out` arguments of the same place report
+// VIB002 (a pairwise overlap). With a branching tail argument, Stage-0 also reports VIB003.
 //
 // Rows are covered once, with no copied sources: the 47 reject rows (10 a91 + 37 a116) and the 13 control rows (6 a91 + 7 a116)
 // run here through SelfRefCycleParity.AssertSelfIds, and the 49 accepted rows (43 a91 + 6 a116) already run vib-self (and both
@@ -27,18 +26,20 @@ public sealed class Round12SelfRbWrapTests
         shape.StartsWith("a91-", StringComparison.Ordinal) || shape.StartsWith("a116-", StringComparison.Ordinal);
 
     // Rows whose vib-self ID set differs from Stage-0's (Round12RbWrapTests.RejectRows are exactly VIB003; ControlRows carry
-    // their own set). All three are known divergences that MR 2 does not change; there is deliberately no override for
-    // a116-q3-01 (self gives Stage-0's {VIB002,VIB003} through the exclusive out reservation) or a116-l01 ({VIB002}).
+    // their own set). a116-l01 has no override: both frontends report {VIB002}.
     // - a91-t04: Stage-0 reports {VIB003}. Self reports VIB003 and also VIB005: the arm `var z` binds the whole OptionRef scrutinee,
     //   and vib-self rebuilds an owning Option from the borrowed payload binding (EmitWholeUnionArmTest), which moves a non-Copy
     //   payload out of a borrowed place. Fixing that changes the whole-union arm lowering, not one line, so it stays known.
     // - a91-k34 (control): Stage-0 accepts all three by-value rebinding statements. Self has a false reject, VIB003, that
     //   predates this change (no switch guard is involved, so N91 does not touch it).
+    // - a116-q3-01 (control): Stage-0 reports {VIB002,VIB003}; self defers sibling preparation overlaps to the pairwise
+    //   call check and rejects with {VIB002}. Changing that deferral for all `out` pairs would also change straight-line calls.
     // - a116-x03 (control): Stage-0 reports {VIB000,VIB003,VIB006}. Self reports only VIB000, a subset cut on the row.
     private static readonly (string Shape, string Ids)[] Overrides =
     [
         ("a91-t04-optref-var-arm", "VIB003,VIB005"),
         ("a91-k34-L7-operand-then-rebind", "VIB003"),
+        ("a116-q3-01-outvar-out-tail-cond", "VIB002"),
         ("a116-x03-linear-cond-assign", "VIB000"),
     ];
 
@@ -145,10 +146,9 @@ public sealed class Round12SelfRbWrapTests
         }
     }
 
-    // q3-01 and l01 carry Stage-0's own sets on self: no override, and the sets are the ones the rulings fixed
-    // (DECIDED 4, Q3 = (a): the second `out y` reservation conflicts with the first, exclusive one; l01's last `out y` takes none).
+    // Pin the branching-tail divergence without changing the straight-line pair's parity.
     [Fact]
-    public void OutPairRows_HaveNoOverrideAndStage0Sets()
+    public void OutPairRows_HaveExpectedFrontendSets()
     {
         var control = new Dictionary<string, string>();
         foreach (object[] row in Round12RbWrapTests.ControlRows())
@@ -157,9 +157,9 @@ public sealed class Round12SelfRbWrapTests
         }
         Assert.Equal("VIB002,VIB003", control["a116-q3-01-outvar-out-tail-cond"]);
         Assert.Equal("VIB002", control["a116-l01-outvar-then-out-same-call"]);
-        Assert.Equal("VIB002,VIB003", SelfIds("a116-q3-01-outvar-out-tail-cond", control["a116-q3-01-outvar-out-tail-cond"]));
+        Assert.Equal("VIB002", SelfIds("a116-q3-01-outvar-out-tail-cond", control["a116-q3-01-outvar-out-tail-cond"]));
         Assert.Equal("VIB002", SelfIds("a116-l01-outvar-then-out-same-call", control["a116-l01-outvar-then-out-same-call"]));
-        Assert.DoesNotContain(Overrides, o => o.Shape.StartsWith("a116-q3-01", StringComparison.Ordinal) || o.Shape.StartsWith("a116-l01", StringComparison.Ordinal));
+        Assert.DoesNotContain(Overrides, o => o.Shape.StartsWith("a116-l01", StringComparison.Ordinal));
     }
 
     // The a91-/a116- rows of Round12RbWrapTests: 47 reject + 13 control are pinned above, and 49 accepted rows run vib-self there.

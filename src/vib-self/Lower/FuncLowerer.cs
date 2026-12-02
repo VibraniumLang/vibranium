@@ -362,10 +362,12 @@ public struct FuncLowerCtx
         return lid;
     }
 
-    public int NewTempRef(int targetTypeId, bool isMut, int tokIdx)
+    public int NewTempRef(int targetTypeId, bool isMut, int tokIdx) => NewTempRef(targetTypeId, isMut, tokIdx, 0);
+
+    public int NewTempRef(int targetTypeId, bool isMut, int tokIdx, int flags)
     {
         int rFlags = MirLocalFlags.IsTemp | MirLocalFlags.IsRefLocal | (isMut ? MirLocalFlags.IsRefMut : 0);
-        return AddLocal(-1, targetTypeId, PassMode.ByValue, rFlags, tokIdx);
+        return AddLocal(-1, targetTypeId, PassMode.ByValue, rFlags | flags, tokIdx);
     }
 
     public readonly int FindVar(int nameId, out bool isConst, out int constTypeId, out long constVal)
@@ -9776,10 +9778,10 @@ public static class FuncLowerer
         int tokIdx,
         ref FuncLowerCtx fctx,
         ref MirModuleArena mir,
-        bool isAssignmentTargetSnapshot)
+        bool isOut)
     {
-        int resRefTmp = fctx.NewTempRef(recvTypeId, isMut, tokIdx);
-        int flags = (isMut ? 1 : 0) | (isTwoPhase ? 2 : 0) | (isAssignmentTargetSnapshot ? 4 : 0);
+        int resRefTmp = fctx.NewTempRef(recvTypeId, isMut, tokIdx, isOut ? MirLocalFlags.IsOutReservation : 0);
+        int flags = (isMut ? 1 : 0) | (isTwoPhase ? 2 : 0) | (isOut ? 4 : 0);
         fctx.Emit(new MirInst(MirOp.BindRef, -1, resRefTmp, flags, recvTypeId, resRefTmp, recvPlaceId, 0, 0, tokIdx));
         var deref = new Vec<MirProj>(1);
         deref.Push(new MirProj(MirProjKinds.Deref, 0, recvTypeId, -1, 0));
@@ -13144,7 +13146,7 @@ public static class FuncLowerer
             if (resArg.C == -2 && mir.Places[outPl].ProjCount > 0)
             {
                 // N116: an out target is borrowed exclusively at once (cut 13 rejects this named order before lowering).
-                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: false, resArg.TokIdx, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
+                outPl = ReserveReceiverPlace(outPl, expectedOutT, isMut: true, isTwoPhase: false, resArg.TokIdx, ref fctx, ref mir, isOut: true);
                 callFlagsTwoPhase = true;
             }
             bytesOp = sArgT == TypeIds.Str
@@ -13790,7 +13792,7 @@ public static class FuncLowerer
                 if (hasSubsequentExplicitArgs)
                 {
                     // N116: an out target is borrowed exclusively at once; only a `ref` argument is reserved two-phase.
-                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: false, argTok, ref fctx, ref mir, isAssignmentTargetSnapshot: true);
+                    outPl = ReserveReceiverPlace(outPl, psig.TypeId, isMut: true, isTwoPhase: false, argTok, ref fctx, ref mir, isOut: true);
                     hasTwoPhaseArg = true;
                 }
                 slotArgs[p] = new MirCallArg(PassMode.Out, outPl, argTok);

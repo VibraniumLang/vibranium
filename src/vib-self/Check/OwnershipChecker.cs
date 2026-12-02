@@ -3452,13 +3452,13 @@ public static class OwnershipChecker
             CarrierLoan cl = curLoans[i];
             int liveId = cl.CarrierId;
             if (liveId == excludedCarrier || liveId == tpl.LocalId || liveAfter[liveId] == 0) continue;
-            if ((mir.Locals[fn.LocalStart + liveId].Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
+            MirLocal liveLocal = mir.Locals[fn.LocalStart + liveId];
+            if ((liveLocal.Flags & MirLocalFlags.IsMovedReceiverWindow) != 0) continue;
             if (IgnoreRedundantGuardLoan(ignoreGuardLoan, liveId, in fn, in mir)) continue;
             // Pure preparations of sibling operands activate together (VIB002).
             // An enclosing invocation has a distinct identity and stays active.
             int activation = excludedCarrier >= 0 ? mir.Locals[fn.LocalStart + excludedCarrier].CallActivationId : -1;
-            if (deferCallOperandOverlap && activation >= 0 &&
-                mir.Locals[fn.LocalStart + liveId].CallActivationId == activation) continue;
+            if (deferCallOperandOverlap && activation >= 0 && liveLocal.CallActivationId == activation) continue;
             bool inForceAny = true;
             bool inForceExcl = true;
             if (throughCarrier)
@@ -3486,6 +3486,10 @@ public static class OwnershipChecker
                 if (tl.Kind == LoanKinds.Place && tlInForce &&
                     LoansOverlap(in active, in tl, in mir))
                 {
+                    // Roslyn rejects an unassigned read before borrow checking. On self, source validity
+                    // has already diagnosed the same read; the `out` loan itself must remain exclusive.
+                    if ((liveLocal.Flags & MirLocalFlags.IsOutReservation) != 0 &&
+                        SourceValidityChecker.HasUnassignedRead(tok, in diags)) break;
                     diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Borrow conflicts with an active borrow."u8);
                     return;
                 }
