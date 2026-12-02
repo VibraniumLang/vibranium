@@ -181,7 +181,7 @@ public sealed class Round12SelfRbWrapTests
             Vec<Some<P>> v = [Some<P>(new P(1))];
             var t = Some(0);
             WriteLine(v[Idx(t.Value)].Value.Plus(Set(ref v)));
-            static int Idx(in int _) => 0;
+            static int Idx(in int i) => 0;
             static int Set(ref Vec<Some<P>> v) { v[0] = Some<P>(new P(40)); return 5; }
             public struct P(int x) { public int X = x; public readonly int Plus(int d) => X + d; }
             """, "VIB003"];
