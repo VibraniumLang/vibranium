@@ -1299,6 +1299,7 @@ public static class OwnershipChecker
                 for (int a = 0; a < inst.C; a++)
                 {
                     MirCallArg ca = mir.CallArgs[inst.B + a];
+                    if (ca.Hold >= 0) live[ca.Hold] = 1;
                     if (ca.Mode == PassMode.ByValue)
                     {
                         MarkOperandRead(ca.OperandOrPlaceId, in mir, ref live);
@@ -2261,11 +2262,17 @@ public static class OwnershipChecker
 
         for (int a = 0; a < inst.C; a++)
         {
+            MirCallArg ca = mir.CallArgs[inst.B + a];
             for (int i = 0; i < fn.LocalCount; i++) remLive[i] = liveAfter[i];
-            for (int j = a + 1; j < inst.C; j++)
+            for (int j = ca.Mode == PassMode.Out ? 0 : a + 1; j < inst.C; j++)
             {
                 MirCallArg later = mir.CallArgs[inst.B + j];
-                if (later.Mode == PassMode.ByValue || ((later.Mode == PassMode.ThisShared || later.Mode == PassMode.ThisMut) && IsClassOwnerFunc(inst.A, in mir)))
+                // N90 (D1-W): an out write sees no later reads, only the moved wrappers this call holds.
+                if (ca.Mode == PassMode.Out)
+                {
+                    if (IsMovedHold(later.Hold, in fn, in mir)) remLive[later.Hold] = 1;
+                }
+                else if (later.Mode == PassMode.ByValue || ((later.Mode == PassMode.ThisShared || later.Mode == PassMode.ThisMut) && IsClassOwnerFunc(inst.A, in mir)))
                 {
                     MarkOperandRead(later.OperandOrPlaceId, in mir, ref remLive);
                 }
@@ -2275,7 +2282,6 @@ public static class OwnershipChecker
                 }
             }
 
-            MirCallArg ca = mir.CallArgs[inst.B + a];
             // N116: an `out` target is borrowed exclusively until the call, so a later by-value argument that reads it conflicts.
             if (ca.Mode == PassMode.ByValue)
             {
@@ -2308,6 +2314,16 @@ public static class OwnershipChecker
                 }
                 else
                 {
+                    // N90: a consuming operand must see Copy-wrapper holds from the whole call,
+                    // even when it is consumed here rather than by a preceding snapshot assignment.
+                    if (cop.Kind == MirOpKinds.CopyOrMove && !types.IsCopy(cop.TypeId, in ast))
+                    {
+                        for (int j = 0; j < inst.C; j++)
+                        {
+                            int hold = mir.CallArgs[inst.B + j].Hold;
+                            if (hold >= 0 && !IsMovedHold(hold, in fn, in mir)) remLive[hold] = 1;
+                        }
+                    }
                     CheckAndRecordCallActivationMove(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags,
                         in fn, in ast, in ta, in names, in types, in mir, in curLoans, in activationLive, ref rejectedMoves, ref diags);
                     CheckAndCollectOperandLoansEx(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in remLive, ref thisArgLoans, in names, ref rejectedMoves, ref diags);
@@ -2350,7 +2366,7 @@ public static class OwnershipChecker
                 if (ca.Mode == PassMode.Out)
                 {
                     var emptyOutLoans = new Vec<Loan>();
-                    ApplyBorrowWriteToPlace(ca.OperandOrPlaceId, in emptyOutLoans, argTok, emitDiags, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in liveAfter, ref curLoans, in names, ref rejectedMoves, ref diags);
+                    ApplyBorrowWriteToPlace(ca.OperandOrPlaceId, in emptyOutLoans, argTok, emitDiags, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in remLive, ref curLoans, in names, ref rejectedMoves, ref diags);
                 }
                 else
                 {
@@ -2367,12 +2383,17 @@ public static class OwnershipChecker
                 ComputeLoansForPlaceBorrow(ca.OperandOrPlaceId, argIsExclusive, in curLoans, in mir, ref thisArgLoans);
             }
 
+            // N90: a held Copy wrapper joins this argument's pairwise summary (DECIDED 2: VIB002 against a later direct
+            // ref or out of it); a moved one reaches only the returned borrow (D1-W).
+            bool movedHold = IsMovedHold(ca.Hold, in fn, in mir);
+            if (ca.Hold >= 0 && !movedHold) CopyLoansOfCarrier(ca.Hold, in curLoans, ref thisArgLoans);
             if (thisArgLoans.Count > 0)
             {
                 int lStart = argPool.Count;
                 for (int i = 0; i < thisArgLoans.Count; i++) argPool.Push(thisArgLoans[i]);
                 argSummaries.Push(new ArgBorrowSummary(argIsExclusive ? 1 : 0, lStart, thisArgLoans.Count, ca.TokIdx));
             }
+            if (movedHold) CopyLoansOfCarrier(ca.Hold, in curLoans, ref thisArgLoans);
 
             // Propagate non-scoped argument loans to returned view/ref!
             if (calleeReturnsBorrow)
@@ -2792,6 +2813,9 @@ public static class OwnershipChecker
             diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot take a mutable span through a read-only path."u8);
         }
     }
+
+    private static bool IsMovedHold(int hold, in MirFunc fn, in MirModuleArena mir) =>
+        hold >= 0 && (mir.Locals[fn.LocalStart + hold].Flags & MirLocalFlags.IsMovedReceiverWindow) != 0;
 
     private static void CopyLoansOfCarrier(int carrierId, in Vec<CarrierLoan> curLoans, ref Vec<Loan> outLoans)
     {

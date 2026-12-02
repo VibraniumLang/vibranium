@@ -272,12 +272,23 @@ public readonly struct MirCallArg
     public readonly PassMode Mode;
     public readonly int OperandOrPlaceId;
     public readonly int TokIdx;
+    // N90: an analysis-only window over the wrapper whose payload this argument reads in place, held until the call; -1 none.
+    public readonly int Hold;
 
     public MirCallArg(PassMode mode, int operandOrPlaceId, int tokIdx)
     {
         Mode = mode;
         OperandOrPlaceId = operandOrPlaceId;
         TokIdx = tokIdx;
+        Hold = -1;
+    }
+
+    public MirCallArg(PassMode mode, int operandOrPlaceId, int tokIdx, int hold)
+    {
+        Mode = mode;
+        OperandOrPlaceId = operandOrPlaceId;
+        TokIdx = tokIdx;
+        Hold = hold;
     }
 }
 
