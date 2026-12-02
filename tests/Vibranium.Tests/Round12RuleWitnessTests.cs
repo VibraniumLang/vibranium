@@ -38,7 +38,10 @@ internal static class Round12RuleWitness
         return temp;
     }
 
-    internal static (int Exit, string Out, string Err) Run(string command, byte[]? stdin, params string[] args)
+    internal static (int Exit, string Out, string Err) Run(string command, byte[]? stdin, params string[] args) =>
+        Run(command, stdin, withAsan: false, args);
+
+    private static (int Exit, string Out, string Err) Run(string command, byte[]? stdin, bool withAsan, params string[] args)
     {
         var start = new ProcessStartInfo(command)
         {
@@ -47,6 +50,7 @@ internal static class Round12RuleWitness
             RedirectStandardInput = stdin is not null,
             UseShellExecute = false,
         };
+        if (withAsan) start.Environment["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1";
         foreach (string arg in args) start.ArgumentList.Add(arg);
         using var process = Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEndAsync();
@@ -63,6 +67,34 @@ internal static class Round12RuleWitness
             Assert.Fail($"{command} exceeded 120 seconds.");
         }
         return (process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
+    }
+
+    // vib-self's native leg: verify emitted IR and compare the -O0/-O3 ASan+LSan builds with the managed run.
+    // VIBRANIUM_TEST_STAGE2 adds the independently bootstrapped compiler for the release parity gate.
+    internal static void AssertSelfNative(string path, string temp, (int Exit, string Out, string Err) managed)
+    {
+        string ir = Path.Combine(temp, "self.ll");
+        var lower = Run(Round11AuditAssertions.DotnetExe, null, Round11AuditAssertions.SelfCompiler,
+            "emit-ll", path, "--sysroot", Src, "--asan", "-o", ir);
+        Assert.True(lower.Exit == 0, lower.Out + lower.Err);
+        var verify = Run("opt-18", null, "-passes=verify", "-disable-output", ir);
+        Assert.True(verify.Exit == 0, verify.Err);
+        string native = Path.Combine(temp, "program");
+        foreach (string optimization in new[] { "-O0", "-O3" })
+        {
+            var build = Run("clang-18", null, optimization, ir, "-o", native, "-fsanitize=address,leak");
+            Assert.True(build.Exit == 0, build.Err);
+            Assert.Equal(managed, Run(native, null, withAsan: true));
+
+            // The release parity gate provides the independently bootstrapped native compiler.
+            if (Environment.GetEnvironmentVariable("VIBRANIUM_TEST_STAGE2") is string stage2 && stage2.Length > 0)
+            {
+                var nativeBuild = Run(stage2, null, "build", path, "--sysroot", Src,
+                    optimization, "--asan", "--cc", "clang-18", "-o", native);
+                Assert.True(nativeBuild.Exit == 0, nativeBuild.Out + nativeBuild.Err);
+                Assert.Equal(managed, Run(native, null, withAsan: true));
+            }
+        }
     }
 
     private static string[] Ids(IEnumerable<string> ids) => ids.Distinct().OrderBy(id => id, StringComparer.Ordinal).ToArray();

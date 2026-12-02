@@ -351,7 +351,7 @@ public sealed class Round12SelfSwitchGuardBorrowTests
     public Task RefRepointIntoCursorPayloadMutation_RejectsExactVib003(string source) =>
         Round12RuleWitness.RejectAsync(source, "VIB003", exact: true);
 
-    private static async Task AssertSelfRuntimeAsync(string source, string expected)
+    internal static async Task AssertSelfRuntimeAsync(string source, string expected, int expectedExit = 0, string expectedErr = "")
     {
         // The corresponding Roslyn borrow stream is applied after y1.
         var check = await Round12RuleWitness.CheckAllAsync(source, requireNoWarnings: true);
@@ -377,21 +377,9 @@ public sealed class Round12SelfSwitchGuardBorrowTests
                 """);
             string dotnet = Round11AuditAssertions.DotnetExe;
             var managed = Round12RuleWitness.Run(dotnet, null, managedDll);
-            Assert.Equal((0, expected, ""), managed);
+            Assert.Equal((expectedExit, expected, expectedErr), managed);
 
-            string ir = Path.Combine(temp, "self.ll");
-            var lower = Round12RuleWitness.Run(dotnet, null, Round11AuditAssertions.SelfCompiler,
-                "emit-ll", path, "--sysroot", src, "--asan", "-o", ir);
-            Assert.True(lower.Exit == 0, lower.Out + lower.Err);
-            var verify = Round12RuleWitness.Run("opt-18", null, "-passes=verify", "-disable-output", ir);
-            Assert.True(verify.Exit == 0, verify.Err);
-            string native = Path.Combine(temp, "program");
-            foreach (string optimization in new[] { "-O0", "-O3" })
-            {
-                var build = Round12RuleWitness.Run("clang-18", null, optimization, ir, "-o", native, "-fsanitize=address,leak");
-                Assert.True(build.Exit == 0, build.Err);
-                Assert.Equal(managed, Round12RuleWitness.Run(native, null));
-            }
+            Round12RuleWitness.AssertSelfNative(path, temp, managed);
         }
         finally { Directory.Delete(temp, recursive: true); }
     }
