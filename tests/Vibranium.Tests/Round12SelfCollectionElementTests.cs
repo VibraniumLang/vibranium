@@ -686,11 +686,10 @@ public sealed class Round12SelfCollectionElementTests
         return Round12RuleWitness.AcceptAsync(source, expected);
     }
 
-    // Stage-0 vib build has a pre-existing Missing MIR function signature bug on P<T>.F<U> (D4=(a));
-    // Stage-0 VibraniumFrontend.CompileAndCheck, the Analyzer, .NET 11, and vib-self -O0/-O3 ASan/LSan parity are all verified.
+    // k-n119-r3-d22: Stage-0 vib build parity restored by roslyn-generic-mir (RC-2).
     [Fact]
-    public Task CollectionElement_GenericBodyOwnerTpVsMethodTp_MatchesNet11AndStage0Check() =>
-        Round12SelfOpenGenericBindingTests.AssertSelfRuntimeStage0CheckOnlyAsync("WriteLine(new P<int>().Go(5));\nstruct P<T> where T : unmanaged\n{\n    public int F<U>(Span<T> s, U y) where U : unmanaged => 1;\n    public int F<U>(ReadOnlySpan<U> s, U y) where U : unmanaged => 2;\n    public int Go(T x) => F([x], 1);\n}\n", "1\n");
+    public Task CollectionElement_GenericBodyOwnerTpVsMethodTp_MatchesNet11AndStage0Native() =>
+        Round11AuditAssertions.AssertDifferential("WriteLine(new P<int>().Go(5));\nstruct P<T> where T : unmanaged\n{\n    public int F<U>(Span<T> s, U y) where U : unmanaged => 1;\n    public int F<U>(ReadOnlySpan<U> s, U y) where U : unmanaged => 2;\n    public int Go(T x) => F([x], 1);\n}\n", "1\n");
 
     public static IEnumerable<object[]> CrossTierDepth()
     {

@@ -320,7 +320,7 @@ internal static class Round11AuditAssertions
         finally {Directory.Delete(temp,recursive:true);}
     }
 
-    internal static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = true, string? expectedWarning = null)
+    internal static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = true, string? expectedWarning = null, bool includeSelf = true)
     {
         string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r11-audit-diff-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temp);
@@ -359,9 +359,12 @@ internal static class Round11AuditAssertions
             string c0Ir = Path.Combine(temp, "stage0.ll");
             File.WriteAllText(c0Ir, stage0.LlvmIr);
             string selfIr = Path.Combine(temp, "self.ll");
-            var self = Run(DotnetExe, SelfCompiler, "emit-ll", path, "--sysroot", Path.Combine(RepoRoot, "src"), "--asan", "-o", selfIr);
-            Assert.True(self.Exit == 0, self.Out + self.Err);
-            foreach (string ir in new[] { c0Ir, selfIr })
+            if (includeSelf)
+            {
+                var self = Run(DotnetExe, SelfCompiler, "emit-ll", path, "--sysroot", Path.Combine(RepoRoot, "src"), "--asan", "-o", selfIr);
+                Assert.True(self.Exit == 0, self.Out + self.Err);
+            }
+            foreach (string ir in includeSelf ? new[] { c0Ir, selfIr } : new[] { c0Ir })
             {
                 var verify = Run("opt-18", "-passes=verify", "-disable-output", ir);
                 Assert.True(verify.Exit == 0, verify.Err);

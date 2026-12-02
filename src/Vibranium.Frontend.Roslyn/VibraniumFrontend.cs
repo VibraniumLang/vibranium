@@ -899,7 +899,7 @@ public static class VibraniumFrontend
 
     private static ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol> BuildTypeSubstitutionMap(IMethodSymbol method)
     {
-        var builder = ImmutableDictionary.CreateBuilder<ITypeParameterSymbol, ITypeSymbol>(SymbolEqualityComparer.Default);
+        var builder = GenericSubstitution.CreateMapBuilder();
 
         var curType = method.ContainingType;
         while (curType is not null)

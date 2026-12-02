@@ -180,31 +180,175 @@ public static class Llvm18Backend
     }
 }
 
+internal sealed class LlvmModuleNames
+{
+    // Full spellings include @ (the shared global namespace) or % (identified types).
+    // The tuple distinguishes name families with different prefixes for the same raw identity.
+    private readonly Dictionary<(string Prefix, string Key), string> _generated = new();
+    private readonly HashSet<string> _fixed = new(StringComparer.Ordinal);
+    private bool _sealed;
+
+    internal void ReserveFixed(string name)
+    {
+        if (_sealed && !_fixed.Contains(name))
+        {
+            throw new InvalidOperationException($"Fixed LLVM name '{name}' was not discovered.");
+        }
+
+        _fixed.Add(name);
+    }
+
+    internal string GetGenerated(string prefix, string key, int? ordinal = null)
+    {
+        if (_generated.TryGetValue((prefix, key), out string? name))
+        {
+            return name;
+        }
+
+        if (_sealed)
+        {
+            throw new InvalidOperationException($"LLVM name was not discovered for '{prefix}', '{key}'.");
+        }
+
+        name = prefix + (ordinal?.ToString(CultureInfo.InvariantCulture) ?? MangleIdentifier(key));
+        _generated.Add((prefix, key), name);
+        return name;
+    }
+
+    internal bool Seal()
+    {
+        _sealed = true;
+        var reserved = new HashSet<string>(_fixed, StringComparer.Ordinal);
+        var collisions = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string name in _generated.Values)
+        {
+            if (!reserved.Add(name))
+            {
+                collisions.Add(name);
+            }
+        }
+
+        if (collisions.Count == 0)
+        {
+            return false;
+        }
+
+        // Every original is reserved before assigning suffixes, even for names that will move.
+        var groups = _generated.Where(entry => collisions.Contains(entry.Value))
+            .ToLookup(entry => entry.Value, entry => entry.Key, StringComparer.Ordinal);
+        foreach (var group in groups.OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            int suffix = 0;
+            foreach (var key in group.OrderBy(k => k.Key, StringComparer.Ordinal).ThenBy(k => k.Prefix, StringComparer.Ordinal))
+            {
+                string name;
+                do
+                {
+                    name = group.Key + "_" + (++suffix).ToString(CultureInfo.InvariantCulture);
+                }
+                while (!reserved.Add(name));
+
+                _generated[key] = name;
+            }
+        }
+
+        return true;
+    }
+
+    private static string MangleIdentifier(string raw)
+    {
+        uint hash = 2166136261u;
+        var sb = new StringBuilder(raw.Length + 12);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            hash ^= c;
+            hash *= 16777619u;
+
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            {
+                sb.Append(c);
+            }
+            else if (c == '<')
+            {
+                sb.Append("_LT_");
+            }
+            else if (c == '>')
+            {
+                sb.Append("_GT_");
+            }
+            else
+            {
+                sb.Append('_');
+            }
+        }
+
+        if (sb.Length > 48)
+        {
+            sb.Length = 48;
+        }
+
+        sb.Append('_');
+        sb.Append(hash.ToString("x8", CultureInfo.InvariantCulture));
+        return sb.ToString();
+    }
+}
+
 internal sealed class ModuleEmitter
 {
+    private const string EntrySymbol = "@__vib_entry";
+    private const string DropPrefix = "@__vib_drop_";
+    private const string WorklistDropPrefix = "@__vib_drop_wl_";
+    private const string LinearFreePrefix = "@__vib_free_linear_";
+
     private readonly MirModule _module;
     private readonly LlvmEmitOptions _options;
+    private readonly LlvmModuleNames _names;
 
     private readonly Dictionary<string, (string Symbol, int ByteLength, byte[] Bytes)> _stringPool = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (int Order, string Symbol, byte[] Bytes)> _utf8BytePool = new(StringComparer.Ordinal);
     private readonly Queue<(string Key, MirType Type)> _pendingDrops = new();
-    private readonly Dictionary<string, string> _dropSymbols = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _scheduledDrops = new(StringComparer.Ordinal);
     private readonly Queue<string> _pendingLinearFrees = new();
-    private readonly Dictionary<string, string> _linearFreeSymbols = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _definedFunctions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _scheduledLinearFrees = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MirFunctionSignature> _definedFunctions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _referencedExternalFunctions = new(StringComparer.Ordinal);
 
-    public ModuleEmitter(MirModule module, LlvmEmitOptions options)
+    public ModuleEmitter(MirModule module, LlvmEmitOptions options) : this(module, options, new LlvmModuleNames())
+    {
+    }
+
+    private ModuleEmitter(MirModule module, LlvmEmitOptions options, LlvmModuleNames names)
     {
         _module = module;
         _options = options;
+        _names = names;
+        _names.ReserveFixed(EntrySymbol);
         foreach (MirFunction fn in _module.Functions)
         {
-            _definedFunctions.Add(fn.Signature.Key);
+            if (!_definedFunctions.ContainsKey(fn.Signature.Key))
+            {
+                _definedFunctions.Add(fn.Signature.Key, fn.Signature);
+            }
         }
     }
 
     public string Emit()
+    {
+        // Discover exact names using the lowering paths themselves, including transitive cleanup
+        // glue. The draft uses only original spellings; none are allocated or returned yet.
+        StringBuilder draft = Render();
+        if (!_names.Seal())
+        {
+            return draft.ToString();
+        }
+
+        // Only collisions need another render. The sealed table makes every definition and
+        // reference use its final spelling, without rewriting text or touching literal bytes.
+        return new ModuleEmitter(_module, _options, _names).Render().ToString();
+    }
+
+    private StringBuilder Render()
     {
         var functionsIr = new StringBuilder();
 
@@ -229,8 +373,8 @@ internal sealed class ModuleEmitter
         {
             while (_pendingDrops.Count > 0)
             {
-                (string _, MirType dropType) = _pendingDrops.Dequeue();
-                dropsIr.AppendLine(EmitDropFunction(dropType));
+                (string key, MirType dropType) = _pendingDrops.Dequeue();
+                dropsIr.AppendLine(EmitDropFunction(key, dropType));
             }
 
             while (_pendingLinearFrees.Count > 0)
@@ -256,7 +400,7 @@ internal sealed class ModuleEmitter
         sb.Append(functionsIr);
 
         EmitAttributeGroups(sb);
-        return sb.ToString();
+        return sb;
     }
 
     internal MirModule Module => _module;
@@ -271,20 +415,12 @@ internal sealed class ModuleEmitter
             return sig;
         }
 
-        foreach (MirFunction fn in _module.Functions)
-        {
-            if (string.Equals(fn.Signature.Key, key, StringComparison.Ordinal))
-            {
-                return fn.Signature;
-            }
-        }
-
-        return null;
+        return _definedFunctions.TryGetValue(key, out sig) ? sig : null;
     }
 
     internal void MarkCalleeReferenced(string calleeKey)
     {
-        if (!_definedFunctions.Contains(calleeKey))
+        if (!_definedFunctions.ContainsKey(calleeKey))
         {
             _referencedExternalFunctions.Add(calleeKey);
         }
@@ -294,15 +430,17 @@ internal sealed class ModuleEmitter
     {
         if (LookupSignature(key) is { NativeSymbol: { Length: > 0 } nativeSym })
         {
-            return "@" + nativeSym;
+            string symbol = "@" + nativeSym;
+            _names.ReserveFixed(symbol);
+            return symbol;
         }
 
-        return "@vib_fn_" + MangleIdentifier(key);
+        return _names.GetGenerated("@vib_fn_", key);
     }
 
-    internal string GetStructTypeName(string structName) => "%struct." + MangleIdentifier(structName);
+    internal string GetStructTypeName(string structName) => _names.GetGenerated("%struct.", structName);
 
-    internal string GetClassStorageTypeName(string className) => "%class." + MangleIdentifier(className);
+    internal string GetClassStorageTypeName(string className) => _names.GetGenerated("%class.", className);
 
     internal string GetReturnLlvmType(MirFunctionSignature sig)
     {
@@ -402,7 +540,7 @@ internal sealed class ModuleEmitter
         }
 
         byte[] bytes = Encoding.UTF8.GetBytes(text);
-        string symbol = $"@.str.{_stringPool.Count}";
+        string symbol = _names.GetGenerated("@.str.", text, _stringPool.Count);
         _stringPool[text] = (symbol, bytes.Length, bytes);
         return (symbol, bytes.Length);
     }
@@ -421,7 +559,7 @@ internal sealed class ModuleEmitter
         }
 
         int order = _utf8BytePool.Count;
-        string sym = $"@.b{order}";
+        string sym = _names.GetGenerated("@.b", key, order);
         _utf8BytePool[key] = (order, sym, bytes);
         return sym;
     }
@@ -436,40 +574,28 @@ internal sealed class ModuleEmitter
             return GetOrScheduleLinearFreeSymbol(cls.Name);
         }
 
+        return ScheduleDrop(type, DropPrefix);
+    }
+
+    private string ScheduleDrop(MirType type, string prefix)
+    {
         string key = GetTypeKey(type);
-        if (_dropSymbols.TryGetValue(key, out string? sym))
+        if (_scheduledDrops.Add(key))
         {
-            return sym;
+            _pendingDrops.Enqueue((key, type));
         }
 
-        string newSym = "@__vib_drop_" + MangleIdentifier(key);
-        _dropSymbols[key] = newSym;
-        _pendingDrops.Enqueue((key, type));
-        return newSym;
+        return _names.GetGenerated(prefix, key);
     }
 
-    internal string GetOrScheduleWorklistCleanupSymbol(MirType type)
+    private string GetOrScheduleLinearFreeSymbol(string className)
     {
-        string baseSym = GetOrScheduleCleanupSymbol(type);
-        if (baseSym.StartsWith("@__vib_drop_", StringComparison.Ordinal))
+        if (_scheduledLinearFrees.Add(className))
         {
-            return "@__vib_drop_wl_" + baseSym.Substring("@__vib_drop_".Length);
+            _pendingLinearFrees.Enqueue(className);
         }
 
-        return baseSym;
-    }
-
-    internal string GetOrScheduleLinearFreeSymbol(string className)
-    {
-        if (_linearFreeSymbols.TryGetValue(className, out string? sym))
-        {
-            return sym;
-        }
-
-        string newSym = "@__vib_free_linear_" + MangleIdentifier(className);
-        _linearFreeSymbols[className] = newSym;
-        _pendingLinearFrees.Enqueue(className);
-        return newSym;
+        return _names.GetGenerated(LinearFreePrefix, className);
     }
 
     internal bool IsDisposableClass(MirType.ClassType cls) =>
@@ -645,6 +771,7 @@ internal sealed class ModuleEmitter
             rt = ApplyAsanToRuntimeFragment(rt);
         }
 
+        ReserveRuntimeNames(rt);
         sb.Append(rt);
         if (!rt.EndsWith("\n", StringComparison.Ordinal))
         {
@@ -663,12 +790,43 @@ internal sealed class ModuleEmitter
                 std = ApplyAsanToRuntimeFragment(std);
             }
 
+            ReserveRuntimeNames(std);
             sb.Append(std);
             if (!std.EndsWith("\n", StringComparison.Ordinal))
             {
                 sb.AppendLine();
             }
             sb.AppendLine();
+        }
+    }
+
+    private void ReserveRuntimeNames(string ir)
+    {
+        // Both embedded fragments use unquoted names on single-line, column-zero declarations.
+        using var reader = new StringReader(ir);
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line[0] is '@' or '%')
+            {
+                int end = 1;
+                while (end < line.Length && !char.IsWhiteSpace(line[end]) && line[end] != '=')
+                {
+                    end++;
+                }
+
+                _names.ReserveFixed(line.Substring(0, end));
+            }
+            else if (line.StartsWith("define ", StringComparison.Ordinal) || line.StartsWith("declare ", StringComparison.Ordinal))
+            {
+                int start = line.IndexOf('@');
+                int end = line.IndexOf('(', start);
+                _names.ReserveFixed(line.Substring(start, end - start));
+            }
         }
     }
 
@@ -742,7 +900,7 @@ internal sealed class ModuleEmitter
     {
         var sb = new StringBuilder();
         string fnSym = GetFunctionSymbol(entrySig.Key);
-        sb.AppendLine($"define internal i32 @__vib_entry(){FuncAttrRef} {{");
+        sb.AppendLine($"define internal i32 {EntrySymbol}(){FuncAttrRef} {{");
         sb.AppendLine("entry:");
         if (entrySig.ReturnType is MirType.Int32Type && !entrySig.ReturnsByRef)
         {
@@ -776,7 +934,7 @@ internal sealed class ModuleEmitter
     private string EmitEmptyEntryStub()
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"define internal i32 @__vib_entry(){FuncAttrRef} {{");
+        sb.AppendLine($"define internal i32 {EntrySymbol}(){FuncAttrRef} {{");
         sb.AppendLine("entry:");
         sb.AppendLine("  ret i32 0");
         sb.AppendLine("}");
@@ -806,17 +964,15 @@ internal sealed class ModuleEmitter
         }
         else
         {
-            string wlSym = GetOrScheduleWorklistCleanupSymbol(fieldType);
+            string wlSym = ScheduleDrop(fieldType, WorklistDropPrefix);
             sb.AppendLine($"  call void {wlSym}(ptr {fieldPtrSsa}, ptr %wl)");
         }
     }
 
-    private string EmitDropFunction(MirType type)
+    private string EmitDropFunction(string key, MirType type)
     {
-        string key = GetTypeKey(type);
-        string sym = _dropSymbols[key];
-        string mangled = sym.Substring("@__vib_drop_".Length);
-        string wlSym = "@__vib_drop_wl_" + mangled;
+        string sym = _names.GetGenerated(DropPrefix, key);
+        string wlSym = _names.GetGenerated(WorklistDropPrefix, key);
         var sb = new StringBuilder();
 
         // Fast-path root wrapper: allocates bounded 64-entry inline worklist on stack, runs wl drop, drains in O(1) stack frames.
@@ -856,7 +1012,7 @@ internal sealed class ModuleEmitter
 
         if (type is MirType.ClassType cls)
         {
-            string stepSym = "@__vib_step_" + mangled;
+            string stepSym = _names.GetGenerated("@__vib_step_", key);
             sb.AppendLine($"define internal void {stepSym}(ptr %obj, ptr %wl){FuncAttrRef} {{");
             sb.AppendLine("entry:");
             if (_module.Classes.TryGetValue(cls.Name, out MirClassDef? cdef))
@@ -1039,7 +1195,7 @@ internal sealed class ModuleEmitter
 
     private string EmitLinearFreeFunction(string className)
     {
-        string sym = _linearFreeSymbols[className];
+        string sym = _names.GetGenerated(LinearFreePrefix, className);
         var sb = new StringBuilder();
         sb.AppendLine($"define internal void {sym}(ptr %slot){FuncAttrRef} {{");
         sb.AppendLine("entry:");
@@ -1155,44 +1311,6 @@ internal sealed class ModuleEmitter
             default:
                 return type.ToString() ?? "Unknown";
         }
-    }
-
-    internal static string MangleIdentifier(string raw)
-    {
-        uint hash = 2166136261u;
-        var sb = new StringBuilder(raw.Length + 12);
-        for (int i = 0; i < raw.Length; i++)
-        {
-            char c = raw[i];
-            hash ^= c;
-            hash *= 16777619u;
-
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-            {
-                sb.Append(c);
-            }
-            else if (c == '<')
-            {
-                sb.Append("_LT_");
-            }
-            else if (c == '>')
-            {
-                sb.Append("_GT_");
-            }
-            else
-            {
-                sb.Append('_');
-            }
-        }
-
-        if (sb.Length > 48)
-        {
-            sb.Length = 48;
-        }
-
-        sb.Append('_');
-        sb.Append(hash.ToString("x8", CultureInfo.InvariantCulture));
-        return sb.ToString();
     }
 
     private static string EscapeLlvmStringAscii(string s)

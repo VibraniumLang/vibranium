@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Text;
 using Vibranium.Compiler.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -16,7 +19,13 @@ internal static class VibraniumSymbolHelpers
         globalNamespaceStyle: SymbolDisplayGlobalNamespaceStyle.Omitted,
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
         genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
-        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes |
+                              SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
+
+    private static readonly ConditionalWeakTable<INamedTypeSymbol, NonGenericOverloadIndex> s_nonGenericOverloadKeys = new();
+
+    private static readonly SymbolDisplayFormat DeclaredTypeKeyFormat =
+        TypeKeyFormat.WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Included);
 
     private sealed record SysLeafSpec(string MethodName, string NativeSymbol, string ReturnType, string[] ParamTypes);
 
@@ -1034,12 +1043,55 @@ internal static class VibraniumSymbolHelpers
         return result;
     }
 
-    public static string GetTypeKey(ITypeSymbol type)
+    // Keep the legacy spelling of closed named types in ordinary MIR keys. Structural type-parameter tokens cannot
+    // be mistaken for named types even in the global namespace; declaration suffixes also spell out global::.
+    public static string GetTypeKey(ITypeSymbol type) => FormatTypeKey(type, TypeKeyFormat);
+
+    private static string FormatTypeKey(ITypeSymbol type, SymbolDisplayFormat format)
     {
-        return type.ToDisplayString(TypeKeyFormat);
+        var key = new StringBuilder();
+        foreach (var part in type.ToDisplayParts(format))
+        {
+            if (part.Symbol is ITypeParameterSymbol parameter)
+            {
+                // Number declaring scopes from the outside in. Ordinals alone would alias Outer<T>.Inner<U>'s T and U.
+                bool isMethod = parameter.TypeParameterKind == TypeParameterKind.Method;
+                int level = 0;
+                for (var parent = parameter.ContainingSymbol?.ContainingSymbol;
+                     parent is not null && (isMethod ? parent is IMethodSymbol : parent is INamedTypeSymbol);
+                     parent = parent.ContainingSymbol)
+                {
+                    level++;
+                }
+
+                key.Append(isMethod ? "!!" : "!")
+                    .Append(level.ToString(CultureInfo.InvariantCulture)).Append(':')
+                    .Append(parameter.Ordinal.ToString(CultureInfo.InvariantCulture));
+            }
+            else
+            {
+                string text = part.ToString();
+                // Roslyn already escapes reserved keywords; escape named types that would look like contextual aliases.
+                if (part.Symbol is INamedTypeSymbol && part.Kind != SymbolDisplayPartKind.Keyword &&
+                    text is "nint" or "nuint" or "dynamic")
+                {
+                    key.Append('@');
+                }
+
+                key.Append(text);
+            }
+        }
+
+        return key.ToString();
     }
 
     public static string GetMethodKey(IMethodSymbol method)
+    {
+        string key = GetMethodKeyCore(method);
+        return HasOverloadKeyCollision(method, key) ? key + GetDeclaredSignatureSuffix(method.OriginalDefinition) : key;
+    }
+
+    private static string GetMethodKeyCore(IMethodSymbol method)
     {
         string owner;
         if (method.MethodKind == MethodKind.LocalFunction && method.ContainingSymbol is IMethodSymbol parentMethod)
@@ -1064,18 +1116,120 @@ internal static class VibraniumSymbolHelpers
         var paramParts = new List<string>(method.Parameters.Length);
         foreach (var p in method.Parameters)
         {
-            string prefix = p.RefKind switch
-            {
-                RefKind.In or RefKind.RefReadOnlyParameter => "in ",
-                RefKind.Ref => "ref ",
-                RefKind.Out => "out ",
-                _ => string.Empty,
-            };
-            paramParts.Add(prefix + GetTypeKey(p.Type));
+            paramParts.Add(GetParameterKey(p));
         }
 
         return $"{owner}.{name}{typeArgs}({string.Join(", ", paramParts)})";
     }
+
+    private static string GetParameterKey(IParameterSymbol p) => FormatParameterKey(p, p.Type);
+
+    private static string FormatParameterKey(IParameterSymbol p, ITypeSymbol type, bool declaration = false)
+    {
+        string prefix = p.RefKind switch
+        {
+            RefKind.In or RefKind.RefReadOnlyParameter => "in ",
+            RefKind.Ref => "ref ",
+            RefKind.Out => "out ",
+            _ => string.Empty,
+        };
+        return prefix + FormatTypeKey(type, declaration ? DeclaredTypeKeyFormat : TypeKeyFormat);
+    }
+
+    // N140: overloads of a constructed generic owner (G<int>.Sel(T) / G<int>.Sel(int)), or generic overloads that get the
+    // same type arguments (M<int>.G<int>(T, U) / M<int>.G<int>(U, T), K.F<int>(A) / K.F<int>(int)), can share a closed
+    // key. Keys of methods without a colliding sibling stay unsuffixed. The answer depends only on the symbol and on
+    // its declared siblings, never on discovery order, so every overload of a colliding group gets its own suffix.
+    private static bool HasOverloadKeyCollision(IMethodSymbol method, string key)
+    {
+        // Local function identity already includes its source position in the parent.
+        if (method.MethodKind == MethodKind.LocalFunction || method.ContainingType is not { } owner)
+        {
+            return false;
+        }
+
+        if (method.Arity == 0)
+        {
+            return s_nonGenericOverloadKeys.GetValue(owner, static type => new NonGenericOverloadIndex(type))
+                .HasCollision(method, key);
+        }
+
+        return HasMatchingSibling(method, key, owner.GetMembers(method.Name));
+    }
+
+    private static bool HasMatchingSibling(IMethodSymbol method, string key, ImmutableArray<ISymbol> members)
+    {
+        foreach (var member in members)
+        {
+            if (member is not IMethodSymbol sibling ||
+                sibling.Arity != method.Arity ||
+                sibling.Parameters.Length != method.Parameters.Length ||
+                SymbolEqualityComparer.Default.Equals(sibling.OriginalDefinition, method.OriginalDefinition))
+            {
+                continue;
+            }
+
+            // Compare exactly what the worklist compares, after giving the sibling this call's method type arguments.
+            var closedSibling = sibling.Arity > 0 ? sibling.Construct(method.TypeArguments.ToArray()) : sibling;
+            if (string.Equals(key, GetMethodKeyCore(closedSibling), StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Arity-zero siblings do not need per-call method type substitution. Keep the index with the exact owner symbol
+    // (already substituted for a constructed owner), without prolonging the lifetime of its compilation.
+    private sealed class NonGenericOverloadIndex(INamedTypeSymbol owner)
+    {
+        private readonly Dictionary<string, Dictionary<(int ParameterCount, string Key), IMethodSymbol?>> _groups =
+            new(StringComparer.Ordinal);
+
+        public bool HasCollision(IMethodSymbol method, string key)
+        {
+            lock (_groups)
+            {
+                if (!_groups.TryGetValue(method.Name, out var group))
+                {
+                    var members = owner.GetMembers(method.Name);
+                    if (members.Length <= 1)
+                    {
+                        return HasMatchingSibling(method, key, members);
+                    }
+
+                    group = new();
+                    foreach (ISymbol member in members)
+                    {
+                        if (member is IMethodSymbol { Arity: 0 } sibling)
+                        {
+                            // Tuple equality compares the string key ordinally. Null means multiple distinct originals.
+                            var tag = (sibling.Parameters.Length, GetMethodKeyCore(sibling));
+                            var original = sibling.OriginalDefinition;
+                            if (!group.TryGetValue(tag, out var prior))
+                            {
+                                group.Add(tag, original);
+                            }
+                            else if (!SymbolEqualityComparer.Default.Equals(prior, original))
+                            {
+                                group[tag] = null;
+                            }
+                        }
+                    }
+                    _groups.Add(method.Name, group);
+                }
+
+                return group.TryGetValue((method.Parameters.Length, key), out var definition) &&
+                    !SymbolEqualityComparer.Default.Equals(definition, method.OriginalDefinition);
+            }
+        }
+    }
+
+    // Same owner, name and arity are already encoded in the core key. The declared parameter list distinguishes the
+    // signatures C# permits for those siblings (CS0111), even when closing them makes the core keys equal.
+    private static string GetDeclaredSignatureSuffix(IMethodSymbol definition) =>
+        "~(" + string.Join(", ", definition.Parameters.Select(p => FormatParameterKey(p, p.Type, declaration: true))) + ")";
 
     public static MirPassKind GetParamPassKind(IParameterSymbol param) =>
         param.RefKind switch
