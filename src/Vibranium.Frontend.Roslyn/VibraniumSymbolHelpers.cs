@@ -1158,8 +1158,6 @@ internal static class VibraniumSymbolHelpers
         return owner + "." + GetMethodKeyTail(localFunction, t => GenericSubstitution.SubstituteType(t, typeMap)!);
     }
 
-    private static string GetParameterKey(IParameterSymbol p) => FormatParameterKey(p, p.Type);
-
     private static string FormatParameterKey(IParameterSymbol p, ITypeSymbol type, bool declaration = false)
     {
         string prefix = p.RefKind switch

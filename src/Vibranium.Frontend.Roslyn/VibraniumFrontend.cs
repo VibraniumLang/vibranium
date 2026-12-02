@@ -293,7 +293,9 @@ public static class VibraniumFrontend
                 span));
         }
 
-        void EnqueueMethod(IMethodSymbol m)
+        void EnqueueMethod(IMethodSymbol m) => RegisterMethod(m, module, enqueueBody: true);
+
+        void RegisterMethod(IMethodSymbol m, MirModule target, bool enqueueBody, Action<INamedTypeSymbol>? enqueueSignatureType = null)
         {
             if (declarationCuts.Rejects(m) || m.ContainingType is not null && declarationCuts.Rejects(m.ContainingType)) return;
             bool inCurrentAsm = SymbolEqualityComparer.Default.Equals(m.ContainingAssembly, compilation.Assembly);
@@ -312,11 +314,11 @@ public static class VibraniumFrontend
             string? nativeSym = VibraniumSymbolHelpers.GetNativeSymbol(m);
             if (nativeSym is not null && VibraniumSymbolHelpers.TryValidateSysNativeMethod(m, nativeSym, compilation, trustedSysCatalogTrees))
             {
-                module.UsesStdNative = true;
+                target.UsesStdNative = true;
                 string sysKey = VibraniumSymbolHelpers.GetMethodKey(m);
-                if (!module.Signatures.ContainsKey(sysKey))
+                if (!target.Signatures.ContainsKey(sysKey))
                 {
-                    module.Signatures[sysKey] = BuildSignature(m, module, diagnostics, nativeSym, isInternalHelper: true);
+                    target.Signatures[sysKey] = BuildSignature(m, target, diagnostics, nativeSym, isInternalHelper: true, enqueueType: enqueueSignatureType);
                 }
                 return;
             }
@@ -343,13 +345,13 @@ public static class VibraniumFrontend
                  (m.ContainingType is not null && IsSolelyInOfficialStdSource(m.ContainingType, officialStdTrees, trustedManagedAdapterTrees)));
 
             string key = VibraniumSymbolHelpers.GetMethodKey(m);
-            if (!module.Signatures.ContainsKey(key))
+            if (!target.Signatures.ContainsKey(key))
             {
-                module.Signatures[key] = BuildSignature(m, module, diagnostics, nativeSymbol: null, isInternalHelper: isStdHelper);
+                target.Signatures[key] = BuildSignature(m, target, diagnostics, isInternalHelper: isStdHelper, enqueueType: enqueueSignatureType);
             }
 
-            // Metadata-only Vibranium.Std references (e.g. Vibranium.Analyzer running on downstream .csproj) only need signatures
-            if (!inCurrentAsm)
+            // Definition-site analysis and metadata-only Vibranium.Std references need signatures but not bodies.
+            if (!enqueueBody || !inCurrentAsm)
             {
                 return;
             }
@@ -490,16 +492,32 @@ public static class VibraniumFrontend
 
         diagnostics.AddRange(BorrowAndMoveAnalyzer.AnalyzeModule(module));
 
+        // Definition-site MIR is not emitted. Keep its extra layouts, type-parameter placeholders and signatures
+        // out of the native module, but reuse the worklist's existing metadata and its registration rules.
+        var analysisModule = new MirModule();
+        foreach (var pair in module.Structs) analysisModule.Structs.Add(pair.Key, pair.Value);
+        foreach (var pair in module.Classes) analysisModule.Classes.Add(pair.Key, pair.Value);
+        foreach (var pair in module.Signatures) analysisModule.Signatures.Add(pair.Key, pair.Value);
+
+        void EnqueueAnalysisType(INamedTypeSymbol type)
+        {
+            EnqueueType(type);
+            // Lowering also queries layouts for Copy and linearity. Process these requests before it continues.
+            DrainTypeRegistrationQueue(analysisModule, typeQueue, EnqueueType, compilation, diagnostics, trustedManagedAdapterTrees);
+        }
+
         AnalyzeOpenGenericDefinitions(
             compilation,
-            module,
+            analysisModule,
             userTypes,
             isBuildingVibraniumStdItself,
             diagnostics,
             trustedManagedAdapterTrees,
             officialStdTrees,
             gatekeeper,
-            declarationCuts);
+            declarationCuts,
+            m => RegisterMethod(m, analysisModule, enqueueBody: false, enqueueSignatureType: EnqueueAnalysisType),
+            EnqueueAnalysisType);
 
         diagnostics.RemoveAll(diagnostic => declarationCuts.Rejects(diagnostic.Span) &&
             !CfgMirLowerer.IsFieldInitializerCutMessage(diagnostic.Message) &&
@@ -611,14 +629,16 @@ public static class VibraniumFrontend
 
     private static void AnalyzeOpenGenericDefinitions(
         CSharpCompilation compilation,
-        MirModule baseModule,
+        MirModule analysisModule,
         List<INamedTypeSymbol> userTypes,
         bool isBuildingVibraniumStdItself,
         List<VibraniumDiagnostic> diagnostics,
         ISet<SyntaxTree>? trustedManagedAdapterTrees,
         ISet<SyntaxTree>? officialStdTrees,
         SyntaxAndSymbolGatekeeper gatekeeper,
-        SubsetDeclarationCuts declarationCuts)
+        SubsetDeclarationCuts declarationCuts,
+        Action<IMethodSymbol> registerMethod,
+        Action<INamedTypeSymbol> registerType)
     {
         var localMethods = compilation.SyntaxTrees
             .Where(tree => !VibraniumSymbolHelpers.IsTrustedManagedAdapterTree(tree, trustedManagedAdapterTrees))
@@ -631,14 +651,9 @@ public static class VibraniumFrontend
         // worklist registered it.
         foreach (var openLocal in localMethods)
         {
-            if (openLocal.IsStatic && IsInGenericMethodScope(openLocal) && !ContainsOpenTypeParameter(openLocal) &&
-                !declarationCuts.Rejects(openLocal) && !VibraniumSymbolHelpers.IsDeclaredOnlyInTrustedManagedAdapter(openLocal, trustedManagedAdapterTrees))
+            if (openLocal.IsStatic && IsInGenericMethodScope(openLocal))
             {
-                string openLocalKey = VibraniumSymbolHelpers.GetMethodKey(openLocal);
-                if (!baseModule.Signatures.ContainsKey(openLocalKey))
-                {
-                    baseModule.Signatures[openLocalKey] = BuildSignature(openLocal, baseModule, diagnostics);
-                }
+                registerMethod(openLocal);
             }
         }
 
@@ -665,19 +680,20 @@ public static class VibraniumFrontend
 
                 var fn = LowerMethodSymbol(
                     compilation,
-                    baseModule,
+                    analysisModule,
                     method,
                     entryPoint: null,
                     diagnostics,
-                    enqueueMethod: static _ => { },
+                    enqueueMethod: registerMethod,
+                    // An open context uses GetMethodKey for all calls, including local functions.
                     enqueueLocalFunction: static (_, _, _) => { },
-                    enqueueType: static _ => { },
+                    enqueueType: registerType,
                     trustedManagedAdapterTrees,
                     gatekeeper,
                     declarationCuts);
                 if (fn is not null)
                 {
-                    diagnostics.AddRange(BorrowAndMoveAnalyzer.AnalyzeFunction(baseModule, fn));
+                    diagnostics.AddRange(BorrowAndMoveAnalyzer.AnalyzeFunction(analysisModule, fn));
                 }
             }
         }
@@ -710,7 +726,7 @@ public static class VibraniumFrontend
         string key = localInstance?.Key ?? VibraniumSymbolHelpers.GetMethodKey(method);
         if (!module.Signatures.TryGetValue(key, out var signature))
         {
-            signature = BuildSignature(method, module, diagnostics, keyOverride: localInstance?.Key, typeMap: localInstance?.TypeMap);
+            signature = BuildSignature(method, module, diagnostics, keyOverride: localInstance?.Key, typeMap: localInstance?.TypeMap, enqueueType: enqueueType);
             module.Signatures[key] = signature;
         }
 
@@ -832,11 +848,18 @@ public static class VibraniumFrontend
         string? nativeSymbol = null,
         bool isInternalHelper = false,
         string? keyOverride = null,
-        ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>? typeMap = null)
+        ImmutableDictionary<ITypeParameterSymbol, ITypeSymbol>? typeMap = null,
+        Action<INamedTypeSymbol>? enqueueType = null)
     {
         // RC-4: a local function instance is typed under its closed context. Without a map this is the identity, so every
         // other caller is unchanged.
         ITypeSymbol Subst(ITypeSymbol type) => typeMap is null ? type : GenericSubstitution.SubstituteType(type, typeMap)!;
+        MirType MapSignatureType(ITypeSymbol type)
+        {
+            type = Subst(type);
+            if (enqueueType is not null) EnqueueTypeAndArguments(type, enqueueType);
+            return VibraniumSymbolHelpers.MapType(type, module);
+        }
 
         string key = keyOverride ?? VibraniumSymbolHelpers.GetMethodKey(method);
         string displayName = $"{method.ContainingType?.Name}.{method.Name}";
@@ -846,8 +869,8 @@ public static class VibraniumFrontend
 
         bool isCtorFactory = method.MethodKind == MethodKind.Constructor && !method.IsStatic;
         MirType returnType = isCtorFactory && method.ContainingType is not null
-            ? VibraniumSymbolHelpers.MapType(Subst(method.ContainingType), module)
-            : VibraniumSymbolHelpers.MapType(Subst(method.ReturnType), module);
+            ? MapSignatureType(method.ContainingType)
+            : MapSignatureType(method.ReturnType);
 
         bool returnsByRef = !isCtorFactory && (method.ReturnsByRef || method.ReturnsByRefReadonly);
         bool returnRefMutable = !isCtorFactory && method.ReturnsByRef && !method.ReturnsByRefReadonly;
@@ -857,7 +880,7 @@ public static class VibraniumFrontend
 
         if (hasImplicitThis)
         {
-            var recvType = VibraniumSymbolHelpers.MapType(Subst(method.ContainingType!), module);
+            var recvType = MapSignatureType(method.ContainingType!);
             var recvPass = VibraniumSymbolHelpers.GetReceiverPassKind(method);
             bool unscopedRef = VibraniumSymbolHelpers.HasUnscopedRefAttribute(method);
             if (!unscopedRef && method.AssociatedSymbol is IPropertySymbol assocProp)
@@ -875,7 +898,7 @@ public static class VibraniumFrontend
             foreach (var p in method.Parameters)
             {
                 if (p.ScopedKind != ScopedKind.None) continue;
-                var pType = VibraniumSymbolHelpers.MapType(Subst(p.Type), module);
+                var pType = MapSignatureType(p.Type);
                 var pass = VibraniumSymbolHelpers.GetParamPassKind(p);
                 if (pass is MirPassKind.In or MirPassKind.Ref or MirPassKind.Out ||
                     module.IsViewLike(pType) ||
@@ -888,7 +911,7 @@ public static class VibraniumFrontend
 
         foreach (var p in method.Parameters)
         {
-            var pType = VibraniumSymbolHelpers.MapType(Subst(p.Type), module);
+            var pType = MapSignatureType(p.Type);
             var pass = VibraniumSymbolHelpers.GetParamPassKind(p);
             bool isScoped = p.ScopedKind != ScopedKind.None;
             if (lifetimeAllowedParams is not null)
@@ -919,6 +942,14 @@ public static class VibraniumFrontend
             IsInternalHelper: isInternalHelper);
     }
 
+    internal static void EnqueueTypeAndArguments(ITypeSymbol? type, Action<INamedTypeSymbol> enqueueType)
+    {
+        if (type is not INamedTypeSymbol named) return;
+        enqueueType(named);
+        // Core wrappers (Option, Result, Vec, Span, etc.) need no layout of their own, but their payloads might.
+        foreach (var argument in named.TypeArguments) EnqueueTypeAndArguments(argument, enqueueType);
+    }
+
     private static void DrainTypeRegistrationQueue(
         MirModule module,
         Queue<INamedTypeSymbol> queue,
@@ -936,7 +967,7 @@ public static class VibraniumFrontend
             var fields = new List<MirFieldDef>();
             foreach (var f in VibraniumSymbolHelpers.GetInstanceFields(typeSym, compilation))
             {
-                if (f.Type is INamedTypeSymbol fNamed) enqueueType(fNamed);
+                EnqueueTypeAndArguments(f.Type, enqueueType);
                 fields.Add(new MirFieldDef(f.Name, VibraniumSymbolHelpers.MapType(f.Type, module), f.IsReadOnly));
             }
 

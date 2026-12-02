@@ -767,4 +767,78 @@ public sealed class Round12Stage0GenericMirTests
         _ = name;
         return Round11AuditAssertions.AssertDifferential(source, expected, includeSelf: false);
     }
+
+    private const string UNUSED_LOCAL_MOVES_BORROWED = """
+        WriteLine(0);
+        struct Box<U> { public U Value; public Box(U value) { Value = value; } }
+        static class H {
+            public static Box<Vec<int>> Unused<T>(in Box<Vec<int>> x) {
+                static Box<Vec<int>> Bad(in Box<Vec<int>> p) => p;
+                return Bad(in x);
+            }
+        }
+        """;
+
+    // The layout that makes Envelope<Vec<int>> non-Copy is reachable only through its Option field's payload.
+    private const string UNUSED_NESTED_LOCAL_MOVES_BORROWED = """
+        WriteLine(0);
+        struct Box<U> { public U Value; public Box(U value) { Value = value; } }
+        struct Envelope<U> { public Option<Box<U>> Value; public Envelope(Option<Box<U>> value) { Value = value; } }
+        static class H {
+            public static Envelope<Vec<int>> Unused<T>(in Envelope<Vec<int>> x) {
+                static Envelope<Vec<int>> Outer(in Envelope<Vec<int>> y) {
+                    static Envelope<Vec<int>> Bad(in Envelope<Vec<int>> p) => p;
+                    return Bad(in y);
+                }
+                return Outer(in x);
+            }
+        }
+        """;
+
+    [Theory]
+    [InlineData("direct", UNUSED_LOCAL_MOVES_BORROWED)]
+    [InlineData("nested_option_field", UNUSED_NESTED_LOCAL_MOVES_BORROWED)]
+    public Task UninstantiatedLocalFunction_RejectsMoveFromBorrowedAggregate(string shape, string source) =>
+        Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB005");
+
+    private const string UNUSED_LOCAL_CALLS_CLOSED_CALLEE = """
+        WriteLine(0);
+        static class H {
+            static ref int Pick<U>(ref int a, scoped ref int b) => ref a;
+            public static int Unused<T>() {
+                static int L() {
+                    int a = 1; int b = 2;
+                    ref int r = ref Pick<int>(ref a, ref b);
+                    b = 3;
+                    return r + b;
+                }
+                return L();
+            }
+        }
+        """;
+
+    private const string UNUSED_NESTED_LOCAL_CALLS_CLOSED_CALLEE = """
+        WriteLine(0);
+        static class H {
+            static ref int Pick<U>(ref int a, scoped ref int b) => ref a;
+            public static int Unused<T>() {
+                static int Outer() {
+                    static int L() {
+                        int a = 1; int b = 2;
+                        ref int r = ref Pick<int>(ref a, ref b);
+                        b = 3;
+                        return r + b;
+                    }
+                    return L();
+                }
+                return Outer();
+            }
+        }
+        """;
+
+    [Theory]
+    [InlineData(UNUSED_LOCAL_CALLS_CLOSED_CALLEE)]
+    [InlineData(UNUSED_NESTED_LOCAL_CALLS_CLOSED_CALLEE)]
+    public Task UninstantiatedLocalFunction_UsesClosedCalleeScopedParameters(string source) =>
+        Round11AuditAssertions.AssertDifferential(source, "0\n", includeSelf: false);
 }

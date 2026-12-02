@@ -6013,44 +6013,13 @@ internal sealed partial class CfgMirLowerer
 
     private MirType MapMirType(ITypeSymbol? type)
     {
-        EnqueueConcreteTypesRecursive(type);
+        VibraniumFrontend.EnqueueTypeAndArguments(type, _enqueueTypeInstantiation);
         return VibraniumSymbolHelpers.MapType(type, _module);
-    }
-
-    private void EnqueueConcreteTypesRecursive(ITypeSymbol? type)
-    {
-        if (type is not INamedTypeSymbol named)
-        {
-            return;
-        }
-        if (named.TypeKind is TypeKind.Class or TypeKind.Struct &&
-            IsInCompilationOrVibraniumStd(named.ContainingAssembly) &&
-            !ContainsTypeParameters(named))
-        {
-            _enqueueTypeInstantiation(named);
-        }
-        foreach (var ta in named.TypeArguments)
-        {
-            EnqueueConcreteTypesRecursive(ta);
-        }
     }
 
     private ITypeSymbol? SubstituteType(ITypeSymbol? type) => GenericSubstitution.SubstituteType(type, _typeMap);
 
     private IMethodSymbol SubstituteMethod(IMethodSymbol method) => GenericSubstitution.SubstituteMethod(method, _typeMap);
-
-    private static bool ContainsTypeParameters(ITypeSymbol type)
-    {
-        if (type is ITypeParameterSymbol) return true;
-        if (type is INamedTypeSymbol named)
-        {
-            foreach (var arg in named.TypeArguments)
-            {
-                if (ContainsTypeParameters(arg)) return true;
-            }
-        }
-        return false;
-    }
 
     private bool IsInCompilationOrVibraniumStd(IAssemblySymbol? asm) =>
         SymbolEqualityComparer.Default.Equals(asm, _compilation.Assembly) ||
