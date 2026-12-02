@@ -8,8 +8,9 @@ using Xunit;
 namespace Vibranium.Tests;
 
 // N131/N138/N139: reuse the Stage-0 tables for vib-self. Accepted rows run natively with ASan/LSan at -O0 and -O3;
-// rejected rows compare exact distinct diagnostic ID sets, allowing only the four N130 cursor-rebinding exceptions
-// and two pre-existing vib-self subset cuts that stop at VIB000 before ownership checking.
+// rejected rows compare exact distinct diagnostic ID sets. Overrides list only main-ruled, pre-existing vib-self
+// divergences (measured on the unfixed base): N130 cursor rebinding, subset cuts, diagnostic-set differences on
+// programs both frontends reject, and the N146 false reject.
 internal static class SelfOutLeakParity
 {
     internal static readonly (string Shape, string Ids)[] Overrides =
@@ -20,6 +21,14 @@ internal static class SelfOutLeakParity
         ("q1k-assign-re-out-other", "VIB004"), // N130: rebind the cursor from a call with a disjoint out.
         ("lin01-linear-out-param", "VIB000"),  // Pre-existing vib-self subset cut; Stage-0 also reports VIB006.
         ("p68-later-interp-string", "VIB000"), // Pre-existing vib-self subset cut; Stage-0 also reports VIB004.
+        ("c08b-n90-in-copy-out-self", "VIB000"),          // Subset cut: `in` argument from a temporary; Stage-0 VIB002.
+        ("h04-n90-in-arg-last-move", "VIB000"),           // Subset cut: `in` argument from a temporary; Stage-0 VIB003.
+        ("h05-n90-in-arg-out-other-box", "VIB000"),       // Subset cut: `in` argument from a temporary; Stage-0 accepts.
+        ("k05-cur-switch-when-ref-later", "VIB000,VIB003,VIB004"), // Both reject; vib-self adds a subset cut.
+        ("c08-n90-wrap-copy-out-self", "VIB002,VIB003"),  // Both reject; vib-self also reports the held write.
+        ("e09b-overlap-out-vec-as-rospan-3arg", "VIB002,VIB003"), // Both reject; vib-self also reports VIB003.
+        ("neg11-outvar-out-tail-cond", "VIB002"),         // Both reject; vib-self omits Stage-0's VIB003.
+        ("p43-ref-return-out-with-later-arg", "VIB003"),  // N146: vib-self falsely rejects; Stage-0 accepts.
     ];
 
     private static string? Override(string shape)
@@ -93,7 +102,7 @@ public sealed class Round12SelfOutLeakRejectTests
 {
     public static IEnumerable<object[]> Rows()
     {
-        foreach (object[] row in SelfOutLeakParity.Ids(Round12OutLeakTests.RejectRows(), []))
+        foreach (object[] row in SelfOutLeakParity.Ids(Round12OutLeakTests.RejectRows(), Round12OutLeakTests.NonCopyOutLeakFixedRows()))
             yield return row;
         // Stage-0 reports both the use of the moved value and the out reservation conflict.
         yield return ["moved-out-then-move-same-local", """
@@ -156,23 +165,30 @@ public sealed class Round12SelfN139N138RejectTests
     [Fact]
     public void SelfOverridesAreExact()
     {
-        string[] n130 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new", "q1k-assign-re-out-other"];
-        string[] cuts = ["lin01-linear-out-param", "p68-later-interp-string"];
-        Assert.Equal(n130.Concat(cuts).Order(StringComparer.Ordinal).ToArray(),
-            SelfOutLeakParity.Overrides.Select(row => row.Shape).Order(StringComparer.Ordinal).ToArray());
-        var stage0Accepted = Round12N139N138Tests.CursorBindingControlRows().Select(row => (string)row[0]).ToHashSet(StringComparer.Ordinal);
-        foreach ((string shape, string ids) in SelfOutLeakParity.Overrides)
-        {
-            if (n130.Contains(shape))
-            {
-                Assert.Contains(shape, stage0Accepted); // Stage-0's expected set is empty for these rows.
-                Assert.Equal("VIB004", ids);
-            }
-            else
-            {
-                Assert.DoesNotContain(shape, stage0Accepted);
-                Assert.Equal("VIB000", ids);
-            }
-        }
+        (string Shape, string Ids)[] expected =
+        [
+            ("a23-cur-assign-new", "VIB004"),
+            ("a25-cur-assign-call", "VIB004"),
+            ("a53-rvcur-assign-new", "VIB004"),
+            ("c08-n90-wrap-copy-out-self", "VIB002,VIB003"),
+            ("c08b-n90-in-copy-out-self", "VIB000"),
+            ("e09b-overlap-out-vec-as-rospan-3arg", "VIB002,VIB003"),
+            ("h04-n90-in-arg-last-move", "VIB000"),
+            ("h05-n90-in-arg-out-other-box", "VIB000"),
+            ("k05-cur-switch-when-ref-later", "VIB000,VIB003,VIB004"),
+            ("lin01-linear-out-param", "VIB000"),
+            ("neg11-outvar-out-tail-cond", "VIB002"),
+            ("p43-ref-return-out-with-later-arg", "VIB003"),
+            ("p68-later-interp-string", "VIB000"),
+            ("q1k-assign-re-out-other", "VIB004"),
+        ];
+        Assert.Equal(expected, SelfOutLeakParity.Overrides.OrderBy(row => row.Shape, StringComparer.Ordinal).ToArray());
+        var stage0Accepted = Round12N139N138Tests.CursorBindingControlRows()
+            .Concat(Round12OutLeakTests.NonCopyOutLeakFixedRows())
+            .Select(row => (string)row[0]).ToHashSet(StringComparer.Ordinal);
+        string[] acceptedOnStage0 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new", "h05-n90-in-arg-out-other-box",
+            "p43-ref-return-out-with-later-arg", "q1k-assign-re-out-other"];
+        foreach ((string shape, _) in SelfOutLeakParity.Overrides)
+            Assert.Equal(acceptedOnStage0.Contains(shape), stage0Accepted.Contains(shape));
     }
 }
