@@ -39,6 +39,9 @@ public sealed class Round12SelfOutRefLocalRebindTests
             long k = H.F(out r, r.V);
             WriteLine(k + b1.V);
             """];
+
+        yield return ["projected-out-same-field-after-rebind", ProjectedFieldWitness("A")];
+        yield return ["deep-out-same-leaf-after-rebind", DeepProjectedFieldWitness("X")];
     }
 
     [Theory]
@@ -72,13 +75,33 @@ public sealed class Round12SelfOutRefLocalRebindTests
         """ + "\n" + Helpers, "209\n");
 
     [Fact]
-    public Task CanRebindRefLocalAfterSavingOutFieldAddress() => Round12RuleWitness.AcceptAsync("""
+    public Task CanReadSiblingFieldAfterRebindingRefLocal() =>
+        Round12RuleWitness.AcceptAsync(ProjectedFieldWitness("B"), "410790\n");
+
+    [Fact]
+    public Task CanReadDeepSiblingFieldAfterRebindingRefLocal() =>
+        Round12RuleWitness.AcceptAsync(DeepProjectedFieldWitness("Y"), "8\n5\n");
+
+    private static string ProjectedFieldWitness(string readField) => $$"""
         var s1 = new S(10, 20);
         var s2 = new S(30, 40);
         ref S r = ref s1;
-        long k = F(out r.A, (r = ref s2).B);
+        long k = F(out r.A, 1 + (r = ref s2).{{readField}});
         WriteLine(k + s1.A + s1.B + s2.A + s2.B);
         static long F(out int a, int b) { a = 700; return b * 10000; }
         struct S(int a, int b) { public int A = a; public int B = b; }
-        """, "400790\n");
+        """;
+
+    private static string DeepProjectedFieldWitness(string readField) => $$"""
+        Root s1 = new Root();
+        Root s2 = new Root();
+        s2.M.L.Y = 7;
+        ref Root r = ref s1;
+        WriteLine(F(out r.M.L.X, 1 + (r = ref s2).M.L.{{readField}}));
+        WriteLine(s1.M.L.X);
+        static int F(out int a, int b) { a = 5; return b; }
+        public struct Root { public Mid M; }
+        public struct Mid { public Leaf L; }
+        public struct Leaf { public int X; public int Y; }
+        """;
 }

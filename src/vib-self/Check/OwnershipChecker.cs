@@ -23,7 +23,7 @@ public readonly struct Loan
     public readonly int Field1;
     public readonly int IsMut;
     public readonly int IsReserved;
-    // A literal, field-only place deeper than the two-field summary, or -1.
+    // A place with an exact chain of more than two fields, optionally after one deref, or -1.
     // Copies may keep this prefix; appending to a summary cannot create one.
     public readonly int PlaceId;
 
@@ -1962,9 +1962,9 @@ public static class OwnershipChecker
                         {
                             MirPlace target = mir.Places[inst.B];
                             int targetFlags = mir.Locals[fn.LocalStart + target.LocalId].Flags;
-                            // N145: a bare `out r` borrows through the named ref itself, not just its old referent.
-                            // Keep the ordinary place loan on `*r`, but leave projected target snapshots alone.
-                            if (target.ProjCount == 1 && mir.Projs[target.ProjStart].Kind == MirProjKinds.Deref &&
+                            // N145: keep the loan on the path through the named ref, not just its old referent.
+                            // Direct value targets keep their snapshot behavior.
+                            if (target.ProjCount > 0 && mir.Projs[target.ProjStart].Kind == MirProjKinds.Deref &&
                                 (targetFlags & (MirLocalFlags.IsRefLocal | MirLocalFlags.IsTemp)) == MirLocalFlags.IsRefLocal)
                                 isAssignmentTargetSnapshot = false;
                         }
@@ -2879,7 +2879,7 @@ public static class OwnershipChecker
     {
         MirPlace pl = mir.Places[placeId];
         bool startsWithDeref = pl.ProjCount > 0 && mir.Projs[pl.ProjStart].Kind == MirProjKinds.Deref;
-        int fieldCount = PlaceFieldChain(in pl, in mir, out int f0, out int f1, out _);
+        int fieldCount = PlaceFieldChain(in pl, in mir, out int f0, out int f1, out bool open);
 
         int resBit = (isMut && isReserved) ? 1 : 0;
         for (int i = 0; i < curLoans.Count; i++)
@@ -2915,7 +2915,7 @@ public static class OwnershipChecker
         else
         {
             AddLoanUnique(new Loan(LoanKinds.Place, pl.LocalId, f0, f1, isMut ? 1 : 0, resBit,
-                ExactFieldPlace(placeId, fieldCount, in mir)), ref outLoans);
+                ExactFieldPlace(placeId, fieldCount, open)), ref outLoans);
         }
     }
 
@@ -3122,8 +3122,9 @@ public static class OwnershipChecker
         return count;
     }
 
-    private static int ExactFieldPlace(int placeId, int fieldCount, in MirModuleArena mir) =>
-        fieldCount > 2 && fieldCount == mir.Places[placeId].ProjCount ? placeId : -1;
+    // A leading deref does not truncate an otherwise exact field chain.
+    private static int ExactFieldPlace(int placeId, int fieldCount, bool open) =>
+        fieldCount > 2 && open ? placeId : -1;
 
     // N105: the place a use of `placeId` reaches. A reserving temp stands for the place it reserved, hop by hop, keeping
     // the use's leading fields after each temp's deref (an element reservation keeps none). Returns the root local; the
@@ -3363,8 +3364,8 @@ public static class OwnershipChecker
             ComputeLoansForPlaceBorrow(placeId, isMut: false, in curLoans, in mir, ref targets);
         else
         {
-            int fieldCount = PlaceFieldChain(in place, in mir, out int field0, out int field1, out _);
-            targets.Push(new Loan(LoanKinds.Place, place.LocalId, field0, field1, 0, 0, ExactFieldPlace(placeId, fieldCount, in mir)));
+            int fieldCount = PlaceFieldChain(in place, in mir, out int field0, out int field1, out bool open);
+            targets.Push(new Loan(LoanKinds.Place, place.LocalId, field0, field1, 0, 0, ExactFieldPlace(placeId, fieldCount, open)));
         }
 
         // N105: a use through a reserving temp reaches the place it reserved (Roslyn ResolveReservations).
@@ -3595,9 +3596,10 @@ public static class OwnershipChecker
         // A whole-local write checks direct loans on the local, not its transitive loans (e.g. when rebinding a cursor).
         int f0 = -1;
         int f1 = -1;
+        bool open = false;
         int fieldCount = !throughCarrier && !writesWholeLocal && mir.Projs[tpl.ProjStart].Kind == MirProjKinds.Field
-            ? PlaceFieldChain(in tpl, in mir, out f0, out f1, out _) : 0;
-        Loan directTarget = new Loan(LoanKinds.Place, tpl.LocalId, f0, f1, 1, 0, ExactFieldPlace(targetPlaceId, fieldCount, in mir));
+            ? PlaceFieldChain(in tpl, in mir, out f0, out f1, out open) : 0;
+        Loan directTarget = new Loan(LoanKinds.Place, tpl.LocalId, f0, f1, 1, 0, ExactFieldPlace(targetPlaceId, fieldCount, open));
 
         // N141: an exclusive target loan only suspends an exclusive ancestor; a shared target loan any ancestor.
         int memoLive = -1;
