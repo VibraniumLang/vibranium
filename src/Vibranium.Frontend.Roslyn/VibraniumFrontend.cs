@@ -213,14 +213,16 @@ public static class VibraniumFrontend
         var registeredTypes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
         var typeQueue = new Queue<INamedTypeSymbol>();
 
-        void EnqueueType(INamedTypeSymbol t)
+        void EnqueueType(INamedTypeSymbol t) => EnqueueLayout(t, allowOpenStruct: false);
+
+        void EnqueueLayout(INamedTypeSymbol t, bool allowOpenStruct)
         {
             if (t.TypeKind is not (TypeKind.Class or TypeKind.Struct) || t.IsStatic) return;
             bool inCurrentAsm = SymbolEqualityComparer.Default.Equals(t.ContainingAssembly, compilation.Assembly);
             bool inVibraniumStdAsm = string.Equals(t.ContainingAssembly?.Name, "Vibranium.Std", StringComparison.Ordinal);
             if (!inCurrentAsm && !inVibraniumStdAsm) return;
             if (VibraniumSymbolHelpers.IsEmbeddedOrCompilerSynthesizedType(t)) return;
-            if (ContainsOpenTypeParameter(t)) return;
+            if (ContainsOpenTypeParameter(t) && !(allowOpenStruct && t.TypeKind == TypeKind.Struct)) return;
             if (GetTypeNestingDepth(t) > MaxGenericNestingDepth)
             {
                 var loc = t.Locations.FirstOrDefault(l => l.IsInSource);
@@ -499,11 +501,13 @@ public static class VibraniumFrontend
         foreach (var pair in module.Classes) analysisModule.Classes.Add(pair.Key, pair.Value);
         foreach (var pair in module.Signatures) analysisModule.Signatures.Add(pair.Key, pair.Value);
 
+        void EnqueueAnalysisLayout(INamedTypeSymbol type) => EnqueueLayout(type, allowOpenStruct: true);
+
         void EnqueueAnalysisType(INamedTypeSymbol type)
         {
-            EnqueueType(type);
+            EnqueueAnalysisLayout(type);
             // Lowering also queries layouts for Copy and linearity. Process these requests before it continues.
-            DrainTypeRegistrationQueue(analysisModule, typeQueue, EnqueueType, compilation, diagnostics, trustedManagedAdapterTrees);
+            DrainTypeRegistrationQueue(analysisModule, typeQueue, EnqueueAnalysisLayout, compilation, diagnostics, trustedManagedAdapterTrees);
         }
 
         AnalyzeOpenGenericDefinitions(
@@ -570,7 +574,7 @@ public static class VibraniumFrontend
         }
     }
 
-    private static int GetTypeNestingDepth(ITypeSymbol? type)
+    internal static int GetTypeNestingDepth(ITypeSymbol? type)
     {
         switch (type)
         {
@@ -952,17 +956,37 @@ public static class VibraniumFrontend
             IsInternalHelper: isInternalHelper);
     }
 
-    internal static void EnqueueTypeAndArguments(ITypeSymbol? type, Action<INamedTypeSymbol> enqueueType, bool fieldLayoutOnly = false)
+    internal static void EnqueueTypeAndArguments(ITypeSymbol? type, Action<INamedTypeSymbol> enqueueType)
     {
         if (type is not INamedTypeSymbol named) return;
         enqueueType(named);
-        // Keep direct field requests, but do not instantiate classes merely because they are generic field payloads.
-        // Their storage is a pointer; allocation and field access request the concrete class when it is used.
-        if (fieldLayoutOnly && named.TypeKind == TypeKind.Class) return;
         foreach (var argument in named.TypeArguments)
         {
-            if (!fieldLayoutOnly || argument.TypeKind != TypeKind.Class)
-                EnqueueTypeAndArguments(argument, enqueueType, fieldLayoutOnly);
+            EnqueueTypeAndArguments(argument, enqueueType);
+        }
+    }
+
+    private static void EnqueueFieldLayout(INamedTypeSymbol type, MirType layout, Action<INamedTypeSymbol> enqueueType)
+    {
+        // Preserve direct field requests. Only follow payloads stored inline; Vec, spans, optional borrows,
+        // and nested class payloads have layout and Copy rules independent of their referents.
+        enqueueType(type);
+        void EnqueueInlinePayload(int index, MirType payload)
+        {
+            if (type.TypeArguments[index] is INamedTypeSymbol argument && argument.TypeKind != TypeKind.Class)
+                EnqueueFieldLayout(argument, payload, enqueueType);
+        }
+
+        switch (layout)
+        {
+            case MirType.OptionType opt: EnqueueInlinePayload(0, opt.Inner); break;
+            case MirType.SomeWrapperType some: EnqueueInlinePayload(0, some.Inner); break;
+            case MirType.OkWrapperType ok: EnqueueInlinePayload(0, ok.Ok); break;
+            case MirType.ErrWrapperType err: EnqueueInlinePayload(0, err.Err); break;
+            case MirType.ResultType result:
+                EnqueueInlinePayload(0, result.Ok);
+                EnqueueInlinePayload(1, result.Err);
+                break;
         }
     }
 
@@ -977,14 +1001,16 @@ public static class VibraniumFrontend
         while (queue.Count > 0)
         {
             var typeSym = queue.Dequeue();
-            if (typeSym.IsStatic) continue;
-            string typeKey = VibraniumSymbolHelpers.GetTypeKey(typeSym);
+            string typeKey = typeSym.TypeKind == TypeKind.Struct
+                ? VibraniumSymbolHelpers.GetStructLayoutKey(typeSym)
+                : VibraniumSymbolHelpers.GetTypeKey(typeSym);
 
             var fields = new List<MirFieldDef>();
             foreach (var f in VibraniumSymbolHelpers.GetInstanceFields(typeSym, compilation))
             {
-                EnqueueTypeAndArguments(f.Type, enqueueType, fieldLayoutOnly: true);
-                fields.Add(new MirFieldDef(f.Name, VibraniumSymbolHelpers.MapType(f.Type, module), f.IsReadOnly));
+                var fieldType = VibraniumSymbolHelpers.MapType(f.Type, module);
+                if (f.Type is INamedTypeSymbol named) EnqueueFieldLayout(named, fieldType, enqueueType);
+                fields.Add(new MirFieldDef(f.Name, fieldType, f.IsReadOnly));
             }
 
             if (typeSym.TypeKind == TypeKind.Class)

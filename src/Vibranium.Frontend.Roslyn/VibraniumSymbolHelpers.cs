@@ -1047,7 +1047,11 @@ internal static class VibraniumSymbolHelpers
     // be mistaken for named types even in the global namespace; declaration suffixes also spell out global::.
     public static string GetTypeKey(ITypeSymbol type) => FormatTypeKey(type, TypeKeyFormat);
 
-    private static string FormatTypeKey(ITypeSymbol type, SymbolDisplayFormat format)
+    // Open field shapes use different MIR placeholders for unmanaged and move-only parameters.
+    // Unrelated generic definitions can have the same parameter ordinals but different constraints.
+    internal static string GetStructLayoutKey(INamedTypeSymbol type) => FormatTypeKey(type, TypeKeyFormat, includeCopyConstraint: true);
+
+    private static string FormatTypeKey(ITypeSymbol type, SymbolDisplayFormat format, bool includeCopyConstraint = false)
     {
         var key = new StringBuilder();
         foreach (var part in type.ToDisplayParts(format))
@@ -1067,6 +1071,7 @@ internal static class VibraniumSymbolHelpers
                 key.Append(isMethod ? "!!" : "!")
                     .Append(level.ToString(CultureInfo.InvariantCulture)).Append(':')
                     .Append(parameter.Ordinal.ToString(CultureInfo.InvariantCulture));
+                if (includeCopyConstraint) key.Append(parameter.HasUnmanagedTypeConstraint ? 'u' : 'm');
             }
             else
             {
@@ -1459,7 +1464,7 @@ internal static class VibraniumSymbolHelpers
                     onUnsupported?.Invoke(type);
                     return MirType.Int32;
                 }
-                return new MirType.StructType(GetTypeKey(named), named.IsRefLikeType);
+                return new MirType.StructType(GetStructLayoutKey(named), named.IsRefLikeType);
             }
         }
 

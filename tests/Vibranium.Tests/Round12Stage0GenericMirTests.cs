@@ -1,8 +1,11 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Vibranium.Backend.Llvm;
 using Vibranium.Compiler.Core;
+using Vibranium.Frontend.Roslyn;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -769,6 +772,22 @@ public sealed class Round12Stage0GenericMirTests
     }
 
     [Fact]
+    public Task UnusedVectorField_DoesNotDemandElementLayout() =>
+        Round11AuditAssertions.AssertDifferential("""
+            WriteLine(0);
+            public struct Tag<T> { public int Bits; }
+            public struct Table {
+                public Vec<
+                    Tag<Tag<Tag<Tag<
+                    Tag<Tag<Tag<Tag<
+                    Tag<Tag<Tag<Tag<
+                    Tag<Tag<Tag<Tag<
+                    Tag<int>
+                    >>>> >>>> >>>> >>>> > Items;
+            }
+            """, "0\n", includeSelf: false);
+
+    [Fact]
     public void UnconstructedRecursiveNestedGenericField_TerminatesWithSubsetCut()
     {
         string temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"vibranium-generic-mir-nested-{System.Guid.NewGuid():N}");
@@ -785,12 +804,33 @@ public sealed class Round12Stage0GenericMirTests
             var stage0 = Round11AuditAssertions.Run(Round11AuditAssertions.DotnetExe, typeof(Vibranium.Cli.VibraniumCompilerDriver).Assembly.Location,
                 "emit-ll", path, "--sysroot", System.IO.Path.Combine(Round11AuditAssertions.RepoRoot, "src"), "-o", System.IO.Path.Combine(temp, "stage0.ll"));
             Assert.NotEqual(0, stage0.Exit);
-            Assert.Contains("VIB000", stage0.Out + stage0.Err);
+            Assert.Contains(
+                "error VIB000: Types nested inside a generic type are not supported in Vibranium v0.2; declare the type at namespace level.",
+                stage0.Out + stage0.Err, System.StringComparison.Ordinal);
         }
         finally
         {
             System.IO.Directory.Delete(temp, recursive: true);
         }
+    }
+
+    // A generic containing type is needed to contribute depth, but the subset cuts that declaration.
+    // Test the depth calculation with a closed Roslyn symbol independently of the declaration cut.
+    [Theory]
+    [InlineData(16)]
+    [InlineData(17)]
+    public void ClosedNestedType_DepthIncludesContainingTypeArgument(int expectedDepth)
+    {
+        var compilation = CSharpCompilation.Create("NestedTypeDepth",
+            new[] { CSharpSyntaxTree.ParseText("public struct Tag<T> { } public class Host<T> { public struct Nested { } }") },
+            new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) },
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        var tag = compilation.GetTypeByMetadataName("Tag`1")!;
+        ITypeSymbol payload = compilation.GetSpecialType(SpecialType.System_Int32);
+        for (int depth = 1; depth < expectedDepth; depth++) payload = tag.Construct(payload);
+        var nested = compilation.GetTypeByMetadataName("Host`1")!.Construct(payload).GetTypeMembers("Nested").Single();
+        Assert.Equal(expectedDepth, VibraniumFrontend.GetTypeNestingDepth(nested));
     }
 
     private const string UNUSED_LOCAL_MOVES_BORROWED = """
@@ -823,7 +863,14 @@ public sealed class Round12Stage0GenericMirTests
     [Theory]
     [InlineData("direct", UNUSED_LOCAL_MOVES_BORROWED)]
     [InlineData("nested_option_field", UNUSED_NESTED_LOCAL_MOVES_BORROWED)]
-    public Task UninstantiatedLocalFunction_RejectsMoveFromBorrowedAggregate(string shape, string source) =>
+    [InlineData("open_struct", """
+        WriteLine(0);
+        public struct Bag<T> where T : unmanaged { public Vec<T> Items; }
+        static class H {
+            public static Bag<T> Bad<T>(in Bag<T> x) where T : unmanaged => x;
+        }
+        """)]
+    public Task DefinitionSite_RejectsMoveFromBorrowedAggregate(string shape, string source) =>
         Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB005");
 
     private const string UNUSED_LOCAL_CALLS_CLOSED_CALLEE = """
