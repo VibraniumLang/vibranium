@@ -54,6 +54,14 @@ public sealed class Round12RuleWitnessSelfFixTests
     [InlineData("WriteLine(MakeBox(7).First());\nstatic Box MakeBox(int v) => new Box(v);\n" + BoxHolder, "7\n")]
     [InlineData("var b = new Box(7);\nWriteLine(b.First());\nstruct Box { public Holder H; public Box(int v) { H = new Holder(v); } public readonly ref readonly int First() => ref H.Items[0]; }\nsealed class Holder { public Vec<int> Items; public Holder(int v) { Items = [v, v + 1]; } }\n", "7\n")]
     [InlineData("WriteLine(MakeBox(7).Items[1]);\nstatic Box MakeBox(int v) => new Box(v);\nstruct Box { public Holder H; public Box(int v) { H = new Holder(v); } public readonly ReadOnlySpan<int> Items => H.Items.AsReadOnlySpan(); }\nsealed class Holder { public Vec<int> Items; public Holder(int v) { Items = [v, v + 1]; } }\n", "8\n")]
+    // fp-struct-this-depth2: the second field reaches the class behind `this`.
+    [InlineData("""
+        var b = new Box2(7);
+        WriteLine(b.First());
+        struct Box2 { public Mid M; public Box2(int v) { M = new Mid(new Holder(v)); } public ref int First() => ref M.H.Items[0]; }
+        struct Mid(Holder h) { public Holder H = h; }
+        sealed class Holder(int v) { public Vec<int> Items = [v, v + 1]; }
+        """, "7\n")]
     public Task R3_3_ReturnProvenance_Accept_StructThisClassField(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 
     // V4: using the value of an assignment moves a Span<T> destination; the later use is VIB001 on every frontend.
