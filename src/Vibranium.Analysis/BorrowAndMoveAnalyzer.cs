@@ -3377,7 +3377,7 @@ public static class BorrowAndMoveAnalyzer
 
             // The final projection gives the type being stored, not the type of the carrier used to reach it.
             // Reading through a borrow does not put that borrow into a scalar (or other non-borrowing value).
-            MirType? storedType = destPlace.Projections[^1] switch
+            MirType? storedType = destPlace.Projections[destPlace.Projections.Count - 1] switch
             {
                 MirProjection.Deref d => d.ResultType,
                 MirProjection.Field f => f.FieldType,
