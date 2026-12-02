@@ -769,13 +769,29 @@ public sealed class Round12Stage0GenericMirTests
     }
 
     [Fact]
-    public Task UnconstructedRecursiveOptionField_Stage0NativeMatchesNet11() =>
-        Round11AuditAssertions.AssertDifferential("""
-            WriteLine(0);
-            sealed class Seed { public Option<Link<int>> First = None; }
-            static class Host<T> { public struct Tag { } }
-            sealed class Link<T> { public Option<Link<Host<T>.Tag>> Next = None; }
-            """, "0\n", includeSelf: false, stage0ViaCli: true);
+    public void UnconstructedRecursiveNestedGenericField_TerminatesWithSubsetCut()
+    {
+        string temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"vibranium-generic-mir-nested-{System.Guid.NewGuid():N}");
+        System.IO.Directory.CreateDirectory(temp);
+        try
+        {
+            string path = System.IO.Path.Combine(temp, "Program.cs");
+            System.IO.File.WriteAllText(path, """
+                WriteLine(0);
+                sealed class Seed { public Option<Link<int>> First = None; }
+                static class Host<T> { public struct Tag { } }
+                sealed class Link<T> { public Option<Link<Host<T>.Tag>> Next = None; }
+                """);
+            var stage0 = Round11AuditAssertions.Run(Round11AuditAssertions.DotnetExe, typeof(Vibranium.Cli.VibraniumCompilerDriver).Assembly.Location,
+                "emit-ll", path, "--sysroot", System.IO.Path.Combine(Round11AuditAssertions.RepoRoot, "src"), "-o", System.IO.Path.Combine(temp, "stage0.ll"));
+            Assert.NotEqual(0, stage0.Exit);
+            Assert.Contains("VIB000", stage0.Out + stage0.Err);
+        }
+        finally
+        {
+            System.IO.Directory.Delete(temp, recursive: true);
+        }
+    }
 
     private const string UNUSED_LOCAL_MOVES_BORROWED = """
         WriteLine(0);

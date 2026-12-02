@@ -320,7 +320,7 @@ internal static class Round11AuditAssertions
         finally {Directory.Delete(temp,recursive:true);}
     }
 
-    internal static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = true, string? expectedWarning = null, bool includeSelf = true, bool stage0ViaCli = false)
+    internal static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = true, string? expectedWarning = null, bool includeSelf = true)
     {
         string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r11-audit-diff-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temp);
@@ -336,13 +336,10 @@ internal static class Round11AuditAssertions
                 Assert.NotEmpty(sourceDiagnostics);
                 Assert.All(sourceDiagnostics, d => { Assert.Equal(expectedWarning, d.Id); Assert.Equal(DiagnosticSeverity.Warning, d.Severity); });
             }
-            if (!stage0ViaCli)
-            {
-                var frontend = VibraniumFrontend.CompileAndCheck(compilation);
-                Assert.Empty(frontend.Diagnostics);
-                var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
-                Assert.Empty(analyzer);
-            }
+            var frontend = VibraniumFrontend.CompileAndCheck(compilation);
+            Assert.Empty(frontend.Diagnostics);
+            var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
+            Assert.Empty(analyzer);
             string dll = Path.Combine(temp, "Round11AuditManaged.dll");
             string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
             var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
@@ -357,20 +354,10 @@ internal static class Round11AuditAssertions
             var managed = Run(DotnetExe, dll);
             Assert.Equal((expectedExit, expected, expectedError), managed);
 
+            var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
+            Assert.True(stage0.Success, string.Join("\n", stage0.Errors));
             string c0Ir = Path.Combine(temp, "stage0.ll");
-            if (stage0ViaCli)
-            {
-                // Put the frontend itself under Run's subprocess timeout for regressions that used to hang.
-                var stage0 = Run(DotnetExe, typeof(VibraniumCompilerDriver).Assembly.Location, "emit-ll", path,
-                    "--sysroot", Path.Combine(RepoRoot, "src"), "--asan", "-o", c0Ir);
-                Assert.True(stage0.Exit == 0, stage0.Out + stage0.Err);
-            }
-            else
-            {
-                var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
-                Assert.True(stage0.Success, string.Join("\n", stage0.Errors));
-                File.WriteAllText(c0Ir, stage0.LlvmIr);
-            }
+            File.WriteAllText(c0Ir, stage0.LlvmIr);
             string selfIr = Path.Combine(temp, "self.ll");
             if (includeSelf)
             {
