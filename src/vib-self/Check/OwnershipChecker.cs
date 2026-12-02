@@ -23,6 +23,9 @@ public readonly struct Loan
     public readonly int Field1;
     public readonly int IsMut;
     public readonly int IsReserved;
+    // A literal, field-only place deeper than the two-field summary, or -1.
+    // Copies may keep this prefix; appending to a summary cannot create one.
+    public readonly int PlaceId;
 
     public int IsActiveMut => (IsMut != 0 && IsReserved == 0) ? 1 : 0;
 
@@ -34,9 +37,10 @@ public readonly struct Loan
         Field1 = field1;
         IsMut = isMut;
         IsReserved = 0;
+        PlaceId = -1;
     }
 
-    public Loan(int kind, int rootLocalId, int field0, int field1, int isMut, int isReserved)
+    public Loan(int kind, int rootLocalId, int field0, int field1, int isMut, int isReserved, int placeId)
     {
         Kind = kind;
         RootLocalId = rootLocalId;
@@ -44,15 +48,16 @@ public readonly struct Loan
         Field1 = field1;
         IsMut = isMut;
         IsReserved = isMut != 0 ? isReserved : 0;
+        PlaceId = placeId;
     }
 
     public Loan AsActivated() =>
-        IsReserved != 0 ? new Loan(Kind, RootLocalId, Field0, Field1, IsMut, 0) : this;
+        IsReserved != 0 ? new Loan(Kind, RootLocalId, Field0, Field1, IsMut, 0, PlaceId) : this;
 
     public bool EqualsLoan(Loan other) =>
         Kind == other.Kind && RootLocalId == other.RootLocalId &&
         Field0 == other.Field0 && Field1 == other.Field1 &&
-        IsMut == other.IsMut && IsReserved == other.IsReserved;
+        IsMut == other.IsMut && IsReserved == other.IsReserved && PlaceId == other.PlaceId;
 }
 
 public readonly struct ArgBorrowSummary
@@ -1942,7 +1947,7 @@ public static class OwnershipChecker
                             Loan baseLoan = curLoans[i].LoanVal;
                             if (baseLoan.Kind == LoanKinds.RefAccessPath) continue;
                             AddLoanUnique(baseLoan.Kind == LoanKinds.Place
-                                ? new Loan(LoanKinds.Place, baseLoan.RootLocalId, baseLoan.Field0, baseLoan.Field1, 0, 0)
+                                ? new Loan(LoanKinds.Place, baseLoan.RootLocalId, baseLoan.Field0, baseLoan.Field1, 0, 0, baseLoan.PlaceId)
                                 : baseLoan, ref rhsLoans);
                         }
                         if (inst.C > 0)
@@ -2408,7 +2413,7 @@ public static class OwnershipChecker
                             if (f0 == -1) f0 = SealedField;
                             else if (f0 >= 0 && f1 == -1) f1 = SealedField;
                         }
-                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, f0, f1, ln.IsMut, 0), ref rhsLoans);
+                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, f0, f1, ln.IsMut, 0, ln.PlaceId), ref rhsLoans);
                     }
                     if (argRejectedShared && IsTempCarrier(inst.RefDestLocalId, in fn, in mir))
                         AddLoanUnique(new Loan(LoanKinds.RejectedSharedMutation, -1, -1, -1, 0), ref rhsLoans);
@@ -2419,7 +2424,7 @@ public static class OwnershipChecker
         _ = isTwoPhase;
         if (emitDiags)
         {
-            CheckPairwiseCallOverlap(in argPool, in argSummaries, in ta, ref diags);
+            CheckPairwiseCallOverlap(in argPool, in argSummaries, in mir, in ta, ref diags);
         }
 
         if (inst.RefDestLocalId >= 0)
@@ -2632,6 +2637,7 @@ public static class OwnershipChecker
     private static void CheckPairwiseCallOverlap(
         in Vec<Loan> pool,
         in Vec<ArgBorrowSummary> summaries,
+        in MirModuleArena mir,
         in TokenArena ta,
         ref DiagnosticBag diags)
     {
@@ -2642,7 +2648,7 @@ public static class OwnershipChecker
             {
                 ArgBorrowSummary sj = summaries[j];
                 if (si.IsMut == 0 && sj.IsMut == 0) continue;
-                if (SummaryLoansOverlap(in pool, si, sj))
+                if (SummaryLoansOverlap(in pool, si, sj, in mir))
                 {
                     diags.ReportTok(VibCodes.OverlappingCallBorrows, ta.Tokens[sj.TokIdx], "Overlapping borrows in a single call where at least one borrow is exclusive."u8);
                     return;
@@ -2651,7 +2657,7 @@ public static class OwnershipChecker
         }
     }
 
-    private static bool SummaryLoansOverlap(in Vec<Loan> pool, ArgBorrowSummary a, ArgBorrowSummary b)
+    private static bool SummaryLoansOverlap(in Vec<Loan> pool, ArgBorrowSummary a, ArgBorrowSummary b, in MirModuleArena mir)
     {
         for (int i = 0; i < a.LoanCount; i++)
         {
@@ -2664,7 +2670,7 @@ public static class OwnershipChecker
                     return true;
                 }
                 if (la.Kind == LoanKinds.Place && lb.Kind == LoanKinds.Place &&
-                    PathsOverlap(la.RootLocalId, la.Field0, la.Field1, lb.RootLocalId, lb.Field0, lb.Field1))
+                    LoansOverlap(in la, in lb, in mir))
                 {
                     return true;
                 }
@@ -2673,13 +2679,23 @@ public static class OwnershipChecker
         return false;
     }
 
-    private static bool PathsOverlap(int r1, int f10, int f11, int r2, int f20, int f21)
+    private static bool LoansOverlap(in Loan a, in Loan b, in MirModuleArena mir)
     {
-        if (r1 != r2) return false;
-        if (f10 < 0 || f20 < 0) return true;
-        if (f10 != f20) return false;
-        if (f11 < 0 || f21 < 0) return true;
-        return f11 == f21;
+        if (a.RootLocalId != b.RootLocalId) return false;
+        if (a.PlaceId >= 0 && b.PlaceId >= 0)
+        {
+            MirPlace ap = mir.Places[a.PlaceId];
+            MirPlace bp = mir.Places[b.PlaceId];
+            int count = ap.ProjCount < bp.ProjCount ? ap.ProjCount : bp.ProjCount;
+            for (int i = 0; i < count; i++)
+            {
+                if (mir.Projs[ap.ProjStart + i].FieldIdx != mir.Projs[bp.ProjStart + i].FieldIdx) return false;
+            }
+            return true;
+        }
+        if (a.Field0 < 0 || b.Field0 < 0) return true;
+        if (a.Field0 != b.Field0) return false;
+        return a.Field1 < 0 || b.Field1 < 0 || a.Field1 == b.Field1;
     }
 
     private static bool IsMutatingThroughShared(
@@ -2817,20 +2833,8 @@ public static class OwnershipChecker
         bool isAssignmentTargetSnapshot)
     {
         MirPlace pl = mir.Places[placeId];
-        int f0 = -1;
-        int f1 = -1;
         bool startsWithDeref = pl.ProjCount > 0 && mir.Projs[pl.ProjStart].Kind == MirProjKinds.Deref;
-
-        int projIdx = startsWithDeref ? 1 : 0;
-        if (projIdx < pl.ProjCount && mir.Projs[pl.ProjStart + projIdx].Kind == MirProjKinds.Field)
-        {
-            f0 = mir.Projs[pl.ProjStart + projIdx].FieldIdx;
-            projIdx += 1;
-            if (projIdx < pl.ProjCount && mir.Projs[pl.ProjStart + projIdx].Kind == MirProjKinds.Field)
-            {
-                f1 = mir.Projs[pl.ProjStart + projIdx].FieldIdx;
-            }
-        }
+        int fieldCount = PlaceFieldChain(in pl, in mir, out int f0, out int f1, out _);
 
         int resBit = (isMut && isReserved) ? 1 : 0;
         for (int i = 0; i < curLoans.Count; i++)
@@ -2842,14 +2846,14 @@ public static class OwnershipChecker
             {
                 int nf0 = baseLoan.Field0;
                 int nf1 = baseLoan.Field1;
-                // Only an open end can be refined, never a sealed call result.
+                // Only an open end can be refined, never a sealed call result or an exact chain.
                 if (nf0 == -1 && f0 >= 0) { nf0 = f0; nf1 = f1; }
                 else if (nf0 >= 0 && nf1 == -1 && f0 >= 0) { nf1 = f0; }
                 // Each inherited loan keeps its own exclusivity under a mutable borrow, and a shared borrow makes every loan
                 // shared (Roslyn ComputeLoansForPlaceBorrow, BorrowAndMoveAnalyzer.cs:3240,3246, `inherited.IsExclusive`). The
                 // borrow's own loan on the place, added below, is the exclusive one; a shared `in` argument's loan stays shared.
                 int outMut = isMut ? baseLoan.IsMut : 0;
-                AddLoanUnique(new Loan(LoanKinds.Place, baseLoan.RootLocalId, nf0, nf1, outMut, resBit), ref outLoans);
+                AddLoanUnique(new Loan(LoanKinds.Place, baseLoan.RootLocalId, nf0, nf1, outMut, resBit, baseLoan.PlaceId), ref outLoans);
             }
             else
             {
@@ -2865,7 +2869,8 @@ public static class OwnershipChecker
         }
         else
         {
-            AddLoanUnique(new Loan(LoanKinds.Place, pl.LocalId, f0, f1, isMut ? 1 : 0, resBit), ref outLoans);
+            AddLoanUnique(new Loan(LoanKinds.Place, pl.LocalId, f0, f1, isMut ? 1 : 0, resBit,
+                ExactFieldPlace(placeId, fieldCount, in mir)), ref outLoans);
         }
     }
 
@@ -3069,8 +3074,11 @@ public static class OwnershipChecker
             idx += 1;
         }
         open = idx == pl.ProjCount;
-        return count > 2 ? 2 : count;
+        return count;
     }
+
+    private static int ExactFieldPlace(int placeId, int fieldCount, in MirModuleArena mir) =>
+        fieldCount > 2 && fieldCount == mir.Places[placeId].ProjCount ? placeId : -1;
 
     // N105: the place a use of `placeId` reaches. A reserving temp stands for the place it reserved, hop by hop, keeping
     // the use's leading fields after each temp's deref (an element reservation keeps none). Returns the root local; the
@@ -3302,14 +3310,6 @@ public static class OwnershipChecker
     {
         rejectedOwner = -1;
         MirPlace place = mir.Places[placeId];
-        int field0 = -1;
-        int field1 = -1;
-        if (place.ProjCount > 0 && mir.Projs[place.ProjStart].Kind == MirProjKinds.Field)
-        {
-            field0 = mir.Projs[place.ProjStart].FieldIdx;
-            if (place.ProjCount > 1 && mir.Projs[place.ProjStart + 1].Kind == MirProjKinds.Field)
-                field1 = mir.Projs[place.ProjStart + 1].FieldIdx;
-        }
         MirLocal source = mir.Locals[fn.LocalStart + place.LocalId];
         bool throughBorrow = (place.ProjCount > 0 && mir.Projs[place.ProjStart].Kind == MirProjKinds.Deref) ||
             (source.Flags & MirLocalFlags.IsBorrowedBind) != 0 || source.Mode != PassMode.ByValue;
@@ -3317,7 +3317,10 @@ public static class OwnershipChecker
         if (throughBorrow)
             ComputeLoansForPlaceBorrow(placeId, isMut: false, in curLoans, in mir, ref targets);
         else
-            targets.Push(new Loan(LoanKinds.Place, place.LocalId, field0, field1, 0));
+        {
+            int fieldCount = PlaceFieldChain(in place, in mir, out int field0, out int field1, out _);
+            targets.Push(new Loan(LoanKinds.Place, place.LocalId, field0, field1, 0, 0, ExactFieldPlace(placeId, fieldCount, in mir)));
+        }
 
         // N105: a use through a reserving temp reaches the place it reserved (Roslyn ResolveReservations).
         int reservedCarrier = throughBorrow ? ResolveReservedPath(placeId, in fn, in mir, out _, out _) : place.LocalId;
@@ -3346,7 +3349,7 @@ public static class OwnershipChecker
             {
                 Loan moving = targets[target];
                 if (moving.Kind == LoanKinds.Place &&
-                    PathsOverlap(moving.RootLocalId, moving.Field0, moving.Field1, loan.RootLocalId, loan.Field0, loan.Field1))
+                    LoansOverlap(in moving, in loan, in mir))
                 {
                     overlappingOwner = moving.RootLocalId;
                     break;
@@ -3472,7 +3475,7 @@ public static class OwnershipChecker
                 Loan tl = targetLoans[t];
                 bool tlInForce = (isExclusive && tl.IsMut != 0) ? inForceExcl : inForceAny;
                 if (tl.Kind == LoanKinds.Place && tlInForce &&
-                    PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
+                    LoansOverlap(in active, in tl, in mir))
                 {
                     diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Borrow conflicts with an active borrow."u8);
                     return;
@@ -3521,18 +3524,6 @@ public static class OwnershipChecker
         MirPlace tpl = mir.Places[targetPlaceId];
         bool writesWholeLocal = tpl.ProjCount == 0;
 
-        // If writing/moving whole local `x`, check direct loans on `x` (NOT transitive loans that `x` itself holds when `x` is a cursor being reassigned!)
-        int f0 = -1;
-        int f1 = -1;
-        if (!writesWholeLocal && mir.Projs[tpl.ProjStart].Kind == MirProjKinds.Field)
-        {
-            f0 = mir.Projs[tpl.ProjStart].FieldIdx;
-            if (tpl.ProjCount > 1 && mir.Projs[tpl.ProjStart + 1].Kind == MirProjKinds.Field)
-            {
-                f1 = mir.Projs[tpl.ProjStart + 1].FieldIdx;
-            }
-        }
-
         MirLocal rootLoc = mir.Locals[fn.LocalStart + tpl.LocalId];
         bool isRebindingViewParam = !isMove && writesWholeLocal &&
             (rootLoc.Flags & MirLocalFlags.IsParam) != 0 &&
@@ -3548,8 +3539,16 @@ public static class OwnershipChecker
             // N105: a write through a reserving temp writes the place it reserved (Roslyn ResolveReservations). Only a
             // write through the temp gets here (throughCarrier needs a projection), never a whole write of the temp.
             carrier = ResolveReservedPath(targetPlaceId, in fn, in mir, out int rf0, out int rf1);
+            // This synthesized target has only the summary, not the reservation's own exact place.
             if (carrier != tpl.LocalId) AddLoanUnique(new Loan(LoanKinds.Place, carrier, rf0, rf1, 1), ref derefTargetLoans);
         }
+
+        // A whole-local write checks direct loans on the local, not its transitive loans (e.g. when rebinding a cursor).
+        int f0 = -1;
+        int f1 = -1;
+        int fieldCount = !throughCarrier && !writesWholeLocal && mir.Projs[tpl.ProjStart].Kind == MirProjKinds.Field
+            ? PlaceFieldChain(in tpl, in mir, out f0, out f1, out _) : 0;
+        Loan directTarget = new Loan(LoanKinds.Place, tpl.LocalId, f0, f1, 1, 0, ExactFieldPlace(targetPlaceId, fieldCount, in mir));
 
         // N141: an exclusive target loan only suspends an exclusive ancestor; a shared target loan any ancestor.
         int memoLive = -1;
@@ -3592,7 +3591,7 @@ public static class OwnershipChecker
                 {
                     Loan tl = derefTargetLoans[t];
                     bool tlInForce = tl.IsMut != 0 ? inForceExcl : inForceAny;
-                    if (tl.Kind == LoanKinds.Place && tlInForce && PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
+                    if (tl.Kind == LoanKinds.Place && tlInForce && LoansOverlap(in active, in tl, in mir))
                     {
                         if (emitDiags) diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot mutate through reference while borrowed by another live reference."u8);
                         return true;
@@ -3601,7 +3600,7 @@ public static class OwnershipChecker
             }
             else if (!isRebindingViewParam)
             {
-                if (PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tpl.LocalId, f0, f1))
+                if (LoansOverlap(in active, in directTarget, in mir))
                 {
                     if (emitDiags) diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, isMove ? "Cannot move value while borrowed."u8 : "Cannot mutate value while borrowed."u8);
                     return true;
@@ -3673,7 +3672,7 @@ public static class OwnershipChecker
                 {
                     Loan tl = targetLoans[t];
                     bool tlInForce = tl.IsMut != 0 ? inForceExcl : inForceAny;
-                    if (tl.Kind == LoanKinds.Place && tlInForce && PathsOverlap(active.RootLocalId, active.Field0, active.Field1, tl.RootLocalId, tl.Field0, tl.Field1))
+                    if (tl.Kind == LoanKinds.Place && tlInForce && LoansOverlap(in active, in tl, in mir))
                     {
                         diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot mutate through cursor while borrowed."u8);
                         return;
@@ -3871,8 +3870,8 @@ public static class OwnershipChecker
     // its borrowed `this`. A loan whose field path reaches storage behind an
     // indirection (a class object, a Vec buffer or a view) is not the struct's
     // own frame storage, so it may escape with `this` (Stage-0's
-    // DoesStructSelfLoanProjectThroughIndirection). Loans keep two field
-    // levels; a deeper struct-only prefix or a seal before any indirection stays rejected.
+    // DoesStructSelfLoanProjectThroughIndirection). This walk uses the two-field
+    // summary; a deeper struct-only prefix or a seal before any indirection stays rejected.
     private static bool DoesStructThisLoanProjectThroughIndirection(in MirLocal root, in Loan loan, in TypeTable types)
     {
         if ((root.Flags & MirLocalFlags.IsParam) == 0 || (root.Flags & MirLocalFlags.IsScoped) != 0) return false;

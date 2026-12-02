@@ -3822,8 +3822,30 @@ public sealed class Round12RefCycleTests
 
     internal static int[] ControlVib003Lines(string shape) => shape == DistinctResultsRow ? [4, 5] : [];
 
+    private static string DeepLocal(string body, string extra = "") => $$"""
+        var value = new L1(new L2(new L3(new L4(1, 2), 3), 4), 5);
+        {{body}}
+        {{extra}}
+        public struct L4(int x, int y) { public int X = x; public int Y = y; }
+        public struct L3(L4 c, int s3) { public L4 C = c; public int S3 = s3; }
+        public struct L2(L3 b, int s2) { public L3 B = b; public int S2 = s2; }
+        public struct L1(L2 a, int s1) { public L2 A = a; public int S1 = s1; }
+        """;
+
+    private const string DeepRefAdd = "static int Add(ref int a, ref int b) { a += 1; return a + b; }";
+
     public static IEnumerable<object[]> ControlRows()
     {
+        yield return ["fp-local-depth4-same-leaf", DeepLocal(
+            "ref readonly int ro = ref value.A.B.C.X; value.A.B.C.X = 7; WriteLine(ro);"), "VIB003"];
+        yield return ["fp-local-depth4-prefix", DeepLocal(
+            "ref readonly int ro = ref value.A.B.C.X; value.A.B.C = new L4(8, 9); WriteLine(ro);"), "VIB003"];
+        yield return ["fp-local-depth4-ref-args-same", DeepLocal(
+            "WriteLine(Add(ref value.A.B.C.X, ref value.A.B.C.X));", DeepRefAdd), "VIB002"];
+        // D4 with a common two-field prefix: refinement of a summary is not an exact chain.
+        yield return ["fp-reborrow-depth4-sibling", DeepLocal(
+            "ref L1 r = ref value; ref int a = ref r.A.B.C.X; r.A.B.C.Y = 7; WriteLine(a);"), "VIB003"];
+
         yield return ["fp-call-other-arg-subplace", OtherArgumentSubplace("return ref b.A.B;"), "VIB003"];
         yield return ["fp-call-mixed-returns", OtherArgumentSubplace("if (whole) return ref a; return ref b.A.B;"), "VIB003"];
         yield return ["fp-call-same-result-sibling", $$"""
@@ -4091,6 +4113,13 @@ public sealed class Round12RefCycleTests
 
     public static IEnumerable<object[]> AcceptedRows()
     {
+        yield return ["fp-local-depth3-sibling", DeepLocal(
+            "ref readonly int ro = ref value.A.B.S3; value.A.B.C = new L4(8, 9); WriteLine(ro);"), "3\n"];
+        yield return ["fp-local-depth4-sibling", DeepLocal(
+            "ref readonly int ro = ref value.A.B.C.X; value.A.B.C.Y = 7; WriteLine(ro);"), "1\n"];
+        yield return ["fp-local-depth4-ref-args", DeepLocal(
+            "WriteLine(Add(ref value.A.B.C.X, ref value.A.B.C.Y));", DeepRefAdd), "4\n"];
+
         yield return ["c04-only-rx-after", """
             Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
             ref Option<Node> rx = ref a;

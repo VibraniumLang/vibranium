@@ -106,6 +106,23 @@ public sealed class Round12SelfRefCycleConservativeTests
     }
 
     [Fact]
+    public async Task StructThisThirdFieldIndirection_HasExactFrontendIds()
+    {
+        // This escape walk intentionally still sees only the first two fields.
+        const string shape = "fp-struct-this-depth3";
+        const string source = """
+            var b = new Box3(7);
+            WriteLine(b.First());
+            struct Box3 { public Mid M; public Box3(int v) { M = new Mid(new Inner(new Holder(v))); } public ref int First() => ref M.In.H.Items[0]; }
+            struct Mid(Inner inner) { public Inner In = inner; }
+            struct Inner(Holder h) { public Holder H = h; }
+            sealed class Holder(int v) { public Vec<int> Items = [v, v + 1]; }
+            """;
+        await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "");
+        SelfRefCycleParity.AssertSelfIds(shape, source, "VIB007");
+    }
+
+    [Fact]
     public void StackAllocationIdCollision_DoesNotSuspendRefRepointSnapshot()
     {
         // r is local 1. The second Span literal is stack allocation 1, not a borrow through r.
