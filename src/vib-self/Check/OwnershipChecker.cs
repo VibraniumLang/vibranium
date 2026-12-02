@@ -102,6 +102,34 @@ public static class OwnershipChecker
     private const int InitOk = 2;
     private const int InitMoved = 3;
 
+    private const byte BorrowUnreached = 0;
+    private const byte BorrowClean = 1;
+    private const byte BorrowDirty = 2;
+
+    // An opaque call result cannot refine its argument loan past this point.
+    private const int SealedField = -2;
+
+    private struct MoveRejections
+    {
+        private Vec<int> _byOperand;
+        public int Count;
+
+        public MoveRejections(int operandCount)
+        {
+            _byOperand = new Vec<int>(operandCount);
+            _byOperand.Resize(operandCount, 0);
+            Count = 0;
+        }
+
+        public readonly int Get(int operandId) => _byOperand[operandId];
+
+        public void Set(int operandId, int encodedOwner)
+        {
+            if (_byOperand[operandId] == 0 && encodedOwner != 0) Count += 1;
+            _byOperand[operandId] = encodedOwner;
+        }
+    }
+
     public static void CheckModule(
         in AstArena ast,
         in TokenArena ta,
@@ -137,8 +165,7 @@ public static class OwnershipChecker
         // positive for call-activation rejection, negative for ordinary loans.
         // The sign preserves the more specific activation diagnostic when its
         // precheck uses a longer operand lifetime than the ordinary move check.
-        var rejectedMoves = new Vec<int>(mir.Operands.Count);
-        rejectedMoves.Resize(mir.Operands.Count, 0);
+        var rejectedMoves = new MoveRejections(mir.Operands.Count);
 
         int livenessStride = fn.LocalCount;
         var liveIn = new Vec<byte>(fn.BlockCount * livenessStride);
@@ -147,7 +174,7 @@ public static class OwnershipChecker
         liveOut.Resize(fn.BlockCount * livenessStride, 0);
         ComputeBackwardLiveness(in fn, in mir, ref liveIn, ref liveOut);
 
-        RunBorrowAndMutabilityPass(in fn, in ast, in ta, in types, in mir, in liveIn, in liveOut, in names, ref rejectedMoves, ref diags);
+        RunBorrowAndMutabilityPass(in fn, in ast, in ta, in types, in mir, in liveOut, in names, ref rejectedMoves, ref diags);
         RunMoveAndLinearityPass(in fn, in ast, in ta, in types, in mir, in rejectedMoves, ref diags);
     }
 
@@ -161,7 +188,7 @@ public static class OwnershipChecker
         in TokenArena ta,
         in TypeTable types,
         in MirModuleArena mir,
-        in Vec<int> rejectedMoves,
+        in MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         int lc = fn.LocalCount;
@@ -306,7 +333,7 @@ public static class OwnershipChecker
         ref Vec<byte> inInit,
         ref Vec<byte> inLin,
         ref bool changed,
-        in Vec<int> rejectedMoves,
+        in MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         int lc = fn.LocalCount;
@@ -782,7 +809,7 @@ public static class OwnershipChecker
         in Vec<int> snapshots,
         ref Vec<byte> curInit,
         ref Vec<byte> curLin,
-        in Vec<int> rejectedMoves,
+        in MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         if (opId < 0) return;
@@ -808,7 +835,7 @@ public static class OwnershipChecker
             diags.ReportTok(VibCodes.IllegalFieldMove, tok, "Cannot move non-Copy value out of a field, indexed element, or borrowed place."u8);
         }
 
-        int rejection = rejectedMoves[opId];
+        int rejection = rejectedMoves.Get(opId);
         if (rejection != 0)
         {
             // The failed consuming operand owns this obligation's error. Keep
@@ -1015,6 +1042,73 @@ public static class OwnershipChecker
     // Pass 2: Backward Local Liveness for Non-Lexical Lifetimes (NLL)
     // =========================================================================
 
+    private readonly struct LivenessEdges
+    {
+        public readonly int First;
+        public readonly int FirstDefinedLocal;
+        public readonly int Second;
+        public readonly int SecondDefinedLocal;
+
+        public LivenessEdges(int first, int firstDefinedLocal, int second, int secondDefinedLocal)
+        {
+            First = first;
+            FirstDefinedLocal = firstDefinedLocal;
+            Second = second;
+            SecondDefinedLocal = secondDefinedLocal;
+        }
+    }
+
+    private static LivenessEdges GetLivenessEdges(in MirTerm term)
+    {
+        // Pattern bindings are defined only on their corresponding edges.
+        switch (term.Kind)
+        {
+            case MirTermKind.Goto: return new LivenessEdges(term.A, -1, -1, -1);
+            case MirTermKind.Branch: return new LivenessEdges(term.B, -1, term.C, -1);
+            case MirTermKind.MatchOption: return new LivenessEdges(term.C, term.B, term.D, -1);
+            case MirTermKind.MatchResult: return new LivenessEdges(term.C, term.B, term.E, term.D);
+            case MirTermKind.GuardResultIsErr: return new LivenessEdges(term.D, term.C, term.E, term.B);
+            case MirTermKind.GuardOptionIsNone: return new LivenessEdges(term.C, -1, term.D, term.B);
+            default: return new LivenessEdges(-1, -1, -1, -1);
+        }
+    }
+
+    private static Vec<int> LivenessPostorder(in Vec<LivenessEdges> edges)
+    {
+        var order = new Vec<int>(edges.Count);
+        var stack = new Vec<int>(edges.Count);
+        var visit = new Vec<byte>(edges.Count);
+        visit.Resize(edges.Count, 0);
+        // Iterate all roots, including disconnected blocks as in the original liveness pass.
+        for (int root = 0; root < edges.Count; root++)
+        {
+            if (visit[root] != 0) continue;
+            visit[root] = 1;
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                int top = stack.Count - 1;
+                int b = stack[top];
+                int step = visit[b];
+                if (step == 3)
+                {
+                    order.Push(b);
+                    stack.Truncate(top);
+                    continue;
+                }
+                LivenessEdges edge = edges[b];
+                int succ = step == 1 ? edge.First : edge.Second;
+                visit[b] = (byte)(step + 1);
+                if (succ >= 0 && visit[succ] == 0)
+                {
+                    visit[succ] = 1;
+                    stack.Push(succ);
+                }
+            }
+        }
+        return order;
+    }
+
     private static void ComputeBackwardLiveness(
         in MirFunc fn,
         in MirModuleArena mir,
@@ -1023,74 +1117,65 @@ public static class OwnershipChecker
     {
         int lc = fn.LocalCount;
         int bc = fn.BlockCount;
+        var edges = new Vec<LivenessEdges>(bc);
+        for (int b = 0; b < bc; b++)
+        {
+            MirTerm term = mir.Blocks[fn.BlockStart + b].Term;
+            edges.Push(GetLivenessEdges(in term));
+        }
+        var order = LivenessPostorder(in edges);
         var cur = new Vec<byte>(lc);
         cur.Resize(lc, 0);
+        var liveInRevision = new Vec<int>(bc);
+        liveInRevision.Resize(bc, 0);
+        var seenRevision = new Vec<int>(bc);
+        seenRevision.Resize(bc, -1);
+        int revision = 0;
 
+        // Gen/kill from zero: each revision adds at least one liveness bit.
+        // Only recompute a block when it is new or a successor's live-in has changed.
         bool changed = true;
-        int iter = 0;
-        while (changed && iter < 200)
+        while (changed)
         {
             changed = false;
-            iter += 1;
-
-            for (int b = bc - 1; b >= 0; b--)
+            for (int i = 0; i < order.Count; i++)
             {
+                int b = order[i];
+                LivenessEdges edge = edges[b];
+                int first = edge.First >= 0 ? liveInRevision[edge.First] : 0;
+                int second = edge.Second >= 0 ? liveInRevision[edge.Second] : 0;
+                // Revisions are global: changing either successor increases the maximum.
+                int latest = first > second ? first : second;
+                if (seenRevision[b] == latest) continue;
+                seenRevision[b] = latest;
+
+                int row = b * lc;
+                for (int l = 0; l < lc; l++) cur[l] = 0;
+                if (edge.First >= 0) OrLivenessFrom(edge.First, lc, edge.FirstDefinedLocal, in liveIn, ref cur);
+                if (edge.Second >= 0) OrLivenessFrom(edge.Second, lc, edge.SecondDefinedLocal, in liveIn, ref cur);
+                for (int l = 0; l < lc; l++) liveOut[row + l] = cur[l];
+
                 MirBlock blk = mir.Blocks[fn.BlockStart + b];
-                for (int i = 0; i < lc; i++) cur[i] = 0;
-
-                // Union LiveIn of successor blocks (killing pattern bindings defined on specific edges!)
                 MirTerm term = blk.Term;
-                switch (term.Kind)
-                {
-                    case MirTermKind.Goto:
-                        OrLivenessFrom(term.A, lc, -1, in liveIn, ref cur);
-                        break;
-                    case MirTermKind.Branch:
-                        OrLivenessFrom(term.B, lc, -1, in liveIn, ref cur);
-                        OrLivenessFrom(term.C, lc, -1, in liveIn, ref cur);
-                        break;
-                    case MirTermKind.MatchOption:
-                        OrLivenessFrom(term.C, lc, term.B, in liveIn, ref cur);
-                        OrLivenessFrom(term.D, lc, -1, in liveIn, ref cur);
-                        break;
-                    case MirTermKind.MatchResult:
-                        OrLivenessFrom(term.C, lc, term.B, in liveIn, ref cur);
-                        OrLivenessFrom(term.E, lc, term.D, in liveIn, ref cur);
-                        break;
-                    case MirTermKind.GuardResultIsErr:
-                        OrLivenessFrom(term.D, lc, term.C, in liveIn, ref cur);
-                        OrLivenessFrom(term.E, lc, term.B, in liveIn, ref cur);
-                        break;
-                    case MirTermKind.GuardOptionIsNone:
-                        OrLivenessFrom(term.C, lc, -1, in liveIn, ref cur);
-                        OrLivenessFrom(term.D, lc, term.B, in liveIn, ref cur);
-                        break;
-                }
-
-                for (int i = 0; i < lc; i++)
-                {
-                    if (liveOut[b * lc + i] != cur[i])
-                    {
-                        liveOut[b * lc + i] = cur[i];
-                        changed = true;
-                    }
-                }
-
                 StepBackwardTerminatorUses(in term, in mir, ref cur);
-
                 for (int k = blk.InstCount - 1; k >= 0; k--)
                 {
                     MirInst inst = mir.Insts[blk.InstStart + k];
                     StepBackwardInst(in inst, in fn, in mir, ref cur);
                 }
 
-                for (int i = 0; i < lc; i++)
+                bool inputChanged = false;
+                for (int l = 0; l < lc; l++)
                 {
-                    if (liveIn[b * lc + i] != cur[i])
-                    {
-                        liveIn[b * lc + i] = cur[i];
-                        changed = true;
-                    }
+                    if (liveIn[row + l] == cur[l]) continue;
+                    liveIn[row + l] = cur[l];
+                    inputChanged = true;
+                }
+                if (inputChanged)
+                {
+                    revision += 1;
+                    liveInRevision[b] = revision;
+                    changed = true;
                 }
             }
         }
@@ -1333,10 +1418,9 @@ public static class OwnershipChecker
         in TokenArena ta,
         in TypeTable types,
         in MirModuleArena mir,
-        in Vec<byte> liveIn,
         in Vec<byte> liveOut,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         int lc = fn.LocalCount;
@@ -1379,9 +1463,9 @@ public static class OwnershipChecker
         blockLoanHead.Resize(bc, -1);
         var blockLoanTail = new Vec<int>(bc);
         blockLoanTail.Resize(bc, -1);
-        var blockReached = new Vec<byte>(bc);
-        blockReached.Resize(bc, 0);
-        blockReached[0] = 1;
+        var blockState = new Vec<byte>(bc);
+        blockState.Resize(bc, BorrowUnreached);
+        blockState[0] = BorrowDirty;
 
         // Seed entry parameter loans (for `in`, `ref`, `out`, `ThisShared`, `ThisMut`, or view-typed params)
         for (int i = 0; i < lc; i++)
@@ -1398,26 +1482,33 @@ public static class OwnershipChecker
         var curLoans = new Vec<CarrierLoan>(32);
         var instLiveAfter = new Vec<byte>(16);
 
+        var wholeRefReturns = new IntMap<byte>(0);
+
+        // Skip idempotent transfers, but keep the original sweep order: loan
+        // insertion order and move rejections can affect diagnostics. Once a
+        // rejection exists, another block can observe it via a shared operand ID.
         bool changed = true;
-        int iter = 0;
-        while (changed && iter < 100)
+        while (changed)
         {
             changed = false;
-            iter += 1;
+            int rejectionCount = rejectedMoves.Count;
             for (int b = 0; b < bc; b++)
             {
-                if (blockReached[b] == 0) continue;
+                if (blockState[b] == BorrowUnreached || (blockState[b] == BorrowClean && rejectedMoves.Count == 0)) continue;
+                blockState[b] = BorrowClean;
                 LoadBlockLoans(b, in blockLoanHead, in blockInLoans, ref curLoans);
-                TransferBorrowBlock(b, emitDiags: false, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveIn, in liveOut, ref curLoans, ref instLiveAfter, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed, in names, ref rejectedMoves, ref diags);
+                TransferBorrowBlock(b, emitDiags: false, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveOut, ref curLoans, ref instLiveAfter, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed, in names, ref wholeRefReturns, ref rejectedMoves, ref diags);
             }
+            // Earlier uses of a newly rejected operand must also keep its loans.
+            if (rejectedMoves.Count != rejectionCount) changed = true;
         }
 
         bool dummyChanged = false;
         for (int b = 0; b < bc; b++)
         {
-            if (blockReached[b] == 0) continue;
+            if (blockState[b] == BorrowUnreached) continue;
             LoadBlockLoans(b, in blockLoanHead, in blockInLoans, ref curLoans);
-            TransferBorrowBlock(b, emitDiags: true, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveIn, in liveOut, ref curLoans, ref instLiveAfter, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref dummyChanged, in names, ref rejectedMoves, ref diags);
+            TransferBorrowBlock(b, emitDiags: true, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveOut, ref curLoans, ref instLiveAfter, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref dummyChanged, in names, ref wholeRefReturns, ref rejectedMoves, ref diags);
         }
     }
 
@@ -1502,24 +1593,20 @@ public static class OwnershipChecker
         int edgeBindLocal,
         in Vec<Loan> edgeBindLoans,
         in Vec<CarrierLoan> curLoans,
-        ref Vec<byte> blockReached,
+        ref Vec<byte> blockState,
         ref Vec<int> blockLoanHead,
         ref Vec<int> blockLoanTail,
         ref Vec<BlockCarrierLoan> blockInLoans,
         ref bool changed)
     {
-        if (blockReached[succBlk] == 0)
-        {
-            blockReached[succBlk] = 1;
-            changed = true;
-        }
+        bool inputChanged = blockState[succBlk] == BorrowUnreached;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
             if (cl.CarrierId == edgeBindLocal) continue;
             if (AddBlockLoanUnique(succBlk, cl.CarrierId, cl.LoanVal, ref blockLoanHead, ref blockLoanTail, ref blockInLoans))
             {
-                changed = true;
+                inputChanged = true;
             }
         }
         if (edgeBindLocal >= 0)
@@ -1528,9 +1615,14 @@ public static class OwnershipChecker
             {
                 if (AddBlockLoanUnique(succBlk, edgeBindLocal, edgeBindLoans[i], ref blockLoanHead, ref blockLoanTail, ref blockInLoans))
                 {
-                    changed = true;
+                    inputChanged = true;
                 }
             }
+        }
+        if (inputChanged)
+        {
+            blockState[succBlk] = BorrowDirty;
+            changed = true;
         }
     }
 
@@ -1646,17 +1738,17 @@ public static class OwnershipChecker
         in Vec<byte> isBorrowCarrier,
         in Vec<byte> isPatternMutated,
         in Vec<int> stackAllocationOwners,
-        in Vec<byte> liveIn,
         in Vec<byte> liveOut,
         ref Vec<CarrierLoan> curLoans,
         ref Vec<byte> instLiveAfter,
-        ref Vec<byte> blockReached,
+        ref Vec<byte> blockState,
         ref Vec<int> blockLoanHead,
         ref Vec<int> blockLoanTail,
         ref Vec<BlockCarrierLoan> blockInLoans,
         ref bool changed,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref IntMap<byte> wholeRefReturns,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         int lc = fn.LocalCount;
@@ -1880,7 +1972,7 @@ public static class OwnershipChecker
 
                 case MirOp.Call:
                 {
-                    HandleCallBorrows(in inst, isTwoPhase, tok, emitDiags, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in liveSlice, ref curLoans, ref rhsLoans, ref argPool, ref argSummaries, in names, ref rejectedMoves, ref diags);
+                    HandleCallBorrows(in inst, isTwoPhase, tok, emitDiags, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in liveSlice, ref curLoans, ref rhsLoans, ref argPool, ref argSummaries, in names, ref wholeRefReturns, ref rejectedMoves, ref diags);
                     break;
                 }
 
@@ -1955,14 +2047,14 @@ public static class OwnershipChecker
         switch (term.Kind)
         {
             case MirTermKind.Goto:
-                JoinLoansIntoSuccessor(term.A, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.A, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
                 break;
 
             case MirTermKind.Branch:
                 rhsLoans.Clear();
                 CheckAndCollectOperandLoans(term.A, -1, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in liveSlice, ref rhsLoans, in names, ref rejectedMoves, ref diags);
-                JoinLoansIntoSuccessor(term.B, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
-                JoinLoansIntoSuccessor(term.C, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.B, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.C, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
                 break;
 
             case MirTermKind.MatchOption:
@@ -1994,8 +2086,8 @@ public static class OwnershipChecker
                 {
                     CheckAndCollectOperandLoans(term.A, -1, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in liveSlice, ref someLoans, in names, ref rejectedMoves, ref diags);
                 }
-                JoinLoansIntoSuccessor(term.D, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
-                JoinLoansIntoSuccessor(term.C, (term.B >= 0 && isBorrowCarrier[term.B] != 0) ? term.B : -1, in someLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.D, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.C, (term.B >= 0 && isBorrowCarrier[term.B] != 0) ? term.B : -1, in someLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
                 break;
             }
 
@@ -2012,8 +2104,8 @@ public static class OwnershipChecker
                 {
                     CheckAndCollectOperandLoans(term.A, -1, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in liveSlice, ref rLoans, in names, ref rejectedMoves, ref diags);
                 }
-                JoinLoansIntoSuccessor(term.C, (term.B >= 0 && isBorrowCarrier[term.B] != 0) ? term.B : -1, in rLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
-                JoinLoansIntoSuccessor(term.E, (term.D >= 0 && isBorrowCarrier[term.D] != 0) ? term.D : -1, in rLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.C, (term.B >= 0 && isBorrowCarrier[term.B] != 0) ? term.B : -1, in rLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                JoinLoansIntoSuccessor(term.E, (term.D >= 0 && isBorrowCarrier[term.D] != 0) ? term.D : -1, in rLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
                 break;
             }
 
@@ -2024,13 +2116,13 @@ public static class OwnershipChecker
                 CheckAndCollectOperandLoans(term.A, -1, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in liveSlice, ref rhsLoans, in names, ref rejectedMoves, ref diags);
                 if (term.Kind == MirTermKind.GuardResultIsErr)
                 {
-                    JoinLoansIntoSuccessor(term.D, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
-                    JoinLoansIntoSuccessor(term.E, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                    JoinLoansIntoSuccessor(term.D, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                    JoinLoansIntoSuccessor(term.E, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
                 }
                 else
                 {
-                    JoinLoansIntoSuccessor(term.C, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
-                    JoinLoansIntoSuccessor(term.D, -1, in emptyEdgeLoans, in curLoans, ref blockReached, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                    JoinLoansIntoSuccessor(term.C, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
+                    JoinLoansIntoSuccessor(term.D, -1, in emptyEdgeLoans, in curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref changed);
                 }
                 break;
             }
@@ -2067,6 +2159,50 @@ public static class OwnershipChecker
         }
     }
 
+    private static bool IsByRefFormal(int localId, in MirFunc fn, in MirModuleArena mir)
+    {
+        if (localId < 0) return false;
+        MirLocal loc = mir.Locals[fn.LocalStart + localId];
+        return (loc.Flags & MirLocalFlags.IsParam) != 0 &&
+            (loc.Mode == PassMode.Ref || loc.Mode == PassMode.In || loc.Mode == PassMode.Out);
+    }
+
+    private static bool ReturnsWholeRefParam(in MirFunc fn, in MirModuleArena mir)
+    {
+        bool hasReturn = false;
+        for (int b = 0; b < fn.BlockCount; b++)
+        {
+            MirBlock block = mir.Blocks[fn.BlockStart + b];
+            MirTerm term = block.Term;
+            if (term.Kind == MirTermKind.Return)
+            {
+                if (term.B < 0) return false;
+                MirPlace result = mir.Places[term.B];
+                if (result.ProjCount != 0 || !IsByRefFormal(result.LocalId, in fn, in mir)) return false;
+                hasReturn = true;
+            }
+            for (int i = 0; i < block.InstCount; i++)
+            {
+                MirInst inst = mir.Insts[block.InstStart + i];
+                if (IsByRefFormal(inst.RefDestLocalId, in fn, in mir) ||
+                    ((inst.Op == MirOp.BindRef || inst.Op == MirOp.SnapshotRefLoan) && IsByRefFormal(inst.A, in fn, in mir)))
+                    return false;
+            }
+        }
+        return hasReturn;
+    }
+
+    private static bool CanRefineCallResult(int calleeId, in FuncInstance callee, in MirModuleArena mir, ref IntMap<byte> wholeRefReturns)
+    {
+        if ((callee.Flags & DeclFlags.ReturnsByRef) == 0 || callee.NativeSymLitIdx >= 0 || callee.MirFuncIdx < 0) return false;
+        int cached = wholeRefReturns.Find(calleeId);
+        if (cached >= 0) return wholeRefReturns.ValueAt(cached) != 0;
+        MirFunc fn = mir.Funcs[callee.MirFuncIdx];
+        bool result = ReturnsWholeRefParam(in fn, in mir);
+        _ = wholeRefReturns.Set(calleeId, result ? (byte)1 : (byte)0);
+        return result;
+    }
+
     private static void HandleCallBorrows(
         in MirInst inst,
         bool isTwoPhase,
@@ -2084,11 +2220,13 @@ public static class OwnershipChecker
         ref Vec<Loan> argPool,
         ref Vec<ArgBorrowSummary> argSummaries,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref IntMap<byte> wholeRefReturns,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         FuncInstance callee = mir.FuncInstances[inst.A];
         bool calleeReturnsBorrow = (callee.Flags & DeclFlags.ReturnsByRef) != 0 || types.IsView(callee.ReturnTypeId);
+        bool sealResult = calleeReturnsBorrow && !CanRefineCallResult(inst.A, in callee, in mir, ref wholeRefReturns);
         int destCarrier = inst.RefDestLocalId >= 0
             ? inst.RefDestLocalId
             : ((inst.DestPlaceId >= 0 && mir.Places[inst.DestPlaceId].ProjCount == 0) ? mir.Places[inst.DestPlaceId].LocalId : -1);
@@ -2263,7 +2401,14 @@ public static class OwnershipChecker
                         // BorrowAndMoveAnalyzer.cs:3347,3356-3357; N129). The loans were computed above with the argument's
                         // exclusivity (`ref`, `out`, [Mut] receiver and Span: exclusive; `in` and shared receiver: shared), and a
                         // shared inherited loan, such as the one an `in` argument gives a `ref` argument's result, is never upgraded.
-                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, ln.Field0, ln.Field1, ln.IsMut, 0), ref rhsLoans);
+                        int f0 = ln.Field0;
+                        int f1 = ln.Field1;
+                        if (sealResult && ln.Kind == LoanKinds.Place)
+                        {
+                            if (f0 == -1) f0 = SealedField;
+                            else if (f0 >= 0 && f1 == -1) f1 = SealedField;
+                        }
+                        AddLoanUnique(new Loan(ln.Kind, ln.RootLocalId, f0, f1, ln.IsMut, 0), ref rhsLoans);
                     }
                     if (argRejectedShared && IsTempCarrier(inst.RefDestLocalId, in fn, in mir))
                         AddLoanUnique(new Loan(LoanKinds.RejectedSharedMutation, -1, -1, -1, 0), ref rhsLoans);
@@ -2305,7 +2450,7 @@ public static class OwnershipChecker
         ref Vec<Loan> argPool,
         ref Vec<ArgBorrowSummary> argSummaries,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         MirIntrinsic intr = (MirIntrinsic)inst.A;
@@ -2697,8 +2842,9 @@ public static class OwnershipChecker
             {
                 int nf0 = baseLoan.Field0;
                 int nf1 = baseLoan.Field1;
-                if (nf0 < 0 && f0 >= 0) { nf0 = f0; nf1 = f1; }
-                else if (nf0 >= 0 && nf1 < 0 && f0 >= 0) { nf1 = f0; }
+                // Only an open end can be refined, never a sealed call result.
+                if (nf0 == -1 && f0 >= 0) { nf0 = f0; nf1 = f1; }
+                else if (nf0 >= 0 && nf1 == -1 && f0 >= 0) { nf1 = f0; }
                 // Each inherited loan keeps its own exclusivity under a mutable borrow, and a shared borrow makes every loan
                 // shared (Roslyn ComputeLoansForPlaceBorrow, BorrowAndMoveAnalyzer.cs:3240,3246, `inherited.IsExclusive`). The
                 // borrow's own loan on the place, added below, is the exclusive one; a shared `in` argument's loan stays shared.
@@ -2749,7 +2895,7 @@ public static class OwnershipChecker
         in Vec<byte> liveAfter,
         ref Vec<Loan> outLoans,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags) =>
         CheckAndCollectOperandLoansEx(opId, forceCopy: false, excludedCarrier, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in liveAfter, ref outLoans, in names, ref rejectedMoves, ref diags);
 
@@ -2767,7 +2913,7 @@ public static class OwnershipChecker
         in Vec<byte> liveAfter,
         ref Vec<Loan> outLoans,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags) =>
         CheckAndCollectOperandLoansEx(opId, forceCopy, excludedCarrier, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in liveAfter, ref outLoans, in names, ref rejectedMoves, ref diags, false);
 
@@ -2785,7 +2931,7 @@ public static class OwnershipChecker
         in Vec<byte> liveAfter,
         ref Vec<Loan> outLoans,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags,
         bool deferCallOperandOverlap)
     {
@@ -2816,12 +2962,12 @@ public static class OwnershipChecker
             if (CheckCallActivationMove(plId, excludedCarrier, ta.Tokens[op.SourceStartTokIdx], emitDiags,
                 out int rejectedOwner, in fn, in names, in types, in mir, in curLoans, in liveAfter, ref diags))
             {
-                rejectedMoves[opId] = rejectedOwner + 1;
+                rejectedMoves.Set(opId, rejectedOwner + 1);
             }
-            else if (rejectedMoves[opId] <= 0 &&
+            else if (rejectedMoves.Get(opId) <= 0 &&
                 CheckWriteOrMoveConflicts(plId, isMove: true, excludedCarrier, tok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: false))
             {
-                rejectedMoves[opId] = -(pl.LocalId + 1);
+                rejectedMoves.Set(opId, -(pl.LocalId + 1));
             }
         }
         else
@@ -2839,7 +2985,7 @@ public static class OwnershipChecker
             ComputeLoansForPlaceBorrow(plId, types.IsExclusiveView(op.TypeId), in curLoans, in mir, ref outLoans);
         }
 
-        if (isMove && pl.ProjCount == 0 && rejectedMoves[opId] == 0)
+        if (isMove && pl.ProjCount == 0 && rejectedMoves.Get(opId) == 0)
         {
             MirLocal source = mir.Locals[fn.LocalStart + pl.LocalId];
             bool borrowedParameter = (source.Flags & MirLocalFlags.IsParam) != 0 && source.Mode != PassMode.ByValue;
@@ -2870,7 +3016,7 @@ public static class OwnershipChecker
         in Vec<byte> liveAfter,
         ref Vec<CarrierLoan> curLoans,
         in Interner names,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         if (destPlaceId < 0) return;
@@ -3125,7 +3271,7 @@ public static class OwnershipChecker
         in MirModuleArena mir,
         in Vec<CarrierLoan> curLoans,
         in Vec<byte> activationLive,
-        ref Vec<int> rejectedMoves,
+        ref MoveRejections rejectedMoves,
         ref DiagnosticBag diags)
     {
         if (opId < 0 || forceCopy) return;
@@ -3134,7 +3280,7 @@ public static class OwnershipChecker
         if (CheckCallActivationMove(operand.PlaceOrLitIdx, excludedCarrier, ta.Tokens[operand.SourceStartTokIdx], emitDiags,
             out int rejectedOwner, in fn, in names, in types, in mir, in curLoans, in activationLive, ref diags))
         {
-            rejectedMoves[opId] = rejectedOwner + 1;
+            rejectedMoves.Set(opId, rejectedOwner + 1);
         }
     }
 
@@ -3726,7 +3872,7 @@ public static class OwnershipChecker
     // indirection (a class object, a Vec buffer or a view) is not the struct's
     // own frame storage, so it may escape with `this` (Stage-0's
     // DoesStructSelfLoanProjectThroughIndirection). Loans keep two field
-    // levels; a deeper struct-only prefix stays rejected.
+    // levels; a deeper struct-only prefix or a seal before any indirection stays rejected.
     private static bool DoesStructThisLoanProjectThroughIndirection(in MirLocal root, in Loan loan, in TypeTable types)
     {
         if ((root.Flags & MirLocalFlags.IsParam) == 0 || (root.Flags & MirLocalFlags.IsScoped) != 0) return false;

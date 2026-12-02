@@ -14,7 +14,7 @@ internal static class SelfRefCycleParity
 {
     private static string Src => Path.Combine(Round11AuditAssertions.RepoRoot, "src");
 
-    internal static void AssertSelfIds(string shape, string source, string ids)
+    internal static void AssertSelfIds(string shape, string source, string ids, int[]? vib003Lines = null, string? expectedStdout = null)
     {
         string dir = Path.Combine(Path.GetTempPath(), $"vibranium-self-refcycle-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -23,10 +23,23 @@ internal static class SelfRefCycleParity
             string path = Path.Combine(dir, "Program.cs");
             File.WriteAllText(path, source, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             string[] expected = ids.Length == 0 ? [] : ids.Split(',');
-            AssertIds(shape, "vib-self", Round12RuleWitness.Run(Round11AuditAssertions.DotnetExe, null,
-                Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src), expected);
+            int writeLine = shape == Round12RefCycleTests.SweepRow
+                ? 1 + source[..source.IndexOf(Round12RefCycleTests.SweepWrite, StringComparison.Ordinal)].Count(c => c == '\n')
+                : 0;
+            Check("vib-self", Round11AuditAssertions.DotnetExe, [Round11AuditAssertions.SelfCompiler]);
             if (Environment.GetEnvironmentVariable("VIBRANIUM_TEST_STAGE2") is string stage2 && stage2.Length > 0)
-                AssertIds(shape, "vib-stage2", Round12RuleWitness.Run(stage2, null, "check", path, "--sysroot", Src), expected);
+                Check("vib-stage2", stage2, []);
+
+            void Check(string who, string executable, string[] prefix)
+            {
+                var check = Round12RuleWitness.Run(executable, null, [.. prefix, "check", path, "--sysroot", Src]);
+                AssertIds(shape, who, check, expected, writeLine, vib003Lines);
+                if (expectedStdout is not null)
+                {
+                    var run = Round12RuleWitness.Run(executable, null, [.. prefix, "run", path, "--sysroot", Src, "--cc", "clang-18"]);
+                    Assert.Equal((0, expectedStdout, ""), run);
+                }
+            }
         }
         finally
         {
@@ -34,12 +47,18 @@ internal static class SelfRefCycleParity
         }
     }
 
-    private static void AssertIds(string shape, string who, (int Exit, string Out, string Err) run, string[] expected)
+    private static void AssertIds(string shape, string who, (int Exit, string Out, string Err) run, string[] expected, int writeLine, int[]? vib003Lines)
     {
         string output = run.Out + run.Err;
         string[] actual = Regex.Matches(output, @"VIB\d{3}").Select(m => m.Value).Distinct().Order(StringComparer.Ordinal).ToArray();
         Assert.True((run.Exit != 0) == (actual.Length > 0), $"{shape}: {who} exit {run.Exit} disagrees with its diagnostics:\n{output}");
         Assert.True(actual.SequenceEqual(expected), $"{shape}: {who} reported [{string.Join(",", actual)}], expected [{string.Join(",", expected)}]\n{output}");
+        if (writeLine != 0)
+            Assert.Equal([$"Program.cs({writeLine},7): error VIB003:"],
+                Regex.Matches(output, @"Program\.cs\(\d+,\d+\): error VIB003:").Select(m => m.Value).ToArray());
+        if (vib003Lines is { Length: > 0 })
+            Assert.Equal(vib003Lines, Regex.Matches(output, @"Program\.cs\((\d+),\d+\): error VIB003:")
+                .Select(m => int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)).Distinct().Order().ToArray());
     }
 }
 
@@ -115,7 +134,53 @@ public sealed class Round12SelfRefCycleControlTests
     [Theory]
     [MemberData(nameof(Round12RefCycleTests.ControlRows), MemberType = typeof(Round12RefCycleTests))]
     public void SelfControlRow_HasStage0Ids(string shape, string source, string ids) =>
-        SelfRefCycleParity.AssertSelfIds(shape, source, ids);
+        SelfRefCycleParity.AssertSelfIds(shape, source, ids, Round12RefCycleTests.ControlVib003Lines(shape));
+
+    [Fact]
+    public async Task UnwrapMutSiblingFields_PinKnownIntrinsicPathDifference()
+    {
+        const string shape = "known: intrinsic payload paths are projection-relative on self; Stage-0 treats intrinsic results as prefixes (pre-existing, sound)";
+        const string source = """
+            Option<Pair> o = Some(new Pair(1, 2));
+            ref Pair r = ref o.UnwrapMut();
+            ref readonly int left = ref r.Left;
+            r.Right = 5;
+            WriteLine(left);
+            public struct Pair(int l, int r) { public int Left = l; public int Right = r; }
+            """;
+        await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB003", 4);
+        SelfRefCycleParity.AssertSelfIds(shape, source, "", expectedStdout: "1\n");
+    }
+
+    [Fact]
+    public void RejectedSpanMoveRetainsOwnerLoanIntoSuccessor()
+    {
+        // Source analogue of the shared-operand MIR witness. Each source move has its own operand ID.
+        // At the owner write the borrow has ended and the move result is discarded; only s can still hold the loan on v.
+        const string source = """
+            Run(true, true);
+            static void Run(bool first, bool inspect)
+            {
+                Vec<int> v = [1];
+                Span<int> s = v.AsSpan();
+                if (first)
+                {
+                    Span<int> moved = s;
+                    WriteLine(moved.Length);
+                    return;
+                }
+                ref readonly int r = ref s[0];
+                _ = s;
+                WriteLine(r);
+                if (inspect)
+                {
+                    v = [9];
+                    WriteLine(s.Length);
+                }
+            }
+            """;
+        SelfRefCycleParity.AssertSelfIds("fp-rejected-span-move-retains-loan", source, "VIB003", [13, 17]);
+    }
 
     // e47 (RP §3): not in Round12RefCycleTests; a cursor by `ref` is VIB000 at the parameter, and the call is VIB003.
     private const string E47 = """

@@ -133,6 +133,7 @@ public struct BinderCtx
     public Vec<GenericBindEntry> GenericBindEntries;
     public Vec<int> GenericBindTypeArgs;
     public Vec<byte> OpenGenericBindState;
+    public Vec<MirFunc> OpenGenericOwnershipChecks;
     public Vec<int> FuncWorkQueue;
     public int NextFuncWorkCursor;
     public bool CompilingStdItself;
@@ -237,6 +238,7 @@ public struct BinderCtx
         GenericBindEntries = new Vec<GenericBindEntry>(128);
         GenericBindTypeArgs = new Vec<int>(64);
         OpenGenericBindState = new Vec<byte>(64);
+        OpenGenericOwnershipChecks = new Vec<MirFunc>();
         FuncWorkQueue = new Vec<int>(128);
         NextFuncWorkCursor = 0;
         CompilingStdItself = compilingStdItself;
@@ -336,6 +338,7 @@ public struct BinderCtx
         GenericBindEntries = new Vec<GenericBindEntry>(128);
         GenericBindTypeArgs = new Vec<int>(64);
         OpenGenericBindState = new Vec<byte>(64);
+        OpenGenericOwnershipChecks = new Vec<MirFunc>();
         FuncWorkQueue = new Vec<int>(128);
         NextFuncWorkCursor = 0;
         CompilingStdItself = compilingStdItself;
