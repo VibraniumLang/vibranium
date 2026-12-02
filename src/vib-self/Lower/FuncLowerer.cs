@@ -142,7 +142,6 @@ public struct FuncLowerCtx
     // N90: the payload read BeginWrapperRead marked (an AST node, else -1) and its wrapper's storage once lowered (else -1).
     public int WrapperRead;
     public int WrapperPlace;
-    public int WrapperPlaceExpr; // Current AST node on the wrapper's place-projection path, else -1.
     // Arm and collection-element facts of the last natural-type inference of
     // each conditional, switch, and collection expression; conversions and
     // overload betterness read them without re-typing (N106, N112, N115).
@@ -210,7 +209,6 @@ public struct FuncLowerCtx
         InferDepth = 0;
         WrapperRead = -1;
         WrapperPlace = -1;
-        WrapperPlaceExpr = -1;
         BranchFactSlots = new IntMap<int>(0);
         BranchArmFacts = new Vec<BranchArmFact>();
         BranchArmScopes = new Vec<VarBinding>();
@@ -1507,7 +1505,7 @@ public static class FuncLowerer
         {
             return;
         }
-        AstNode n = ast.Nodes[exprId];
+        AstNode n = ast.Nodes[SkipUncheckedContexts(exprId, in ast, out _)];
         if (n.Kind != AstKind.ExprIdent)
         {
             return;
@@ -4974,27 +4972,30 @@ public static class FuncLowerer
         in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types,
         ref MirModuleArena mir, ref DiagnosticBag diags, out int sourcePlace)
     {
-        AstNode node = ast.Nodes[expression];
+        int inner = SkipUncheckedContexts(expression, in ast, out int depth);
+        AstNode node = ast.Nodes[inner];
         if (node.Kind == AstKind.ExprIndex && (node.D < 0 || ast.Nodes[node.D].Kind != AstKind.ExprRange))
         {
+            fctx.UncheckedDepth += depth;
             int before = diags.Items.Count;
             int place;
             int op;
             if (snapshotIndex)
-                op = LowerIndexValue(expression, node.TokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out place);
+                op = LowerIndexValue(inner, node.TokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out place);
             else
             {
-                place = LowerPlace(expression, isMut: false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                place = LowerPlace(inner, isMut: false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 op = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, place, 0, mir.Places[place].TypeId, node.TokIdx,
-                    SourceExpressionStartToken(expression, in ast)));
+                    SourceExpressionStartToken(inner, in ast)));
             }
             int converted = ConvertOperandIfNeeded(op, expectedTypeId, node.TokIdx, ref fctx, in ast, in ta,
-                in names, in bctx, in types, ref mir, ref diags, expression, diags.Items.Count > before);
+                in names, in bctx, in types, ref mir, ref diags, inner, diags.Items.Count > before);
+            fctx.UncheckedDepth -= depth;
             sourcePlace = converted != op || IsSourceValuePlace(place, in fctx, in mir) ? -1 : place;
             return converted;
         }
         int operand = LowerExprAsOperand(expression, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        sourcePlace = BorrowWindowSourcePlace(expression, operand, in fctx, in ast, in mir);
+        sourcePlace = BorrowWindowSourcePlace(inner, operand, in fctx, in ast, in mir);
         return operand;
     }
 
@@ -5042,6 +5043,8 @@ public static class FuncLowerer
         ((wrapper.Kind == TypeKinds.SomeWrap || wrapper.Kind == TypeKinds.OkWrap) && member == bctx.IdValue) ||
         (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
 
+    // Like parentheses, an unchecked expression does not change the inner expression's value category.
+    // A lowering path that peels it must keep its overflow context while evaluating the inner expression.
     private static int SkipUncheckedContexts(int expr, in AstArena ast, out int depth)
     {
         depth = 0;
@@ -7341,7 +7344,7 @@ public static class FuncLowerer
     private static bool IsPlaceExpression(int exprId, in AstArena ast, in FuncLowerCtx fctx, in TypeTable types)
     {
         if (exprId < 0) return false;
-        AstNode n = ast.Nodes[exprId];
+        AstNode n = ast.Nodes[SkipUncheckedContexts(exprId, in ast, out _)];
         switch (n.Kind)
         {
             case AstKind.ExprThis:
@@ -7359,7 +7362,6 @@ public static class FuncLowerer
             }
             case AstKind.ExprMember:
             {
-                if (fctx.IsCtor && ast.Nodes[n.A].Kind == AstKind.ExprThis) return true;
                 return IsPlaceExpression(n.A, in ast, in fctx, in types);
             }
             case AstKind.ExprIndex:
@@ -10158,6 +10160,15 @@ public static class FuncLowerer
         ref MirModuleArena mir,
         ref DiagnosticBag diags)
     {
+        int inner = SkipUncheckedContexts(exprId, in ast, out int depth);
+        if (depth > 0)
+        {
+            fctx.UncheckedDepth += depth;
+            int place = LowerPlace(inner, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            fctx.UncheckedDepth -= depth;
+            return place;
+        }
+
         AstNode n = ast.Nodes[exprId];
         int tokIdx = n.TokIdx;
 
@@ -10319,7 +10330,7 @@ public static class FuncLowerer
                     }
                 }
                 // Constructor `this.Field`
-                int ctorBase = fctx.IsCtor && exprId == fctx.WrapperPlaceExpr ? SkipUncheckedContexts(n.A, in ast, out _) : n.A;
+                int ctorBase = fctx.IsCtor ? SkipUncheckedContexts(n.A, in ast, out _) : n.A;
                 if (fctx.IsCtor && ast.Nodes[ctorBase].Kind == AstKind.ExprThis && fctx.OwnerTypeId >= 0)
                 {
                     int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.B, in types);
@@ -10339,7 +10350,7 @@ public static class FuncLowerer
                     int fIdx = FindInstanceFieldIndex(baseType, n.B, in types);
                     if (fIdx >= 0)
                     {
-                        int basePl = LowerProjectionBase(exprId, baseType, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        int basePl = LowerPlaceOrTemp(n.A, baseType, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         MirPlace bp = mir.Places[basePl];
                         ConcreteField cf = types.Fields[bti.FieldStart + fIdx];
                         if (!IsAccessibleFieldFromCaller(bti.A, cf.Flags, in fctx, in ast, in bctx))
@@ -10365,7 +10376,7 @@ public static class FuncLowerer
                         PassMode recvMode = mir.ParamSigs[fnInst.ParamSigStart].Mode;
                         bool mutRecv = recvMode == PassMode.ThisMut;
                         int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                        int recvPl = LowerProjectionBase(exprId, baseType, mutRecv, mutRecv && isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        int recvPl = LowerPlaceOrTemp(n.A, baseType, mutRecv, mutRecv && isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         int wrapper = EndWrapperRead(outerRead, ref fctx);
                         int caStart = mir.CallArgs.Count;
                         if (bti.Kind == TypeKinds.Class)
@@ -10414,7 +10425,7 @@ public static class FuncLowerer
                 {
                     int elemT = tti.A;
                     int idxArgExpr = ExtractSingleBuiltInIndexArg(in n, tokIdx, in ast, in ta, in names, ref diags);
-                    int vecPl = LowerProjectionBase(exprId, targetType, isMut, isTwoPhase: isMut, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    int vecPl = LowerPlaceOrTemp(n.A, targetType, isMut, isTwoPhase: isMut, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     vecPl = ReserveReceiverPlace(vecPl, targetType, isMut, isTwoPhase: isMut, tokIdx, ref fctx, ref mir);
                     int idxOp = idxArgExpr >= 0
                         ? LowerIndexOrFromEndAsOperand(idxArgExpr, vecPl, isVecPlace: true, -1, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags)
@@ -10440,7 +10451,7 @@ public static class FuncLowerer
                     {
                         diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate through ReadOnlySpan<T>."u8);
                     }
-                    int spPl = LowerProjectionBase(exprId, targetType, spanMut, isTwoPhase: spanMut, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    int spPl = LowerPlaceOrTemp(n.A, targetType, spanMut, isTwoPhase: spanMut, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     spPl = ReserveReceiverPlace(spPl, targetType, isMut: spanMut, isTwoPhase: spanMut, tokIdx, ref fctx, ref mir);
                     int idxOp = idxArgExpr >= 0
                         ? LowerIndexOrFromEndAsOperand(idxArgExpr, spPl, isVecPlace: false, targetType, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags)
@@ -10481,7 +10492,7 @@ public static class FuncLowerer
                         }
                         bool needMut = mutRecv || lenNeedsMut;
                         int outerRead = BeginWrapperRead(isFromEnd ? -1 : n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                        int recvPl = LowerProjectionBase(exprId, targetType, needMut, needMut || isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                        int recvPl = LowerPlaceOrTemp(n.A, targetType, needMut, needMut || isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         int wrapper = EndWrapperRead(outerRead, ref fctx);
                         recvPl = ReserveReceiverPlace(recvPl, targetType, isMut: needMut, isTwoPhase: needMut, tokIdx, ref fctx, ref mir);
 
@@ -10653,24 +10664,6 @@ public static class FuncLowerer
         return pl;
     }
 
-    // Follow only the marked wrapper's projection bases, not index arguments or the inside of a value expression.
-    // Parentheses have no AST node, and checked expressions are rejected by the parser.
-    private static int LowerProjectionBase(int projection, int type, bool isMut, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx,
-        in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
-    {
-        int expr = ast.Nodes[projection].A;
-        if (projection != fctx.WrapperPlaceExpr)
-            return LowerPlaceOrTemp(expr, type, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-
-        expr = SkipUncheckedContexts(expr, in ast, out int depth);
-        fctx.WrapperPlaceExpr = expr;
-        fctx.UncheckedDepth += depth;
-        int place = LowerPlaceOrTemp(expr, type, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        fctx.UncheckedDepth -= depth;
-        fctx.WrapperPlaceExpr = projection;
-        return place;
-    }
-
     private static int LowerPlaceOrTemp(int exprId, int expectedTypeId, bool isMut, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags) => LowerPlaceOrTemp(exprId, expectedTypeId, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, false);
 
     private static int LowerPlaceOrTemp(
@@ -10689,6 +10682,15 @@ public static class FuncLowerer
         ref DiagnosticBag diags,
         bool requireVariable)
     {
+        int inner = SkipUncheckedContexts(exprId, in ast, out int depth);
+        if (depth > 0)
+        {
+            fctx.UncheckedDepth += depth;
+            int place = LowerPlaceOrTemp(inner, expectedTypeId, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, requireVariable);
+            fctx.UncheckedDepth -= depth;
+            return place;
+        }
+
         AstNode n = ast.Nodes[exprId];
         if (requireVariable && n.Kind == AstKind.ExprThis && fctx.OwnerTypeId >= 0 && types.Items[fctx.OwnerTypeId].Kind == TypeKinds.Class)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A readonly reference argument cannot refer to the class this value."u8);
@@ -12259,15 +12261,7 @@ public static class FuncLowerer
         if (IsPayloadMember(in rti, n.B, in bctx))
         {
             bool capture = exprId == fctx.WrapperRead;
-            int outerPlaceExpr = fctx.WrapperPlaceExpr;
-            int depth = 0;
-            int wrapperExpr = capture ? SkipUncheckedContexts(n.A, in ast, out depth) : n.A;
-            if (capture) fctx.WrapperPlaceExpr = wrapperExpr;
-            // Classify the inner place (including index snapshots) without changing its arithmetic context.
-            fctx.UncheckedDepth += depth;
-            int wOp = LowerBorrowWindowInput(wrapperExpr, recvType, snapshotIndex: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int wrapperPlace);
-            fctx.UncheckedDepth -= depth;
-            fctx.WrapperPlaceExpr = outerPlaceExpr;
+            int wOp = LowerBorrowWindowInput(n.A, recvType, snapshotIndex: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int wrapperPlace);
             if (capture) fctx.WrapperPlace = wrapperPlace;
             int uTmp = fctx.NewTemp(rti.A, tokIdx, ref mir);
             int uPl = mir.AddPlaceLocal(uTmp, rti.A);
@@ -12390,7 +12384,7 @@ public static class FuncLowerer
                 int gInst = DeclBinder.EnsureFuncInstance(propGet, recvType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
                 PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
                 int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                int recvPl = LowerProjectionBase(exprId, recvType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int recvPl = LowerPlaceOrTemp(n.A, recvType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int wrapper = EndWrapperRead(outerRead, ref fctx);
                 int hold = HoldPayloadReceiver(wrapper, gInst, 0, tokIdx, ref fctx, in ast, in types, in mir);
                 return EmitZeroArgInstanceCall(gInst, recvPl, recvType, hold, tokIdx, ref fctx, in types, ref mir);
@@ -14100,7 +14094,7 @@ public static class FuncLowerer
         in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
     {
         if (paramTypeId < 0 || paramTypeId == TypeIds.Error) return false;
-        if (ast.Nodes[exprId].Kind == AstKind.ExprCollLit) return true;
+        if (ast.Nodes[SkipUncheckedContexts(exprId, in ast, out _)].Kind == AstKind.ExprCollLit) return true;
         int argType = InferExprType(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         return argType >= 0 && argType != TypeIds.Error && argType != paramTypeId;
     }
@@ -17205,7 +17199,8 @@ public static class FuncLowerer
 
         if (lhs.Kind == AstKind.ExprMember)
         {
-            if (fctx.IsCtor && ast.Nodes[lhs.A].Kind == AstKind.ExprThis && fctx.OwnerTypeId >= 0)
+            bool ctorThis = fctx.IsCtor && ast.Nodes[SkipUncheckedContexts(lhs.A, in ast, out _)].Kind == AstKind.ExprThis;
+            if (ctorThis && fctx.OwnerTypeId >= 0)
             {
                 if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.B, in types) >= 0) return false;
             }
@@ -17256,7 +17251,7 @@ public static class FuncLowerer
                 if (pSet >= 0 && IsAccessibleFuncFromCaller(pSet, ref fctx, in ast, in bctx) &&
                     (!requireGetter || (pGet >= 0 && IsAccessibleFuncFromCaller(pGet, ref fctx, in ast, in bctx) && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
-                    if (fctx.IsCtor && ast.Nodes[lhs.A].Kind == AstKind.ExprThis)
+                    if (ctorThis)
                     {
                         diags.ReportTok(VibCodes.NullOrZeroUnsafe, ta.Tokens[lhs.TokIdx], "Cannot access, capture, or call members on 'this' before constructor finishes initializing all fields."u8);
                     }

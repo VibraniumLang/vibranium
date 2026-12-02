@@ -157,6 +157,20 @@ public sealed class Round12SelfRbWrapTests
             static int Set(ref H h) { h = new H(Some(2)); return 0; }
             public struct H(Some<int> w) { public Some<int> W = w; }
             """, "VIB003"];
+        // Stage-0 holds the source of the readonly ref return, not a copy of h.
+        yield return ["self-n90-unchecked-wrapper-ref-method-owner", """
+            var h = new H(Some(1));
+            WriteLine(F(unchecked(h).GetW().Value, Set(ref h)));
+            static int F(in int n, int d) => n + d;
+            static int Set(ref H h) { h = new H(Some(2)); return 0; }
+            public struct H(Some<int> w)
+            {
+                public Some<int> W = w;
+                [global::System.Diagnostics.CodeAnalysis.UnscopedRef]
+                [return: LifetimeOf("this")]
+                public readonly ref readonly Some<int> GetW() => ref W;
+            }
+            """, "VIB003"];
         yield return ["self-n90-unchecked-indexed-wrapper", """
             Vec<Some<int>> v = [Some(1)];
             WriteLine(F(unchecked(v[0]).Value, Set(ref v)));
@@ -292,6 +306,24 @@ public sealed class Round12SelfRbWrapTests
             static int Tick(ref int calls) { calls += 1; return 0; }
             static int Set(ref Some<int> s) { s = Some(2); return 0; }
             """, "", expectedStdout: "7\n1\n");
+
+    [Fact]
+    public void SelfAcceptsUncheckedWrapperRefMethod_WithDisjointWrite() =>
+        SelfRefCycleParity.AssertSelfIds("self-n90-unchecked-wrapper-ref-method-disjoint-write", """
+            var h = new H(Some(1));
+            var other = new H(Some(9));
+            WriteLine(F(unchecked(h).GetW().Value, Set(ref other)));
+            WriteLine(other.W.Value);
+            static int F(in int n, int d) => n + d;
+            static int Set(ref H h) { h = new H(Some(2)); return 0; }
+            public struct H(Some<int> w)
+            {
+                public Some<int> W = w;
+                [global::System.Diagnostics.CodeAnalysis.UnscopedRef]
+                [return: LifetimeOf("this")]
+                public readonly ref readonly Some<int> GetW() => ref W;
+            }
+            """, "", expectedStdout: "1\n2\n");
 
     [Theory]
     [InlineData("self-assignment-snapshot-unassigned-target", "", "VIB001,VIB003")]
