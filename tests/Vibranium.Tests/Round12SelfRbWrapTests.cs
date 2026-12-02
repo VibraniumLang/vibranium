@@ -150,6 +150,13 @@ public sealed class Round12SelfRbWrapTests
             static int F(in int n, int d) => n + d;
             static int Set(ref Some<int> s) { s = Some(2); return 0; }
             """, "VIB003"];
+        yield return ["self-n90-unchecked-wrapper-field-owner", """
+            var h = new H(Some(1));
+            WriteLine(F(unchecked(h).W.Value, Set(ref h)));
+            static int F(in int n, int d) => n + d;
+            static int Set(ref H h) { h = new H(Some(2)); return 0; }
+            public struct H(Some<int> w) { public Some<int> W = w; }
+            """, "VIB003"];
         yield return ["self-n90-unchecked-indexed-wrapper", """
             Vec<Some<int>> v = [Some(1)];
             WriteLine(F(unchecked(v[0]).Value, Set(ref v)));
@@ -272,6 +279,19 @@ public sealed class Round12SelfRbWrapTests
     [MemberData(nameof(SelfAcceptedRows))]
     public void SelfAcceptsValidRow(string shape, string source) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, "");
+
+    [Fact]
+    public void SelfAcceptsUncheckedWrapperIndex_EvaluatesIndexOnce() =>
+        SelfRefCycleParity.AssertSelfIds("self-n90-unchecked-wrapper-index-once", """
+            Vec<Some<int>> v = [Some(7)];
+            var other = Some(0);
+            int calls = 0;
+            WriteLine(F(unchecked(unchecked(v)[Tick(ref calls) + (int.MaxValue + 1 - int.MinValue)]).Value, Set(ref other)));
+            WriteLine(calls);
+            static int F(in int n, int d) => n + d;
+            static int Tick(ref int calls) { calls += 1; return 0; }
+            static int Set(ref Some<int> s) { s = Some(2); return 0; }
+            """, "", expectedStdout: "7\n1\n");
 
     [Theory]
     [InlineData("self-assignment-snapshot-unassigned-target", "", "VIB001,VIB003")]
