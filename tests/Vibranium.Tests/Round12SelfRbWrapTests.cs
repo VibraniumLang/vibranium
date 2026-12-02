@@ -132,6 +132,48 @@ public sealed class Round12SelfRbWrapTests
             public readonly struct P(int x) { public readonly int X = x; public int Plus(int d) => X + d; }
             public sealed class Box(Some<P> w) { public Some<P> W = w; }
             """, "VIB003"];
+        yield return ["self-n90-final-move-of-copy-wrapper-owner", """
+            var o = new Owner(7);
+            WriteLine(Read(o.S.Value, o));
+            static int Read(in int n, Owner consumed) => n;
+            public struct Owner(int n) { public Some<int> S = Some(n); public Vec<int> Pad = [1]; }
+            """, "VIB003"];
+        yield return ["self-n90-unchecked-payload-in-arg", """
+            var s = Some(1);
+            WriteLine(F(unchecked(s.Value), Set(ref s)));
+            static int F(in int n, int d) => n + d;
+            static int Set(ref Some<int> s) { s = Some(2); return 0; }
+            """, "VIB003"];
+        yield return ["self-n90-unchecked-wrapper-in-arg", """
+            var s = Some(1);
+            WriteLine(F(unchecked(s).Value, Set(ref s)));
+            static int F(in int n, int d) => n + d;
+            static int Set(ref Some<int> s) { s = Some(2); return 0; }
+            """, "VIB003"];
+        yield return ["self-n90-unchecked-indexed-wrapper", """
+            Vec<Some<int>> v = [Some(1)];
+            WriteLine(F(unchecked(v[0]).Value, Set(ref v)));
+            static int F(in int n, int d) => n + d;
+            static int Set(ref Vec<Some<int>> v) { v[0] = Some(2); return 0; }
+            """, "VIB003"];
+        yield return ["self-n90-nested-hold-in-wrapper-index", """
+            Vec<Some<P>> v = [Some<P>(new P(1))];
+            var t = Some(0);
+            WriteLine(v[Idx(t.Value)].Value.Plus(Set(ref v)));
+            static int Idx(in int _) => 0;
+            static int Set(ref Vec<Some<P>> v) { v[0] = Some<P>(new P(40)); return 5; }
+            public struct P(int x) { public int X = x; public readonly int Plus(int d) => X + d; }
+            """, "VIB003"];
+
+        // N143: held-move write after a pre-moved receiver: extra VIB003 (Stage-0: VIB001 only).
+        yield return ["self-n90-premoved-receiver-direct-out", """
+            var s=Some(new Leaf(new Box(6)));
+            Use(s);
+            WriteLine(s.Value.R(out s));
+            static void Use(Some<Leaf> x) { }
+            public struct Leaf(Box b){public Box B=b; public readonly int R(out Some<Leaf> target){target=Some(new Leaf(new Box(8)));return B.X;}}
+            public sealed class Box(int x){public int X=x;}
+            """, "VIB001,VIB003"];
     }
 
     [Theory]
@@ -162,7 +204,14 @@ public sealed class Round12SelfRbWrapTests
     // N91 only covers the guard: after it ends, the arm body may rebind the scrutinee parameter again.
     public static IEnumerable<object[]> SelfAcceptedRows()
     {
-        // N90: shared reads under a hold and receivers that are conditional values stay accepted.
+        // N90: disjoint moves, shared reads under a hold, and conditional value receivers stay accepted.
+        yield return ["self-n90-final-move-of-disjoint-owner", """
+            var o = new Owner(7);
+            var other = new Owner(9);
+            WriteLine(Read(o.S.Value, other));
+            static int Read(in int n, Owner consumed) => n;
+            public struct Owner(int n) { public Some<int> S = Some(n); public Vec<int> Pad = [1]; }
+            """];
         yield return ["self-n90-implicit-in-read", """
             Some<P> s = Some(new P(1));
             WriteLine(F(s.Value, s.Value.X));

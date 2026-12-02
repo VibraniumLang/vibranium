@@ -2314,6 +2314,16 @@ public static class OwnershipChecker
                 }
                 else
                 {
+                    // N90: a consuming operand must see Copy-wrapper holds from the whole call,
+                    // even when it is consumed here rather than by a preceding snapshot assignment.
+                    if (cop.Kind == MirOpKinds.CopyOrMove && !types.IsCopy(cop.TypeId, in ast))
+                    {
+                        for (int j = 0; j < inst.C; j++)
+                        {
+                            int hold = mir.CallArgs[inst.B + j].Hold;
+                            if (hold >= 0 && !IsMovedHold(hold, in fn, in mir)) remLive[hold] = 1;
+                        }
+                    }
                     CheckAndRecordCallActivationMove(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags,
                         in fn, in ast, in ta, in names, in types, in mir, in curLoans, in activationLive, ref rejectedMoves, ref diags);
                     CheckAndCollectOperandLoansEx(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in remLive, ref thisArgLoans, in names, ref rejectedMoves, ref diags);

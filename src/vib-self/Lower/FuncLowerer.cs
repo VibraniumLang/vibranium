@@ -5040,6 +5040,19 @@ public static class FuncLowerer
         ((wrapper.Kind == TypeKinds.SomeWrap || wrapper.Kind == TypeKinds.OkWrap) && member == bctx.IdValue) ||
         (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
 
+    private static int SkipUncheckedContexts(int expr, in AstArena ast, out int depth)
+    {
+        depth = 0;
+        while (expr >= 0)
+        {
+            AstNode n = ast.Nodes[expr];
+            if (n.Kind != AstKind.ExprUnary || n.A != (int)TokKind.KwUnchecked || n.C != 0) break;
+            expr = n.B;
+            depth++;
+        }
+        return expr;
+    }
+
     // N90 (F14): C# reads a Core wrapper's payload, or a struct field chain inside it, in place when it is a receiver or
     // an `in` argument. Mark the root-most such read of `expr` (a class hop on the payload side ends the chain, as in
     // Stage-0's BeginWrapperRead); LowerMemberAccessAsOperand records its wrapper's storage; EndWrapperRead returns it.
@@ -5049,6 +5062,7 @@ public static class FuncLowerer
         int saved = fctx.WrapperRead;
         fctx.WrapperRead = -1;
         fctx.WrapperPlace = -1;
+        expr = SkipUncheckedContexts(expr, in ast, out _);
         while (expr >= 0 && ast.Nodes[expr].Kind == AstKind.ExprMember)
         {
             AstNode n = ast.Nodes[expr];
@@ -5056,7 +5070,7 @@ public static class FuncLowerer
             TypeInfo ti = types.Items[type];
             if (IsPayloadMember(in ti, n.B, in bctx)) fctx.WrapperRead = expr;
             else if (ti.Kind != TypeKinds.Struct || FindInstanceFieldIndex(type, n.B, in types) < 0) break;
-            expr = n.A;
+            expr = SkipUncheckedContexts(n.A, in ast, out _);
         }
         return saved;
     }
@@ -12223,7 +12237,12 @@ public static class FuncLowerer
         // Some<T>.Value, Ok<T>.Value, Err<E>.Error. N90: record the wrapper's storage for the read BeginWrapperRead marked.
         if (IsPayloadMember(in rti, n.B, in bctx))
         {
-            int wOp = LowerBorrowWindowInput(n.A, recvType, snapshotIndex: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int wrapperPlace);
+            int depth = 0;
+            int wrapperExpr = exprId == fctx.WrapperRead ? SkipUncheckedContexts(n.A, in ast, out depth) : n.A;
+            // Classify the inner place (including index snapshots) without changing its arithmetic context.
+            fctx.UncheckedDepth += depth;
+            int wOp = LowerBorrowWindowInput(wrapperExpr, recvType, snapshotIndex: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int wrapperPlace);
+            fctx.UncheckedDepth -= depth;
             if (exprId == fctx.WrapperRead) fctx.WrapperPlace = wrapperPlace;
             int uTmp = fctx.NewTemp(rti.A, tokIdx, ref mir);
             int uPl = mir.AddPlaceLocal(uTmp, rti.A);
