@@ -57,6 +57,57 @@ public sealed class Round12SelfRefCycleConservativeTests
     [MemberData(nameof(Round12RefCycleTests.ConservativeRows), MemberType = typeof(Round12RefCycleTests))]
     public void SelfRejectsConservativeRow_ExactlyVib003(string shape, string source) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, "VIB003");
+
+    [Theory]
+    [InlineData("known: two-field loan paths", "Right", "")]
+    [InlineData("overlapping nested field", "Left", "VIB003")]
+    public async Task NestedFieldWrite_HasExactFrontendIds(string shape, string field, string roslynIds)
+    {
+        // The disjoint Right write is sound and prints 1. Self conservatively overlaps both paths at r.A.B.
+        string source = $$"""
+            Run();
+            static void Run()
+            {
+                int seed = 0;
+                var value = new Outer(new Middle(new Pair(1, 2)));
+                ref readonly int ro = ref seed;
+                ref Outer r = ref Choose(ref value, in ro);
+                ro = ref r.A.B.Left;
+                r.A.B.{{field}} = 7;
+                WriteLine(ro);
+            }
+            [return: LifetimeOf("s", "other")]
+            static ref Outer Choose(ref Outer s, in int other) => ref s;
+            public struct Pair(int left, int right) { public int Left = left; public int Right = right; }
+            public struct Middle(Pair b) { public Pair B = b; }
+            public struct Outer(Middle a) { public Middle A = a; }
+            """;
+        await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, roslynIds);
+        SelfRefCycleParity.AssertSelfIds(shape, source, "VIB003");
+    }
+
+    [Fact]
+    public void StackAllocationIdCollision_DoesNotSuspendRefRepointSnapshot()
+    {
+        // r is local 1. The second Span literal is stack allocation 1, not a borrow through r.
+        // The outer re-point retains r's old exclusive loan while Pick's first argument reads the view.
+        const string source = """
+            Run();
+            static void Run()
+            {
+                int seed = 0;
+                scoped ref int r = ref seed;
+                Span<int> padding = [0];
+                WriteLine(padding.Length);
+                Span<int> view = [7];
+                r = ref view[0];
+                r = ref Pick(view.Length, ref (r = ref seed));
+                WriteLine(r);
+            }
+            static ref int Pick(int value, ref int result) => ref result;
+            """;
+        SelfRefCycleParity.AssertSelfIds("stack-allocation-id-collision", source, "VIB003");
+    }
 }
 
 public sealed class Round12SelfRefCycleControlTests
@@ -254,6 +305,10 @@ public sealed class Round12SelfRefCycleTargetTests
 
     [Fact]
     public Task NamedRefElementStoreWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("e1-named-ref-index-rhs-repoint", WitnessE1);
+
+    [Fact]
+    public Task NamedRefElementStoreWithDeadRhsRepoint_AcceptsWithNativeParity() =>
+        Round12RuleWitness.AcceptAsync(WitnessE1.Replace("WriteLine(ro);", "WriteLine(v[0]);", StringComparison.Ordinal), "11\n");
 
     [Fact]
     public Task NamedRefPushWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("e2-named-ref-push-rhs-repoint", WitnessE2);

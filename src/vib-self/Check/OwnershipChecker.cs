@@ -2884,24 +2884,8 @@ public static class OwnershipChecker
         }
     }
 
-    private static void DirectPlaceFields(in MirPlace pl, in MirModuleArena mir, out int f0, out int f1)
-    {
-        f0 = -1;
-        f1 = -1;
-        int idx = (pl.ProjCount > 0 && mir.Projs[pl.ProjStart].Kind == MirProjKinds.Deref) ? 1 : 0;
-        if (idx < pl.ProjCount && mir.Projs[pl.ProjStart + idx].Kind == MirProjKinds.Field)
-        {
-            f0 = mir.Projs[pl.ProjStart + idx].FieldIdx;
-            idx += 1;
-            if (idx < pl.ProjCount && mir.Projs[pl.ProjStart + idx].Kind == MirProjKinds.Field)
-            {
-                f1 = mir.Projs[pl.ProjStart + idx].FieldIdx;
-            }
-        }
-    }
-
-    // Leading field chain of a place (after one leading Deref), as DirectPlaceFields; `open` when nothing but fields
-    // follows, so the projections of a use through a temp's deref may be appended (Roslyn ResolveReservations).
+    // Leading field chain of a place (after one leading Deref), retaining at most two fields. `open` means there
+    // are no following non-field projections, so a use through a temp's deref may be appended (Roslyn ResolveReservations).
     private static int PlaceFieldChain(in MirPlace pl, in MirModuleArena mir, out int f0, out int f1, out bool open)
     {
         f0 = -1;
@@ -3001,7 +2985,11 @@ public static class OwnershipChecker
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
-            if (cl.CarrierId == childCarrierId && cl.LoanVal.Kind != LoanKinds.RefAccessPath && cl.LoanVal.RootLocalId == candidateAncId)
+            if (cl.CarrierId != childCarrierId || cl.LoanVal.RootLocalId != candidateAncId) continue;
+            // StackSpan names an allocation, and the diagnostic markers do not record ancestry.
+            int kind = cl.LoanVal.Kind;
+            if (kind == LoanKinds.Place || kind == LoanKinds.StepCursor ||
+                kind == LoanKinds.SnapshotOrigin || kind == LoanKinds.RepointOrigin)
             {
                 return true;
             }
