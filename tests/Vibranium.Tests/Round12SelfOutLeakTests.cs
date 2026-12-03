@@ -10,7 +10,7 @@ namespace Vibranium.Tests;
 // N131/N138/N139: reuse the Stage-0 tables for vib-self. Accepted rows run natively with ASan/LSan at -O0 and -O3;
 // rejected rows compare exact distinct diagnostic ID sets. Overrides list only main-ruled, pre-existing vib-self
 // divergences (measured on the unfixed base): N130 cursor rebinding, subset cuts, diagnostic-set differences on
-// programs both frontends reject, and the N146 false reject.
+// programs both frontends reject.
 internal static class SelfOutLeakParity
 {
     internal static readonly (string Shape, string Ids)[] Overrides =
@@ -28,7 +28,6 @@ internal static class SelfOutLeakParity
         ("c08-n90-wrap-copy-out-self", "VIB002,VIB003"),  // Both reject; vib-self also reports the held write.
         ("e09b-overlap-out-vec-as-rospan-3arg", "VIB002,VIB003"), // Both reject; vib-self also reports VIB003.
         ("neg11-outvar-out-tail-cond", "VIB002"),         // Both reject; vib-self omits Stage-0's VIB003.
-        ("p43-ref-return-out-with-later-arg", "VIB003"),  // N146: vib-self falsely rejects; Stage-0 accepts.
     ];
 
     private static string? Override(string shape)
@@ -178,7 +177,6 @@ public sealed class Round12SelfN139N138RejectTests
             ("k05-cur-switch-when-ref-later", "VIB000,VIB003,VIB004"),
             ("lin01-linear-out-param", "VIB000"),
             ("neg11-outvar-out-tail-cond", "VIB002"),
-            ("p43-ref-return-out-with-later-arg", "VIB003"),
             ("p68-later-interp-string", "VIB000"),
             ("q1k-assign-re-out-other", "VIB004"),
         ];
@@ -187,7 +185,7 @@ public sealed class Round12SelfN139N138RejectTests
             .Concat(Round12OutLeakTests.NonCopyOutLeakFixedRows())
             .Select(row => (string)row[0]).ToHashSet(StringComparer.Ordinal);
         string[] acceptedOnStage0 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new", "h05-n90-in-arg-out-other-box",
-            "p43-ref-return-out-with-later-arg", "q1k-assign-re-out-other"];
+            "q1k-assign-re-out-other"];
         foreach ((string shape, _) in SelfOutLeakParity.Overrides)
             Assert.Equal(acceptedOnStage0.Contains(shape), stage0Accepted.Contains(shape));
     }
