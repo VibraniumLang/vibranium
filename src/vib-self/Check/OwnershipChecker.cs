@@ -3113,8 +3113,8 @@ public static class OwnershipChecker
         }
     }
 
-    // Leading field chain of a place (after one leading Deref), retaining at most two fields. `open` means there
-    // are no following non-field projections, so a use through a temp's deref may be appended (Roslyn ResolveReservations).
+    // Returns the full leading field count after an optional Deref; f0 and f1 keep the first two fields.
+    // `open` means there are no following non-field projections, so a use through a temp's deref may be appended.
     private static int PlaceFieldChain(in MirPlace pl, in MirModuleArena mir, out int f0, out int f1, out bool open)
     {
         f0 = -1;

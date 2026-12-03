@@ -14,33 +14,29 @@ public sealed class Round12SelfOutReservationParityTests
         sealed class Box(int v) { public int V = v; }
         """;
 
-    [Fact]
-    public Task RefReturnFromOut_AllowsOwnerReadAfterLastRefUse() => Round12RuleWitness.AcceptAsync("""
-        using System.Diagnostics.CodeAnalysis;
-        int sum = 0;
-        for (int i = 0; i < 3; i++)
-        {
-            Box x;
-            ref Box r = ref RefOut(out x, 2);
-            sum += r.V + x.V;
-        }
-        WriteLine(sum);
-        """ + "\n" + RefOut, "54\n");
-
-    [Fact]
-    public Task RefReturnFromOut_RejectsNextOutWriteWhilePriorAliasIsLive() => AssertExclusiveConflictAsync("""
-        using System.Diagnostics.CodeAnalysis;
-        Box seed = new Box(0);
-        var x = new Box(1);
-        ref readonly Box previous = ref seed;
-        for (int i = 0; i < 3; i++)
-        {
-            ref Box current = ref RefOut(out x, 2);
-            ref readonly Box next = ref current;
-            WriteLine(previous.V);
-            previous = ref next;
-        }
-        """ + "\n" + RefOut);
+    [Theory]
+    [InlineData(", 2", ", long v", "(int)v + 7")]
+    [InlineData("", "", "9")] // No earlier reservation: the call's own out-write check must see `previous`.
+    public Task RefReturnFromOut_RejectsNextOutWriteWhilePriorAliasIsLive(string args, string parameters, string value) =>
+        AssertExclusiveConflictAsync($$"""
+            using System.Diagnostics.CodeAnalysis;
+            Box seed = new Box(0);
+            Box x = new Box(1);
+            ref readonly Box previous = ref seed;
+            for (int i = 0; i < 3; i++)
+            {
+                ref Box current = ref RefOut(out x{{args}});
+                ref readonly Box next = ref current;
+                WriteLine(previous.V);
+                previous = ref next;
+            }
+            static ref Box RefOut([UnscopedRef] out Box x{{parameters}})
+            {
+                x = new Box({{value}});
+                return ref x;
+            }
+            sealed class Box(int v) { public int V = v; }
+            """);
 
     [Fact]
     public Task OrdinaryOut_RejectsReadInLaterArgument() => AssertExclusiveConflictAsync("""

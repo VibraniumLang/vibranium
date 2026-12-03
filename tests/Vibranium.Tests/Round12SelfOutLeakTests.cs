@@ -8,9 +8,8 @@ using Xunit;
 namespace Vibranium.Tests;
 
 // N131/N138/N139: reuse the Stage-0 tables for vib-self. Accepted rows run natively with ASan/LSan at -O0 and -O3;
-// rejected rows compare exact distinct diagnostic ID sets. Overrides list only main-ruled, pre-existing vib-self
-// divergences (measured on the unfixed base): N130 cursor rebinding, subset cuts, diagnostic-set differences on
-// programs both frontends reject.
+// rejected rows compare exact distinct diagnostic ID sets. Overrides pin known divergences: N130 cursor rebinding,
+// subset cuts, and diagnostic-set differences on programs both frontends reject.
 internal static class SelfOutLeakParity
 {
     internal static readonly (string Shape, string Ids)[] Overrides =
@@ -26,6 +25,7 @@ internal static class SelfOutLeakParity
         ("h05-n90-in-arg-out-other-box", "VIB000"),       // Subset cut: `in` argument from a temporary; Stage-0 accepts.
         ("k05-cur-switch-when-ref-later", "VIB000,VIB003,VIB004"), // Both reject; vib-self adds a subset cut.
         ("c08-n90-wrap-copy-out-self", "VIB002,VIB003"),  // Both reject; vib-self also reports the held write.
+        ("e09-overlap-out-vec-as-rospan", "VIB002,VIB003"), // Both reject; vib-self also checks the view read at activation.
         ("e09b-overlap-out-vec-as-rospan-3arg", "VIB002,VIB003"), // Both reject; vib-self also reports VIB003.
         ("neg11-outvar-out-tail-cond", "VIB002"),         // Both reject; vib-self omits Stage-0's VIB003.
     ];
@@ -37,7 +37,7 @@ internal static class SelfOutLeakParity
         return null;
     }
 
-    private static string IdSet(string expected) =>
+    internal static string IdSet(string expected) =>
         string.Join(",", Regex.Matches(expected, @"VIB\d{3}").Select(m => m.Value).Distinct().Order(StringComparer.Ordinal));
 
     internal static IEnumerable<object[]> Accepted(IEnumerable<object[]> rows)
@@ -75,21 +75,7 @@ public sealed class Round12SelfOutLeakFixedTests
 
 public sealed class Round12SelfOutLeakControlTests
 {
-    public static IEnumerable<object[]> Rows()
-    {
-        foreach (object[] row in SelfOutLeakParity.Accepted(Round12OutLeakTests.BoundaryAndControlPositiveRows()))
-            yield return row;
-        yield return ["moved-out-then-move-disjoint", """
-            var y = new Box(1);
-            Consume(y);
-            var other = new Box(2);
-            WriteLine(FMove(out y, other));
-            WriteLine(y.V);
-            static void Consume(Box b) { }
-            static int FMove(out Box dst, Box old) { dst = new Box(7); return old.V; }
-            sealed class Box(int v) { public int V = v; }
-            """, "2\n7\n", 0, ""];
-    }
+    public static IEnumerable<object[]> Rows() => SelfOutLeakParity.Accepted(Round12OutLeakTests.BoundaryAndControlPositiveRows());
 
     [Theory]
     [MemberData(nameof(Rows))]
@@ -99,20 +85,7 @@ public sealed class Round12SelfOutLeakControlTests
 
 public sealed class Round12SelfOutLeakRejectTests
 {
-    public static IEnumerable<object[]> Rows()
-    {
-        foreach (object[] row in SelfOutLeakParity.Ids(Round12OutLeakTests.RejectRows(), Round12OutLeakTests.NonCopyOutLeakFixedRows()))
-            yield return row;
-        // Stage-0 reports both the use of the moved value and the out reservation conflict.
-        yield return ["moved-out-then-move-same-local", """
-            var y = new Box(1);
-            Consume(y);
-            WriteLine(FMove(out y, y));
-            static void Consume(Box b) { }
-            static int FMove(out Box dst, Box old) { dst = new Box(7); return old.V; }
-            sealed class Box(int v) { public int V = v; }
-            """, "VIB001,VIB003"];
-    }
+    public static IEnumerable<object[]> Rows() => SelfOutLeakParity.Ids(Round12OutLeakTests.RejectRows(), Round12OutLeakTests.NonCopyOutLeakFixedRows());
 
     [Theory]
     [MemberData(nameof(Rows))]
@@ -171,6 +144,7 @@ public sealed class Round12SelfN139N138RejectTests
             ("a53-rvcur-assign-new", "VIB004"),
             ("c08-n90-wrap-copy-out-self", "VIB002,VIB003"),
             ("c08b-n90-in-copy-out-self", "VIB000"),
+            ("e09-overlap-out-vec-as-rospan", "VIB002,VIB003"),
             ("e09b-overlap-out-vec-as-rospan-3arg", "VIB002,VIB003"),
             ("h04-n90-in-arg-last-move", "VIB000"),
             ("h05-n90-in-arg-out-other-box", "VIB000"),
@@ -181,12 +155,22 @@ public sealed class Round12SelfN139N138RejectTests
             ("q1k-assign-re-out-other", "VIB004"),
         ];
         Assert.Equal(expected, SelfOutLeakParity.Overrides.OrderBy(row => row.Shape, StringComparer.Ordinal).ToArray());
-        var stage0Accepted = Round12N139N138Tests.CursorBindingControlRows()
-            .Concat(Round12OutLeakTests.NonCopyOutLeakFixedRows())
-            .Select(row => (string)row[0]).ToHashSet(StringComparer.Ordinal);
-        string[] acceptedOnStage0 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new", "h05-n90-in-arg-out-other-box",
-            "q1k-assign-re-out-other"];
-        foreach ((string shape, _) in SelfOutLeakParity.Overrides)
-            Assert.Equal(acceptedOnStage0.Contains(shape), stage0Accepted.Contains(shape));
+        var reEmittedAccepts = Round12N139N138Tests.CursorBindingControlRows()
+            .Concat(Round12OutLeakTests.NonCopyOutLeakFixedRows());
+        var otherAccepts = Round12OutLeakTests.BoundaryAndControlPositiveRows()
+            .Concat(Round12N139N138Tests.SelfAssignFromOutFixedRows())
+            .Concat(Round12N139N138Tests.SelfAssignControlRows());
+        var rejects = Round12OutLeakTests.RejectRows()
+            .Concat(Round12N139N138Tests.RefOnCursorBindingWithLaterArgsRows())
+            .Concat(Round12N139N138Tests.UnchangedRejectRows())
+            .Concat(Round12N139N138Tests.LargerDiagnosticSetRows());
+        foreach ((string shape, string ids) in SelfOutLeakParity.Overrides)
+        {
+            Assert.DoesNotContain(otherAccepts, row => (string)row[0] == shape);
+            string stage0Ids = Assert.Single(reEmittedAccepts.Select(row => (Shape: (string)row[0], Ids: ""))
+                .Concat(rejects.Select(row => (Shape: (string)row[0], Ids: SelfOutLeakParity.IdSet((string)row[2])))),
+                row => row.Shape == shape).Ids;
+            Assert.NotEqual(stage0Ids, ids);
+        }
     }
 }

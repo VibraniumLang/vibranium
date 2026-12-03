@@ -2359,8 +2359,9 @@ All the questions raised by the first delivery have been decided by the owner. T
 12. **Call activation (Round-11 model, decided).** Within one call, receiver call or assignment, an earlier argument,
     receiver or assignment target creates a loan that stays live until the call or store: `in`, `ref readonly`,
     `ref`, `out`, view arguments, shared and `[Mut]` receivers, `this in`/`this ref` extension receivers and
-    assignment targets (two-phase: `[Mut]` receivers, `ref`/`out` arguments and assignment targets are reserved and
-    allow shared reads of the base until activation). Moving a place that is equal to, a prefix of or an extension of a
+    assignment targets (two-phase: `[Mut]` receivers, `ref` arguments and assignment targets are reserved and
+    allow shared reads of the base until activation). An `out` argument is exclusive from evaluation until the call
+    returns (N116). Moving a place that is equal to, a prefix of or an extension of a
     place under such a loan is VIB003; moving a place first and then borrowing it in a later argument is VIB001. An
     unrelated owner is accepted, `x = Move(x)` (own slot) is legal, and a plain struct-field target `s.F = Move(s)`
     keeps the existing rules (VIB001; not generated). Moving `h.N` while `h` is under a loan is VIB003, not VIB005; an

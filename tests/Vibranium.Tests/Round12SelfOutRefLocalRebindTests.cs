@@ -99,6 +99,18 @@ public sealed class Round12SelfOutRefLocalRebindTests
     public Task CanReadDeepSiblingFieldAfterRebindingRefLocal() =>
         Round12RuleWitness.AcceptAsync(DeepProjectedFieldWitness("Y"), "8\n5\n");
 
+    [Fact]
+    public Task CanReadDeepSiblingFieldAfterRebindingRefLocal_WithoutOutReservation() =>
+        Round12RuleWitness.AcceptAsync("""
+            Root s1 = new Root();
+            Root s2 = new Root();
+            ref Root r = ref s1;
+            ref int a = ref r.M.L.X;
+            r = ref s2;
+            WriteLine(r.M.L.Y);
+            WriteLine(a);
+            """ + "\n" + DeepTypes, "0\n0\n");
+
     private static string ProjectedFieldWitness(string readField) => $$"""
         var s1 = new S(10, 20);
         var s2 = new S(30, 40);
@@ -117,6 +129,9 @@ public sealed class Round12SelfOutRefLocalRebindTests
         WriteLine(F(out r.M.L.X, 1 + (r = ref s2).M.L.{{readField}}));
         WriteLine(s1.M.L.X);
         static int F(out int a, int b) { a = 5; return b; }
+        """ + "\n" + DeepTypes;
+
+    private const string DeepTypes = """
         public struct Root { public Mid M; }
         public struct Mid { public Leaf L; }
         public struct Leaf { public int X; public int Y; }
