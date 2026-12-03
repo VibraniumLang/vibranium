@@ -13268,9 +13268,7 @@ public static class FuncLowerer
             outPl = LowerOutCallArgPlace(in resArg, expectedOutT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             if (resArg.C == -2 && mir.Places[outPl].ProjCount > 0)
             {
-                // Match Stage-0: capture the address now, but permit reads while evaluating `s:`.
-                outPl = ReservePlace(outPl, expectedOutT, isMut: true, isTwoPhase: true, resArg.TokIdx, ref fctx, ref mir,
-                    isAssignmentTargetSnapshot: true, isOutReservation: true, extraFlags: MirInst.BindRefMutableCallArgument);
+                outPl = ReserveMutableCallArgumentPlace(outPl, expectedOutT, resArg.TokIdx, ref fctx, ref mir, isOut: true);
                 callFlagsTwoPhase = true;
             }
             bytesOp = sArgT == TypeIds.Str

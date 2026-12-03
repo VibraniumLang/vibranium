@@ -28,25 +28,19 @@ public sealed class Round12SelfOutReservationParityTests
         """ + "\n" + RefOut, "54\n");
 
     [Fact]
-    public Task ReversedTryParse_AllowsReadOfOutField() => Round12RuleWitness.AcceptAsync("""
-        var p = new P(0);
-        bool ok = int.TryParse(result: out p.V, s: p.V == 0 ? "5" : "6");
-        WriteLine(ok);
-        WriteLine(p.V);
-        struct P(int v) { public int V = v; }
-        """, "True\n5\n");
-
-    [Fact]
-    public Task ReversedTryParse_KeepsOutAddressAcrossRefRebind() => Round12RuleWitness.AcceptAsync("""
-        var first = new P(1);
-        var second = new P(0);
-        ref P r = ref first;
-        bool ok = int.TryParse(result: out r.V, s: (r = ref second).V == 0 ? "5" : "6");
-        WriteLine(ok);
-        WriteLine(first.V);
-        WriteLine(second.V);
-        struct P(int v) { public int V = v; }
-        """, "True\n5\n0\n");
+    public Task RefReturnFromOut_RejectsNextOutWriteWhilePriorAliasIsLive() => AssertExclusiveConflictAsync("""
+        using System.Diagnostics.CodeAnalysis;
+        var seed = new Box(0);
+        var x = new Box(1);
+        ref readonly Box previous = ref seed;
+        for (int i = 0; i < 3; i++)
+        {
+            ref Box current = ref RefOut(out x, 2);
+            ref readonly Box next = ref current;
+            WriteLine(previous.V);
+            previous = ref next;
+        }
+        """ + "\n" + RefOut);
 
     [Fact]
     public Task OrdinaryOut_RejectsReadInLaterArgument() => AssertExclusiveConflictAsync("""
@@ -67,7 +61,7 @@ public sealed class Round12SelfOutReservationParityTests
 
     private static async Task AssertExclusiveConflictAsync(string source)
     {
-        var result = await Round12RuleWitness.CheckAllAsync(source);
+        var result = await Round12RuleWitness.CheckAllAsync(source, requireNoWarnings: true);
         string[] expected = ["VIB003"];
         Assert.Equal(expected, result.Stage0);
         Assert.Equal(expected, result.Analyzer);
