@@ -71,28 +71,7 @@ public sealed class Round12SelfOpenGenericBindingTests
                 Assert.Equal(managed, Round12RuleWitness.Run(stage0Binary, null));
             }
 
-            string ir = Path.Combine(temp, "self.ll");
-            var lower = Round12RuleWitness.Run(dotnet, null, Round11AuditAssertions.SelfCompiler,
-                "emit-ll", path, "--sysroot", src, "--asan", "-o", ir);
-            Assert.True(lower.Exit == 0, lower.Out + lower.Err);
-            var verify = Round12RuleWitness.Run("opt-18", null, "-passes=verify", "-disable-output", ir);
-            Assert.True(verify.Exit == 0, verify.Err);
-            string native = Path.Combine(temp, "program");
-            foreach (string optimization in new[] { "-O0", "-O3" })
-            {
-                var build = Round12RuleWitness.Run("clang-18", null, optimization, ir, "-o", native, "-fsanitize=address,leak");
-                Assert.True(build.Exit == 0, build.Err);
-                Assert.Equal(managed, Round12RuleWitness.Run(native, null));
-
-                // The release parity gate provides the independently bootstrapped native compiler.
-                if (Environment.GetEnvironmentVariable("VIBRANIUM_TEST_STAGE2") is string stage2 && stage2.Length > 0)
-                {
-                    var nativeBuild = Round12RuleWitness.Run(stage2, null, "build", path, "--sysroot", src,
-                        optimization, "--asan", "--cc", "clang-18", "-o", native);
-                    Assert.True(nativeBuild.Exit == 0, nativeBuild.Out + nativeBuild.Err);
-                    Assert.Equal(managed, Round12RuleWitness.Run(native, null));
-                }
-            }
+            Round12RuleWitness.AssertSelfNative(path, temp, managed);
         }
         finally
         {

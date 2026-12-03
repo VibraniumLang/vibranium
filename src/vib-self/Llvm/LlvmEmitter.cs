@@ -2680,10 +2680,13 @@ public static class LlvmEmitter
             // Borrowed/indirect place (`in`, `ref`, `out`, or struct `this`)
             int borrowPlaceId = ca.OperandOrPlaceId;
             ByteSlice borrowPtr = EmitPlaceAddress(borrowPlaceId, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+            // N131: an out local reserved before later arguments is written like a lone `out` argument.
+            int directPlaceId = pSig.Mode == PassMode.Out ? MirBindRefs.OutReservedWholePlace(borrowPlaceId, in fn, in mir) : -1;
+            if (directPlaceId < 0) directPlaceId = borrowPlaceId;
             if ((pSig.Mode == PassMode.Out || pSig.Mode == PassMode.Ref) &&
-                mir.Places[borrowPlaceId].ProjCount == 0)
+                mir.Places[directPlaceId].ProjCount == 0)
             {
-                int outLid = mir.Places[borrowPlaceId].LocalId;
+                int outLid = mir.Places[directPlaceId].LocalId;
                 if (!fs.Slots[outLid].IsRefSlot && fs.Slots[outLid].HasDropFlag)
                 {
                     if (pSig.Mode == PassMode.Out)
