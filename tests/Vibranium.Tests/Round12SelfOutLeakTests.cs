@@ -168,7 +168,7 @@ public sealed class Round12SelfN139N138RejectTests
         {
             Assert.DoesNotContain(otherAccepts, row => (string)row[0] == shape);
             string stage0Ids = Assert.Single(reEmittedAccepts.Select(row => (Shape: (string)row[0], Ids: ""))
-                .Concat(rejects.Select(row => (Shape: (string)row[0], Ids: SelfOutLeakParity.IdSet((string)row[2]))),
+                .Concat(rejects.Select(row => (Shape: (string)row[0], Ids: SelfOutLeakParity.IdSet((string)row[2])))),
                 row => row.Shape == shape).Ids;
             Assert.NotEqual(stage0Ids, ids);
         }
