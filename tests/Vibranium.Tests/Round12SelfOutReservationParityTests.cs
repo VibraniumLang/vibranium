@@ -30,7 +30,7 @@ public sealed class Round12SelfOutReservationParityTests
     [Fact]
     public Task RefReturnFromOut_RejectsNextOutWriteWhilePriorAliasIsLive() => AssertExclusiveConflictAsync("""
         using System.Diagnostics.CodeAnalysis;
-        var seed = new Box(0);
+        Box seed = new Box(0);
         var x = new Box(1);
         ref readonly Box previous = ref seed;
         for (int i = 0; i < 3; i++)
