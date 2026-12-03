@@ -359,7 +359,9 @@ public readonly struct MirInst
     public readonly MirOp Op;
     public readonly int DestPlaceId;
     public readonly int RefDestLocalId;
-    public readonly int Flags; // 1 = RefDestIsMut / BindRefIsMut, 2 = IsTwoPhaseBorrow, 4 = BindRef assignment-target snapshot, 8 = AssignUse non-consuming Span argument reborrow
+    // 1 = RefDestIsMut / BindRefIsMut; 2 = IsTwoPhaseBorrow; 4 = BindRef assignment-target snapshot;
+    // 8 = AssignUse non-consuming Span argument reborrow; 16 = BindRefMutableCallArgument (ref/out reservation).
+    public readonly int Flags;
     public readonly int TypeId;
     public readonly int A;
     public readonly int B;

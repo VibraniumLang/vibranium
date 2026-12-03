@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -293,6 +294,53 @@ public sealed class Round12SelfRbWrapTests
     [MemberData(nameof(SelfAcceptedRows))]
     public void SelfAcceptsValidRow(string shape, string source) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, "");
+
+    [Fact]
+    public Task GenericReplayKeepsWrapperReceiverBorrow() => Round12RuleWitness.RejectAsync("""
+        WriteLine(G(Some(new P(1)), 0));
+        static int G<T>(Some<P> s, T x) => s.Value.Plus(Set(ref s));
+        static int Set(ref Some<P> s) { s = Some(new P(40)); return 5; }
+        public readonly struct P(int x) { public readonly int X = x; public int Plus(int d) => X + d; }
+        """, "VIB003", exact: true, requireNoWarnings: true);
+
+    [Theory]
+    [InlineData("if (unchecked(o) is Some<Box>(var b)) WriteLine(b.V);")]
+    [InlineData("switch (unchecked(o)) { case Some<Box>(var b): WriteLine(b.V); break; }")]
+    public Task UncheckedUnionScrutineeDoesNotMoveOwner(string match) => Round12RuleWitness.AcceptAsync($$"""
+        Option<Box> o = Some(new Box(7));
+        {{match}}
+        WriteLine(o.IsSome);
+        public sealed class Box(int v) { public int V = v; }
+        """, "7\nTrue\n");
+
+    [Fact]
+    public Task UncheckedSpanForeachBorrowsOriginalStorage() => Round12RuleWitness.AcceptAsync("""
+        Span<int> s = [1, 2];
+        foreach (ref int x in unchecked(s)) x += 1;
+        WriteLine(s[0]);
+        """, "2\n");
+
+    [Fact]
+    public Task UncheckedGuardedSwitchBorrowsIndexedPlace() => Round12RuleWitness.AcceptAsync("""
+        Vec<Option<int>> v = [Some(7)];
+        int limit = 5;
+        switch (unchecked(v[0]))
+        {
+            case Some<int>(var n) when n > limit: WriteLine(n); break;
+            default: WriteLine(0); break;
+        }
+        WriteLine(v.Count);
+        """, "7\n1\n");
+
+    [Fact]
+    public Task UncheckedThisFieldAssignsOriginalStorage() => Round12RuleWitness.AcceptAsync("""
+        WriteLine(new Holder(7).F);
+        public struct Holder
+        {
+            public int F;
+            public Holder(int value) { unchecked(this).F = value; }
+        }
+        """, "7\n");
 
     [Fact]
     public void SelfAcceptsUncheckedWrapperIndex_EvaluatesIndexOnce() =>

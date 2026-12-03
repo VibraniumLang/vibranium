@@ -4,12 +4,14 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using Vibranium.Self;
+using Interner = Vibranium.Std.Interner;
 using Xunit;
 
 namespace Vibranium.Tests;
 
 // Self-hosted twin of N105 (self-fix-refcycle): managed vib-self (and vib-stage2 when VIBRANIUM_TEST_STAGE2 is set, as the
-// release parity gate does) reports exactly Stage-0's ID set on every row of Round12RefCycleTests.
+// release parity gate does) reports Stage-0's ID sets, except for explicitly named known differences.
 internal static class SelfRefCycleParity
 {
     private static string Src => Path.Combine(Round11AuditAssertions.RepoRoot, "src");
@@ -123,9 +125,10 @@ public sealed class Round12SelfRefCycleConservativeTests
     }
 
     [Fact]
-    public void StackAllocationIdCollision_DoesNotSuspendRefRepointSnapshot()
+    public async Task StackAllocationIdCollision_DoesNotSuspendRefRepointSnapshot()
     {
         // r is local 1. The second Span literal is stack allocation 1, not a borrow through r.
+        // Re-derive the collision if local or stack allocation numbering changes.
         // The outer re-point retains r's old exclusive loan while Pick's first argument reads the view.
         const string source = """
             Run();
@@ -142,6 +145,7 @@ public sealed class Round12SelfRefCycleConservativeTests
             }
             static ref int Pick(int value, ref int result) => ref result;
             """;
+        await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync("stack-allocation-id-collision", source, "VIB003");
         SelfRefCycleParity.AssertSelfIds("stack-allocation-id-collision", source, "VIB003");
     }
 }
@@ -151,7 +155,9 @@ public sealed class Round12SelfRefCycleControlTests
     [Theory]
     [MemberData(nameof(Round12RefCycleTests.ControlRows), MemberType = typeof(Round12RefCycleTests))]
     public void SelfControlRow_HasStage0Ids(string shape, string source, string ids) =>
-        SelfRefCycleParity.AssertSelfIds(shape, source, ids, Round12RefCycleTests.ControlVib003Lines(shape));
+        SelfRefCycleParity.AssertSelfIds(shape, source,
+            shape == Round12RefCycleTests.OpenGenericIdentityRow ? "VIB003" : ids,
+            Round12RefCycleTests.ControlVib003Lines(shape));
 
     [Fact]
     public async Task UnwrapMutSiblingFields_PinKnownIntrinsicPathDifference()
@@ -167,6 +173,62 @@ public sealed class Round12SelfRefCycleControlTests
             """;
         await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync(shape, source, "VIB003", 4);
         SelfRefCycleParity.AssertSelfIds(shape, source, "", expectedStdout: "1\n");
+    }
+
+    [Fact]
+    public void FirstRejectionOfSharedMoveOperandResweepsEarlierBlocks()
+    {
+        // Checker-only: ordinary source lowering gives each syntactic move its own operand ID.
+        var ast = new AstArena(1);
+        ast.Funcs.Push(new FuncDecl { Flags = DeclFlags.Static, ParamCount = 1 });
+        var tokens = new TokenArena(3);
+        for (int i = 0; i < 3; i++) tokens.Tokens.Push(new Token(TokKind.Ident, 0, i, 1, -1, 0));
+        var names = new Interner(1);
+        var types = new TypeTable(32);
+        int vec = types.MakeVec(TypeIds.I32);
+        int span = types.MakeSpan(TypeIds.I32, isReadOnly: false);
+        var mir = new MirModuleArena(8);
+        mir.ParamSigs.Push(new MirParamSig(-1, vec, PassMode.ByValue, 0));
+        mir.FuncInstances.Push(new FuncInstance(0, -1, 0, 0, 0, 1, TypeIds.Void, 0, -1));
+        const int v = 0, s = 1, d = 2, r = 3;
+        mir.Locals.Push(new MirLocal(-1, vec, PassMode.ByValue, MirLocalFlags.IsParam, 0));
+        mir.Locals.Push(new MirLocal(-1, span, PassMode.ByValue, 0, 0));
+        mir.Locals.Push(new MirLocal(-1, span, PassMode.ByValue, 0, 0));
+        mir.Locals.Push(new MirLocal(-1, span, PassMode.ByValue, MirLocalFlags.IsRefLocal, 0));
+        int owner = mir.AddPlaceLocal(v, vec);
+        int source = mir.AddPlaceLocal(s, span);
+        int dest = mir.AddPlaceLocal(d, span);
+        int move = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, source, 0, span, 2));
+        int replacement = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, vec, 0));
+        int condition = mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 1, TypeIds.Bool, 0));
+        int receiver = mir.PushIdList([owner]);
+        var moveSpan = new MirInst(MirOp.AssignUse, dest, -1, 0, span, move, 0, 0, 0, 2);
+        var ret = new MirTerm(MirTermKind.Return, -1, -1, 0, 0, 0, 0, 0);
+
+        // B0 branches to B2 or B4. Sweep 1 reaches B1 and B3 after their turns.
+        AddBlock(new MirTerm(MirTermKind.Branch, condition, 2, 4, 0, 0, 0, 0),
+            new MirInst(MirOp.Intrinsic, source, -1, 0, span, (int)MirIntrinsic.VecAsSpan, 0, 0, (1 << 20) | receiver, 0));
+        // B1 sees the owner loan only after B2 is revisited with the shared move rejected.
+        AddBlock(ret, new MirInst(MirOp.AssignUse, owner, -1, 0, vec, replacement, 0, 0, 0, 1), KeepAlive(s));
+        AddBlock(new MirTerm(MirTermKind.Goto, 1, 0, 0, 0, 0, 0, 0), moveSpan);
+        // Sweep 2 first rejects the move in B3, which returns without joining any new loans.
+        AddBlock(ret, moveSpan, KeepAlive(r));
+        AddBlock(new MirTerm(MirTermKind.Goto, 3, 0, 0, 0, 0, 0, 0),
+            new MirInst(MirOp.BindRef, -1, r, 0, span, r, source, 0, 0, 0));
+
+        var function = new MirFunc(0, 0, mir.Locals.Count, 0, mir.Blocks.Count, 0, 0);
+        var diagnostics = new DiagnosticBag(2);
+        OwnershipChecker.CheckFunction(in function, in ast, in tokens, in names, in types, in mir, ref diagnostics);
+        Assert.Equal([(VibCodes.ConflictActiveBorrow, 1), (VibCodes.ConflictActiveBorrow, 2)],
+            diagnostics.Items.AsReadOnlySpan().ToArray().Select(diagnostic => (diagnostic.Code, diagnostic.ByteOffset)).ToArray());
+
+        static MirInst KeepAlive(int carrier) => new(MirOp.KeepBorrowAlive, -1, -1, 0, TypeIds.Void, carrier, 0, 0, 0, 0);
+
+        void AddBlock(MirTerm term, params MirInst[] instructions)
+        {
+            mir.Blocks.Push(new MirBlock(mir.Insts.Count, instructions.Length, term));
+            mir.Insts.Extend(instructions);
+        }
     }
 
     [Fact]

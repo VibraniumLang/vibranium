@@ -78,8 +78,13 @@ public sealed class Round12SelfReadOnlySpanViewTests
     [Fact]
     public void AllNinetyThreeRowsAreCovered()
     {
-        Assert.Equal(39, Round12ReadOnlySpanViewTests.RejectRows().Count());
-        Assert.Equal(29, Round12ReadOnlySpanViewTests.ControlRows().Count());
-        Assert.Equal(25, Round12ReadOnlySpanViewTests.AcceptedRows().Count());
+        var rejects = Round12ReadOnlySpanViewTests.RejectRows().ToArray();
+        var controls = Round12ReadOnlySpanViewTests.ControlRows().ToArray();
+        var accepts = Round12ReadOnlySpanViewTests.AcceptedRows().ToArray();
+        Assert.Equal(39, rejects.Length);
+        Assert.Equal(29, controls.Length);
+        Assert.Equal(25, accepts.Length);
+        Assert.Equal(93, rejects.Concat(controls).Concat(accepts)
+            .Select(row => (string)row[0]).Distinct(StringComparer.Ordinal).Count());
     }
 }
