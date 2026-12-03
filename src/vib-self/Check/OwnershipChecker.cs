@@ -2383,6 +2383,9 @@ public static class OwnershipChecker
                 }
                 if (ca.Mode == PassMode.Out)
                 {
+                    // A loop backedge can carry the old result temp's loans. The out write happens
+                    // before this call defines the new result; the old temp isn't an argument.
+                    if (IsTempCarrier(inst.RefDestLocalId, in fn, in mir)) remLive[inst.RefDestLocalId] = 0;
                     var emptyOutLoans = new Vec<Loan>();
                     ApplyBorrowWriteToPlace(ca.OperandOrPlaceId, in emptyOutLoans, argTok, emitDiags, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in remLive, ref curLoans, in names, ref rejectedMoves, ref diags);
                 }
