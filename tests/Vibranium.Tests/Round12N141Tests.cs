@@ -26,8 +26,7 @@ namespace Vibranium.Tests;
 // activation LoansInForce suspends every ancestor except for its loans on the resolved carrier, and the new loans of `ro` are
 // not on it: the store, push or [Mut] call freed the buffer `ro` points into, and the program read it afterwards.
 // Fix: a carrier that takes new loans overlapping a live reservation's reserved loans records ReservedOverlap(reservation),
-// and LoansInForce keeps such a carrier's loans in force at that reservation's activation. Whole view-carrier assignment,
-// call and intrinsic destination taint sites are defensive; the source rows here exercise ref destinations.
+// and LoansInForce keeps such a carrier's loans in force at that reservation's activation.
 //
 // Exact referent: narrowing a reserved or stored place by the fields taken through its
 // carrier is sound only on a loan whose path IS the carrier's referent (Loan.IsExactReferent: a borrow's own place loan, and a
@@ -713,6 +712,90 @@ public sealed class Round12N141Tests
             [return: LifetimeOf("s", "r")]
             static Span<int> ChooseS(Span<int> s, in int r) => s;
             """, "10\n5\n"];
+    }
+
+    [Theory]
+    [InlineData(nameof(MirStatement.Assign), true)]
+    [InlineData(nameof(MirStatement.Assign), false)]
+    [InlineData(nameof(MirStatement.Call), true)]
+    [InlineData(nameof(MirStatement.Call), false)]
+    [InlineData(nameof(MirStatement.Intrinsic), true)]
+    [InlineData(nameof(MirStatement.Intrinsic), false)]
+    public void WholeViewStoreIntoAncestor_ConflictsAtActivationOnlyForReservedOrigin(string store, bool borrowsReserved)
+    {
+        var span = new VibraniumSpan("whole-view-store", 0, 1, 1, 1);
+        var activation = span with { Start = 1, Column = 2 };
+        var vec = new MirType.VecType(MirType.Int32);
+        var view = new MirType.SpanType(MirType.Int32, IsReadOnly: true);
+        var mutableRef = new MirType.RefType(vec, true);
+        var owner = MirPlace.Local(0);
+        var other = MirPlace.Local(1);
+        var holder = MirPlace.Local(2);
+        var receiver = new MirPlace(3, [new MirProjection.Deref(vec)]);
+        var reserved = new MirPlace(4, [new MirProjection.Deref(vec)]);
+        var length = MirPlace.Local(5);
+        var source = borrowsReserved ? owner : other;
+        var module = new MirModule();
+        var signature = new MirFunctionSignature("Store", "Store",
+            [new("owner", vec, MirPassKind.ByValue, false, false), new("other", vec, MirPassKind.ByValue, false, false),
+             new("holder", view, MirPassKind.ByValue, false, false)], MirType.Int32, false, false);
+        module.Signatures["Choose"] = new("Choose", "Choose",
+            [new("owner", vec, MirPassKind.Ref, false, false), new("other", vec, MirPassKind.In, false, false),
+             new("holder", view, MirPassKind.ByValue, false, false)], vec, ReturnsByRef: true, ReturnRefIsMutable: true);
+        var locals = new List<MirLocal>
+        {
+            Local(owner, "owner", vec, isParam: true),
+            Local(other, "other", vec, isParam: true),
+            Local(holder, "holder", view, isParam: true),
+            Local(receiver, "receiver", mutableRef),
+            Local(reserved, "reserved", mutableRef, isTemp: true),
+            Local(length, "length", MirType.Int32),
+        };
+        var statements = new List<MirStatement>
+        {
+            new MirStatement.Call(null, receiver.LocalId, true, "Choose",
+                [new(MirPassKind.Ref, null, owner, span), new(MirPassKind.In, null, other, span),
+                 new(MirPassKind.ByValue, new MirOperand.CopyOrMove(holder, view, span), null, span)], span),
+            new MirStatement.BindRef(reserved.LocalId, true, receiver, span, IsTwoPhaseBorrow: true),
+        };
+        switch (store)
+        {
+            case nameof(MirStatement.Assign):
+                var scratch = new MirType.StructType("Scratch", IsRefStruct: true);
+                module.Structs.Add(scratch.Name, new MirStructDef(scratch.Name, false, true, false, [new("View", view, false)]));
+                var field = new MirPlace(locals.Count, [new MirProjection.Field("View", 0, view, false, false)]);
+                locals.Add(Local(field, "scratch", scratch));
+                statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.VecAsReadOnlySpan, field, null, false, [], [source], view, span));
+                statements.Add(new MirStatement.Assign(holder, new MirRvalue.Use(new MirOperand.CopyOrMove(field, view, span)), span));
+                break;
+            case nameof(MirStatement.Call):
+                module.Signatures["View"] = new("View", "View", [new("v", vec, MirPassKind.In, false, false)], view, false, false);
+                statements.Add(new MirStatement.Call(holder, null, false, "View", [new(MirPassKind.In, null, source, span)], span));
+                break;
+            case nameof(MirStatement.Intrinsic):
+                statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.VecAsReadOnlySpan, holder, null, false, [], [source], view, span));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(store));
+        }
+        statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.VecClear, null, null, false, [], [reserved], MirType.Void, activation));
+        statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.SpanLength, length, null, false, [], [holder], MirType.Int32, span));
+        var block = new MirBasicBlock(0, statements, new MirTerminator.Return(new MirOperand.CopyOrMove(length, MirType.Int32, span), null, span));
+        var diagnostics = BorrowAndMoveAnalyzer.AnalyzeFunction(module, new MirFunction(signature, false, locals, [block], span));
+
+        if (!borrowsReserved)
+        {
+            Assert.Empty(diagnostics);
+            return;
+        }
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(VibraniumDiagnosticIds.ConflictWithActiveBorrow, diagnostic.Id);
+        Assert.Equal(activation, diagnostic.Span);
+
+        MirLocal Local(MirPlace place, string name, MirType type, bool isParam = false, bool isTemp = false) =>
+            new(place.LocalId, name, type, isParam, MirPassKind.ByValue, IsScoped: false, IsUsingVar: false,
+                IsRefLocal: type is MirType.RefType, IsRefMutable: type is MirType.RefType { IsMutable: true },
+                IsPatternBinding: false, IsCompilerTemp: isTemp, span);
     }
 
     [Fact]

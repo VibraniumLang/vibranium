@@ -164,12 +164,15 @@ public sealed class Round12SelfN139N138RejectTests
             .Concat(Round12N139N138Tests.RefOnCursorBindingWithLaterArgsRows())
             .Concat(Round12N139N138Tests.UnchangedRejectRows())
             .Concat(Round12N139N138Tests.LargerDiagnosticSetRows());
+        string[] acceptedOnStage0 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new",
+            "h05-n90-in-arg-out-other-box", "q1k-assign-re-out-other"];
         foreach ((string shape, string ids) in SelfOutLeakParity.Overrides)
         {
             Assert.DoesNotContain(otherAccepts, row => (string)row[0] == shape);
             string stage0Ids = Assert.Single(reEmittedAccepts.Select(row => (Shape: (string)row[0], Ids: ""))
                 .Concat(rejects.Select(row => (Shape: (string)row[0], Ids: SelfOutLeakParity.IdSet((string)row[2])))),
                 row => row.Shape == shape).Ids;
+            Assert.Equal(acceptedOnStage0.Contains(shape), stage0Ids.Length == 0);
             Assert.NotEqual(stage0Ids, ids);
         }
     }

@@ -330,6 +330,19 @@ public sealed class Round12SelfSwitchGuardBorrowTests
         Round12RuleWitness.AcceptAsync(source, expected);
 
     [Fact]
+    public Task UncheckedIndexedSwitchRejectsGuardWriteToSelector() =>
+        Round12RuleWitness.RejectAsync("""
+            Vec<Option<int>> v = [Some(7)];
+            switch (unchecked(v[0]))
+            {
+                case Some<int>(var n) when ClearFirst(ref v): WriteLine(n); break;
+                case Some<int>(var m): WriteLine(m); break;
+                default: WriteLine(0); break;
+            }
+            static bool ClearFirst(ref Vec<Option<int>> v) { v[0] = None; return false; }
+            """, "VIB003", exact: true, requireNoWarnings: true);
+
+    [Fact]
     public Task RvalueCursorGuardTouchingOwnerStillRejects() =>
         Round12RuleWitness.RejectAsync(
             "Option<Box> o = Some(new Box(9));\nWriteLine(o.AsMut() switch { Some<Box>(var b) when Kill(ref o) => b.V, Some<Box>(var c) => c.V + 1, _ => 0 });\nstatic bool Kill(ref Option<Box> o) { o = None; return false; }\npublic sealed class Box(int v) { public int V = v; }\n",

@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Threading.Tasks;
+using Vibranium.Self;
+using Interner = Vibranium.Std.Interner;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -295,13 +298,49 @@ public sealed class Round12SelfRbWrapTests
     public void SelfAcceptsValidRow(string shape, string source) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, "");
 
-    [Fact]
-    public Task GenericReplayKeepsWrapperReceiverBorrow() => Round12RuleWitness.RejectAsync("""
+    private const string GenericReceiver = """
         WriteLine(G(Some(new P(1)), 0));
         static int G<T>(Some<P> s, T x) => s.Value.Plus(Set(ref s));
         static int Set(ref Some<P> s) { s = Some(new P(40)); return 5; }
         public readonly struct P(int x) { public readonly int X = x; public int Plus(int d) => X + d; }
-        """, "VIB003", exact: true, requireNoWarnings: true);
+        """;
+
+    [Fact]
+    public Task GenericReplayKeepsWrapperReceiverBorrow() =>
+        Round12RuleWitness.RejectAsync(GenericReceiver, "VIB003", exact: true, requireNoWarnings: true);
+
+    [Fact]
+    public void ClosedGenericReplayHoldsWrapperReceiverThroughSet()
+    {
+        byte[] source = Encoding.UTF8.GetBytes(GenericReceiver);
+        var sources = new SourceTable(1);
+        sources.AddFile("Program.cs"u8, source, UnitKinds.App);
+        var names = new Interner(64);
+        var tokens = new TokenArena(128);
+        var ast = new AstArena(128);
+        var lowering = new DiagnosticBag(8);
+        Lexer.LexAll(ref sources, ref names, ref tokens, ref lowering);
+        Parser.ParseAll(in sources, in tokens, ref names, ref ast, ref lowering);
+        var binder = new BinderCtx(ref names, compilingStdItself: false, hasStdUnit: false);
+        var types = new TypeTable(64);
+        var mir = new MirModuleArena(64);
+        DeclBinder.BindDeclarations(ref ast, in tokens, ref names, ref binder, ref types, ref mir, ref lowering);
+        Assert.False(lowering.HasErrors);
+        FuncLowerer.LowerAllReachable(in ast, in tokens, ref names, ref binder, ref types, ref mir, ref lowering);
+
+        int g = names.Intern("G"u8);
+        var closed = Assert.Single(mir.Funcs.AsReadOnlySpan().ToArray(), fn =>
+        {
+            var instance = mir.FuncInstances[fn.FuncInstId];
+            return ast.Funcs[instance.FuncDeclId].NameId == g && instance.MethodTypeArgCount == 1 &&
+                mir.MethodTypeArgs[instance.MethodTypeArgStart] == TypeIds.I32;
+        });
+        var diagnostics = new DiagnosticBag(1);
+        OwnershipChecker.CheckFunction(in closed, in ast, in tokens, in names, in types, in mir, ref diagnostics);
+        var conflict = Assert.Single(diagnostics.Items.AsReadOnlySpan().ToArray());
+        Assert.Equal(VibCodes.ConflictActiveBorrow, conflict.Code);
+        Assert.Equal(source.AsSpan().IndexOf("ref s"u8), conflict.ByteOffset);
+    }
 
     [Theory]
     [InlineData("if (unchecked(o) is Some<Box>(var b)) WriteLine(b.V);")]

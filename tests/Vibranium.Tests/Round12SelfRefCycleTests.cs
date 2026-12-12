@@ -318,7 +318,7 @@ public sealed class Round12SelfRefCycleTargetTests
         public sealed class Box(Pair p) { public Pair P = p; }
         """;
 
-    // B: a field of UnwrapMut(). Stage-0 snapshots the field place with a two-phase BindRef, so it appears to accept (N141).
+    // B: a field of UnwrapMut().
     private const string WitnessB = """
         Run();
         static void Run()
@@ -336,7 +336,7 @@ public sealed class Round12SelfRefCycleTargetTests
         public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
         """;
 
-    // C: a ref-returning static call as the target, no control flow. Stage-0 appears to accept (N141).
+    // C: a ref-returning static call as the target, no control flow.
     private const string WitnessC = """
         Run();
         static void Run()
@@ -357,7 +357,6 @@ public sealed class Round12SelfRefCycleTargetTests
     // D1: an element store through a ref-returning call temp. The receiver reservation and the element reference are two-phase,
     // so the re-point of `ro` is accepted where it happens and only the store can reject it. The int store frees nothing, so
     // the rejection is the conflict itself (a live shared borrow of `v[0]` against a mutable store through `v`).
-    // Stage-0 probably accepts (N141).
     private const string WitnessD1 = """
         Run();
         static void Run()
@@ -457,8 +456,6 @@ public sealed class Round12SelfRefCycleTargetTests
     [Fact]
     public Task NamedRefPushWithRhsRepoint_SelfRejectsExactlyVib003() => AssertSelfRejectsAsync("e2-named-ref-push-rhs-repoint", WitnessE2);
 
-    // The shape is C#-valid. Only vib-self is pinned: Stage-0 and the Analyzer must agree with each other, and their verdict is
-    // part of the failure message (N141 tracks the Roslyn side where it differs).
     private static async Task AssertSelfRejectsAsync(string shape, string source)
     {
         var result = await Round12RuleWitness.CheckAllAsync(source);
