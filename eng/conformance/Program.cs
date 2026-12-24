@@ -162,7 +162,10 @@ switch (mode)
         }
         Console.WriteLine(source);
         using var self = new SelfOracle(tc, Opt("self", "inproc") == "inproc");
-        var engine = new Engine(tc, new SdkOracle(tc), new Stage0Oracle(tc), self, Path.Combine(work, "w"));
+        var engine = new Engine(tc, new SdkOracle(tc), new Stage0Oracle(tc), self, Path.Combine(work, "w"))
+        {
+            ExecuteAccepted = opts.ContainsKey("exec-accepted"),
+        };
         var o = engine.Run(source, tags, opts.ContainsKey("exec") ? (profile == "soundness" ? ExecPlan.AsanO0AndO3 : opts.ContainsKey("asan") ? ExecPlan.O0AndO3Asan : ExecPlan.O0) : ExecPlan.None);
         Console.WriteLine(o.Report());
         Cleanup(work);
