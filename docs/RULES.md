@@ -19,7 +19,7 @@ This ledger gives every normative statement of [`SPEC.md`](SPEC.md) §0–§5 a 
 | `N/A reject [frontends]: reason`, `N/A accept [frontends]: reason` | Excuses a missing witness. The reason is mandatory. |
 | ``Evidence: `Test` `` | For `repo` rules: a test that checks the repository property. |
 | `Reason` | For `prose` rules: why the statement has no mechanical verdict. |
-| `Source` | The cut a rule comes from (`cut C10` … `cut C20`). Required for `pending` rules. |
+| `Source` | The cut a rule comes from (`cut C10` … `cut C25`). Required for `pending` rules. |
 | `Note`, `See also` | Free text. |
 
 Tests are named by fully qualified method name (`Vibranium.Tests.<Class>.<Method>`). The check resolves each name by reflection to a public `[Fact]` or `[Theory]` method. A `[Theory]` counts as one witness for every rule its rows exercise: the cut rules R1-cut-c10 … c20 share `Round12CutMatrixTests`' theories, whose rows cover every cut.
@@ -40,7 +40,7 @@ Tests are named by fully qualified method name (`Vibranium.Tests.<Class>.<Method
 | `emitter` | An accept witness for `stage0` and `self` that inspects the emitted IR or binary. |
 | `repo` | At least one `Evidence` test. |
 | `prose` | A `Reason` and no witnesses. The statement is an overview, a definition, a tooling claim or otherwise not mechanically testable. |
-| `pending` | An approved cut awaiting integration, with `Source: cut C1N`. Witnesses may be `TBD-pending-integration`. Integration replaces them with real tests and changes the kind. No rule is pending: cuts C10–C20 are integrated and cite `Round12CutMatrixTests` and `Round12CutSelfTests`. |
+| `pending` | An approved cut awaiting integration, with `Source: cut CN`. Witnesses may be `TBD-pending-integration`. Integration replaces them with real tests and changes the kind. No rule is pending: cuts C10–C25 are integrated. |
 
 **SPEC coverage heuristic.** A *normative unit* is a non-blank line of `SPEC.md` before the `## 6.` heading that is not one of these:
 - a heading;
@@ -1515,8 +1515,8 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenPolymorphicRecursion_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenPolymorphicRecursion_Accept` [analyzer, stage0, self]
 
-### R2-gen-nesting-depth — generic nesting deeper than 16 levels is VIB000
-- Quote (§2-generics): A generic type that a program uses may nest type arguments at most 16 levels deep (Vec<int> is one level, Option<Vec<int>> is two). A deeper one is VIB000.
+### R2-gen-nesting-depth — a program's own generic type nested deeper than 16 levels is VIB000
+- Quote (§2-generics): Every compiler accepts generic types nested 16 levels deep (Vec<int> is one level, Option<Vec<int>> is two). Using a generic type declared in the program with more levels, counted from that type inward, is VIB000, and so is calling a generic method declared in the program with a type argument of more levels.
 - Expect: VIB000 "Polymorphic recursion or excessive generic type nesting ... is banned in Vibranium."
 - Reject shape: generic recursion that nests `Wrap<...>` past 16 levels.
 - Accept shape: generic recursion that stays at one level.
@@ -1696,7 +1696,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept: `Vibranium.Tests.Round11CallActivationMatrixTests.NllTwoPhaseReborrowsAndPlainSlotReplacementStayLegal` [analyzer, stage0, self]
 
 ### R3.2-window-borrow — a borrow taken in the reservation window and live at activation is VIB003
-- Quote (§3.2): A shared borrow taken in that window that overlaps the receiver or target and is still live at the store or invocation is VIB003 too, also when a ref local re-pointed in the window holds it.
+- Quote (§3.2): A shared borrow taken in that window that overlaps the receiver, target or ref argument and is still live at the store or invocation is VIB003 too, also when a ref local re-pointed in the window holds it.
 - Expect: VIB003
 - Reject shape: `r2[0] = (ro = ref v[0]) + 1; WriteLine(ro);` where `r2` is a ref to `v`.
 - Accept shape: the same store when `ro` is not read afterwards.
@@ -1705,7 +1705,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept: `Vibranium.Tests.Round12SelfRefCycleTargetTests.NamedRefElementStoreWithDeadRhsRepoint_AcceptsWithNativeParity` [analyzer, stage0, self]
 
 ### R3.2-out-exclusive — an out argument borrows its target exclusively until the call returns
-- Quote (§3.2): An out argument is not reserved: it borrows its target exclusively from its own evaluation until the call returns, so a later argument that reads, writes or borrows the target is VIB003 (F(out x, x + 1)), and a later in, ref or out argument that names the target directly is VIB002.
+- Quote (§3.2): An out argument is not reserved: it borrows its target exclusively from its own evaluation until the call returns, so a later argument that reads, writes or borrows the target is VIB003 (F(out x, x + 1)), and naming the target directly in a later in, ref or out argument is VIB002 instead.
 - Expect: VIB003; VIB002 for a direct `in`, `ref` or `out` of the same place (R3.3-exclusive-set)
 - Reject shape: `F(out p.V, p.V);`
 - Accept shape: a later argument that uses other places.
@@ -1746,8 +1746,8 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R3.2-span-behind-in — a Span<T> behind an in parameter is read-only
 - Quote (§3.2): A Span<T> reached through an in parameter is read-only. Reading an element or Length, passing it on by in and converting it to ReadOnlySpan<T> are valid.
-- Quote (§3.2): Copying it to a local or returning it is VIB005.
-- Expect: VIB004 (element writes, slices, `foreach (ref var x in s)`, passing by value); VIB005 (copying or returning)
+- Quote (§3.2): Copying or moving it (into a local, a return value, a pattern binding or a ?: branch, or with Move) is VIB005.
+- Expect: VIB004 (element writes, slices, `foreach (ref var x in s)`, passing by value); VIB005 (copying or moving)
 - Reject shape: `static void F(in Span<int> s) { Zero(s); }` with `static void Zero(Span<int> t)`.
 - Accept shape: `s[0]`, `s.Length`, `G(in s)` and a `ReadOnlySpan<int>` argument.
 - Reject: `Vibranium.Tests.Round12ReadOnlySpanViewTests.MutableUseOfReadOnlySpanView_IsExactlyVib004` [analyzer, stage0]
@@ -2110,7 +2110,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R3.5-option-queries — IsSome and IsEmpty take a shared borrow
 - Quote (§3.5): .IsSome, .IsEmpty | shared borrow of receiver.
-- Quote (§3.5): .IsSome, .IsEmpty, pattern Some<T> / NoneType | shared borrow; !Copy pattern binding is shared borrow with OptionRef provenance.
+- Quote (§3.5): .IsSome, pattern Some<T> / NoneType | shared borrow; !Copy pattern binding is shared borrow with OptionRef provenance.
 - Kind: runtime
 - Accept shape: `opt.IsSome` on an `in Option<Node>` parameter.
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_5_OptionQueries_Accept` [analyzer, stage0, self]
@@ -2165,7 +2165,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ManagedAnalyzerStage0SelfParity` [analyzer, stage0, self]
 
 ### R3.5-optionmut-ops — OptionMut queries, AsRef, Set, Replace and Take
-- Quote (§3.5): .IsSome, .IsEmpty, .AsRef() | shared borrow; .AsRef() freezes parent OptionMut<T> (VIB003) while OptionRef<T>/binding is live.
+- Quote (§3.5): .IsSome, .AsRef() | shared borrow; .AsRef() freezes parent OptionMut<T> (VIB003) while OptionRef<T>/binding is live.
 - Quote (§3.5): exclusive on OptionMut<T>; Set drops overwritten Some; Replace/Take return prior Option<T> un-dropped (VIB006 if T is linear).
 - Kind: runtime
 - Accept shape: `m.Set(Some(n))` dropping the old node and `m.Take()` returning it, ASan/LSan clean.
@@ -2553,9 +2553,9 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round8RegressionTests.Round8_Rejections_PreserveAnalyzerStage0SelfParity` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ManagedAnalyzerStage0SelfParity` [analyzer, stage0, self]
 
-### R4-banned-fail-closed — a banned construct is rejected with its own ID; secondary diagnostics may differ
-- Quote (§4): A program containing a construct this specification bans is rejected fail-closed: every compiler rejects it and reports the own ID of at least one banned construct in it, while its further diagnostics may differ between compilers.
-- Expect: the ID of at least one banned construct in the program, from every frontend
+### R4-banned-fail-closed — all compilers share the ID of a banned construct; secondary diagnostics may differ
+- Quote (§4): A program containing a construct this specification bans is rejected fail-closed: every compiler rejects it, all compilers share the documented ID of at least one banned construct in it, and their further diagnostics may differ.
+- Expect: the documented ID of at least one banned construct in the program, shared by every frontend
 - Reject shape: a program with a banned construct and a later independent finding.
 - Reject: `Vibranium.Tests.VibraniumEndToEndTests.Round5TrackA_IDisposableInterfaceValueBanned_4WayParity` [analyzer, stage0, self]
 - N/A accept [analyzer, stage0, self]: a statement about rejected programs; the accepted near-misses are those of the individual banned-construct rules.

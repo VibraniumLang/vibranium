@@ -2,7 +2,7 @@
 
 This page lists what can surprise you when you use v0.2, and what to do about it. [`SPEC.md`](SPEC.md) defines the language, and [`ROADMAP.md`](ROADMAP.md) lists the features v0.2 leaves out on purpose.
 
-`vib` is the Stage-0 compiler. `vib-stage2` is the self-hosted compiler. Please report any program that a compiler accepts and that then gives a wrong result, and any `Internal compiler error` message.
+`vib` is the Stage-0 compiler. `vib-stage2` is the self-hosted compiler. Please report any program that a compiler accepts and that then gives a wrong result, any `Internal compiler error` message, and any `panic:` from `vib-stage2` itself that is not an implementation limit.
 
 ## Building and running
 
@@ -15,12 +15,12 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 ## Analyzer
 
 - **One project per program.** A type from another project that you reference is `VIB000`, because the Analyzer sees it as an external type. Keep a program's sources in one project.
-- **An Analyzer that cannot load.** If a file that `Vibranium.Analyzer` depends on is missing or does not load, the C# compiler reports only the warning `AD0001`, and no Vibranium rule is checked. Treat `AD0001` as an error. `vib check` does not depend on the Analyzer.
+- **An Analyzer that cannot load.** If a file that `Vibranium.Analyzer` depends on is missing or does not load, the C# compiler reports only the warning `AD0001`, and no Vibranium rule is checked. A project that imports `Vibranium.App.props` fails the build on it; in any other project, treat `AD0001` as an error. `vib check` does not depend on the Analyzer.
 
 ## Safe code that every compiler rejects
 
 - **Returning a ref parameter through a local.** `ref int r = ref p; return ref r;` is `VIB001` when `p` is a `ref` parameter. Write `return ref p;`.
-- **Refilling a moved variable through `out`.** Passing a moved local as an `out` argument is `VIB001` when more arguments follow it. Make it the last argument, or assign the variable first.
+- **Fields behind a `ref`.** A borrow of one field reached through a `ref` can keep more of the struct borrowed than that field, so writing another field is `VIB003`. Finish with the first field, or copy its value, before the write.
 
 ## Code on which the compilers disagree
 
@@ -31,12 +31,18 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | Writing one field of a struct while another is borrowed, through the ref that `Option.UnwrapMut()` returns (`ref var r = ref o.UnwrapMut(); ref int a = ref r.X; r.Y = 3;`, then `a` is used) | `VIB003` | accepted |
 | The same through a ref local, when the field belongs to a class, lies two fields deep or is reached through a second ref local, when the ref refers to a field of its owner, or when the assigned value is conditional | `VIB003` | accepted |
 | The same when the ref comes from a call and the two fields are three levels deep (`r.A.B.Left` and `r.A.B.Right`) | accepted | `VIB003` |
+| Passing one field of a struct by `ref` while another is borrowed, both through a ref local (`ref int a = ref r.X; Add(ref r.Y, ref a);`) | `VIB002` | accepted |
+| Passing one field by `out` through a ref local, with a later conditional argument that reads another field (`F(out r.A, f ? s.B : 0)`, with `r` a ref to `s`) | `VIB003` | accepted |
+| Writing one field through a `ref` that a call returned, when the new value re-points to another field a `ref readonly` local that the call's `[LifetimeOf]` also names (`r.B = Make((ro = ref r.A[0]) + 1);`, then `ro` is used) | `VIB003` | accepted |
 | A `ref` return from a struct method that goes through three nested fields to a heap object (`ref M.In.H.Items[0]`) | accepted | `VIB007` |
 | `[return: LifetimeOf("this")]` on a method of a struct that has no heap field of its own | the result is not tied to the struct | the result keeps the struct borrowed |
 | Using the payload of `Some<T>`, `Ok<T>` or `Err<E>` as an explicit `in` argument (`F(in s.Value)`), as the receiver of `.AsRef()`, as a `ref readonly` local, or as the target of a property or indexer assignment | accepted | `VIB000` |
-| A `static` local function that uses a type parameter of its enclosing type or method | accepted | `VIB000` |
+| A `static` local function that uses a type parameter of its enclosing type or method, or calls a member of its generic type by an unqualified name | accepted | `VIB000` |
 | Assigning a `ReadOnlySpan<T>` parameter in a later argument of a call that also takes it by value (`F(r, r = q)`) | accepted | `VIB003` |
-| Assigning a new object to the binding of an `OptionMut<T>` pattern (`if (m is Some<Node>(var n)) n = new Node(1);`), which §3.4 of the specification bans | accepted; the option does not change | `VIB004` |
+| Taking a view of a payload, then refilling its wrapper through `out` in a later argument (`TakeRos(s.Value.ReadOnlySlice(0, 1), Reset(out s))`) | `VIB003` | accepted; the view shows the old payload, as in .NET |
+| Moving the payload that an unguarded arm of a `switch` on a call result binds, when a later arm tests or binds the result again and §3.4 of the specification therefore makes the binding a borrow (`Make() switch { Some<Vec<int>>(var v) => Take(v), NoneType => 0, var x => x.IsSome ? 1 : 2 }`) | `VIB005` | accepted |
+| Changing an `Option` field through the payload binding of an `AsMut()` pattern, then reading it (`if (o.AsMut() is Some<Outer>(var b)) { _ = b.Inner.AsMut().Replace(x); WriteLine(b.Inner.IsSome); }`) | accepted | `VIB003` |
+| In a generic method, re-pointing `ro` to something reached through `r` and then writing to `r`, after `ref Pair r = ref Choose<T>(ref p, in ro);` with `[return: LifetimeOf("s", "r")]` on the generic `Choose` | accepted | `VIB003` |
 | A user-defined `operator +=` on a field of a call result with a conditional right side (`Make().A += c ? 1 : 2`) | `VIB005` | accepted |
 
 When both compilers reject a program, one of them can report an extra ID.

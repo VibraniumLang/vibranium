@@ -141,7 +141,7 @@ Primitives and all-`Copy` structs copy implicitly; heap classes (`class Node`) a
 
 #### When Code Is Buggy, the Compiler Says No
 
-`Vibranium.Analyzer` (live in your IDE), Stage-0 `vib check` and the self-hosted native `vib-stage2` report the same codes; Stage-0 prints:
+`Vibranium.Analyzer` (live in your IDE) and Stage-0 `vib check` report the same codes; Stage-0 prints:
 
 ```csharp
 Vec<int> scores = [90, 85];

@@ -13,7 +13,7 @@ Every roadmap layer preserves Vibranium's foundational contract:
 
 ## Deferred from `v0.2`
 
-[`SPEC.md` §1](SPEC.md#closed-v02-c-subset-vib000) is the list of what v0.2 rejects. This section says why, and what would let a construct back in. Most entries are here for one reason: Stage-0, the Analyzer and the self-hosted compiler must give a construct the same meaning, and the same meaning as .NET, before any of them accepts it.
+[`SPEC.md` §1](SPEC.md#closed-v02-c-subset-vib000) lists the C# constructs that v0.2 rejects as outside its subset. This section says why, and what would let a construct back in. Most entries are here for one reason: Stage-0, the Analyzer and the self-hosted compiler must give a construct the same meaning, and the same meaning as .NET, before any of them accepts it.
 
 Every entry needs the same work to return: a rule in `SPEC.md` and `RULES.md`, support in both compilers, tests that compare .NET with native runs, and the construct in the conformance fuzzer. The last column names what it needs beyond that.
 
@@ -41,9 +41,9 @@ Every entry needs the same work to return: a rule in `SPEC.md` and `RULES.md`, s
 | `&&`, `\|\|`, `?:`, `switch` and `is` in a field initializer | Stage-0 lowers initializers without a control-flow graph. | Initializers lowered like method bodies. |
 | Property patterns, also on `Option` and `Result` cases | The positional part and the `Value` property name the same payload, so the two parts can overlap or contradict each other. | One rule for combining the two parts. |
 | `&&`, `\|\|`, `?:`, `switch` and `is` in a ref reassignment | The new target is chosen after the old one has been read. | Lowering of a ref target that depends on a branch. |
-| Types from outside the program, `Vibranium.Core` and `Vibranium.Std` | Both compilers would have to know their layout and ownership. | Packages with source, planned for v0.3. |
+| Types from outside the program other than those `SPEC.md` §1 names | Both compilers would have to know their layout and ownership. | Packages with source, planned for v0.3. |
 | Assembly, module and other attributes | They can change how .NET runs a program without changing the native build. | A meaning for each attribute on both sides. |
-| Conveniences: `with`, `sizeof`, `nameof`, `params`, spread elements, auto-properties, `init`, `using` on an existing variable, `goto case`, tuples, `string` operators, `decimal`, `extension` blocks, user-defined operators and conversions, explicit interface implementations | Each has a plain replacement; §1 names most of them. | Demand, one construct at a time. |
+| Conveniences: `with`, `sizeof`, `nameof`, `params`, spread elements, auto-properties, `init`, `using` on an existing variable, `goto case`, tuples, `string` operators, `decimal`, `extension` blocks, user-defined operators (other than the instance `operator +=`) and conversions, explicit interface implementations | Each has a plain replacement; §1 names most of them. | Demand, one construct at a time. |
 
 Larger features that §1 rejects, such as string interpolation, closures, interfaces, user-defined unions, threads and `async`, are planned in [`ROADMAP-PROPOSAL.md`](ROADMAP-PROPOSAL.md). Exceptions and class inheritance stay out.
 
@@ -57,7 +57,7 @@ These rules are stricter in v0.2 than safety requires:
 | `[LifetimeOf]` takes only string literals and constants (§3.3) | A plain name is enough, and every other form would need the same evaluation in every compiler. | Constant string evaluation in the self-hosted compiler. |
 | A view of a temporary cannot be stored in a variable, a `foreach` variable included (§3.3) | The temporary belongs to the expression that makes it. | Temporaries that live as long as the variable that views them. |
 | A linear `Option` or `Result` has one arm per variant and no guard (§2) | A resource must be consumed exactly once on every path. | Tracking a resource through a failed guard. |
-| Generic nesting stops at 16 levels, and sources have [size limits](SPEC.md#55-implementation-limits) | The compilers' tables and stacks are finite. | Larger tables and less recursion in the compilers. |
+| A program's own generic types nest at most 16 levels deep, and sources have [size limits](SPEC.md#55-implementation-limits) | The compilers' tables and stacks are finite. | Larger tables and less recursion in the compilers. |
 
 ---
 
