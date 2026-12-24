@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Vibranium.Self;
@@ -205,6 +206,11 @@ public sealed class Round12SelfRbWrapTests
     public void SelfRejectRow_HasExpectedIds(string shape, string source, string ids) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, ids,
             expectedStdout: shape == RoSliceReinit ? "10\n" : null);
+
+    // N143: ASan and LSan show that the view still reads live memory and that the old buffer is freed once.
+    [Fact]
+    public Task SelfReadOnlySliceReinit_IsMemorySafeNatively() => SelfOutLeakParity.Accept(RoSliceReinit,
+        (string)Round12RbWrapTests.RejectRows().Single(row => (string)row[0] == RoSliceReinit)[1], "10\n", 0, "");
 
     public static IEnumerable<object[]> SelfControlRows()
     {

@@ -59,10 +59,22 @@ public sealed class CiWorkflowAndShardingTests
             .ToArray();
         static IEnumerable<string> Classes(string text) =>
             Regex.Matches(text, @"(?m)^public (?:sealed )?(?:partial )?class (\w+Tests)\b").Select(m => m.Groups[1].Value);
+        // The calls that reach vib-stage2. A new helper goes here.
+        string[] stage2Calls =
+        [
+            @"RuleWitness\.AssertSelfNative\(",
+            @"AssertSelfRuntime\w*Async\(",
+            @"AssertSelfIds\(",
+            @"SelfOutLeakParity\.Accept\(",
+            @"LimitBounds\.Drivers\(",
+            @"Round12Limit\.CheckRows\(",
+            @"GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)",
+        ];
+        string reachesStage2 = string.Join("|", stage2Calls);
         // Round12RuleWitnessTests.cs holds the shared helpers; its own classes never run the native leg.
         string[] native = files
             .Where(file => file.Name != "Round12RuleWitnessTests.cs")
-            .Where(file => Regex.IsMatch(file.Text, @"RuleWitness\.AssertSelfNative\(|AssertSelfRuntime\w*Async\(|AssertSelfIds\(|SelfOutLeakParity\.Accept\(|LimitBounds\.Drivers\(|GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)"))
+            .Where(file => Regex.IsMatch(file.Text, reachesStage2))
             .SelectMany(file => Classes(file.Text))
             .ToArray();
         Assert.Contains("Round12SelfN139N138RejectTests", native);

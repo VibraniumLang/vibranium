@@ -214,9 +214,9 @@ public sealed class Round12N148Tests
         public struct Slot({{type}} w) { public {{type}} W = w; public readonly ReadOnlySpan<byte> View() => {{payload}}.Text.AsReadOnlySpan(); }
         """ + Node, ["VIB005", "VIB007"], ["VIB005", "VIB007"]);
 
-    // Binding the payload itself moves it out of `this` too.
+    // Binding the option or its payload by value moves it out of `this` (VIB005); the returned view then borrows a local
+    // or a temporary (VIB007).
     [Theory]
-    [InlineData("if (!Item.IsNone(out var n)) return n.Text.AsReadOnlySpan();")]
     [InlineData("if (Item is Some<Node> w) return w.Value.Text.AsReadOnlySpan();")]
     [InlineData("if (Item is var o) return o.Unwrap().Text.AsReadOnlySpan();")]
     public Task BoundPayload_IsRejected(string body) => AssertIdsAsync($$"""
@@ -224,6 +224,14 @@ public sealed class Round12N148Tests
         WriteLine(s.View());
         public struct Slot(Option<Node> item) { public Option<Node> Item = item; public readonly ReadOnlySpan<byte> View() { {{body}} return ""u8; } }
         """ + Node, ["VIB005", "VIB007"], ["VIB005", "VIB007"]);
+
+    // `n` owns the moved payload and leaves scope before the return, while the returned view borrows it: VIB003 too.
+    [Fact]
+    public Task GuardBoundPayload_IsRejected() => AssertIdsAsync("""
+        var s = new Slot(Some(new Node(1)));
+        WriteLine(s.View());
+        public struct Slot(Option<Node> item) { public Option<Node> Item = item; public readonly ReadOnlySpan<byte> View() { if (!Item.IsNone(out var n)) return n.Text.AsReadOnlySpan(); return ""u8; } }
+        """ + Node, ["VIB003", "VIB005", "VIB007"], ["VIB003", "VIB005", "VIB007"]);
 
     // The `this` rule rejects, not a local or temporary owner. vib-self's message names no owner.
     [Fact]

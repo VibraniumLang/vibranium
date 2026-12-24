@@ -223,6 +223,10 @@ switch (mode)
                 {
                     return "violation";
                 }
+                if (!want.Any(w => got.All(g => g.Split(',').Contains(w))))
+                {
+                    return "violation"; // every frontend rejects, but they share no expected ID
+                }
                 return got.All(g => g.Split(',').All(want.Contains)) ? "OK" : "OK*";
             }
             string runs = string.Join(" ", o.Runs.Select(kv => kv.Key + "=" + kv.Value.Exit));

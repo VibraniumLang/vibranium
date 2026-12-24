@@ -192,7 +192,8 @@ Exit codes:
 also runs every file at the top level of `eng/mutation/corpus/` unmodified, as a baseline probe. Probes are
 deduplicated only among themselves, so a corpus file whose text is also a test literal or a base still runs. The
 corpus holds reduced repros of the shapes under which self has accepted, or crashed on, a C#-invalid program. The
-corpus gates these inputs, not every shape of their first keys.
+corpus gates these inputs, not every shape of their first keys. One file, `hand-c6-CS0220-enum-long-analyzer.cs`, is
+there because the in-process Analyzer crashed on it.
 The gate fails when any frontend accepts a C#-invalid program, and when a frontend crashes. Warning-only parity
 programs and subset rejections are printed as notes and never fail the gate.
 
@@ -204,7 +205,8 @@ known-open fails the gate, whatever its severity class. **On candidate 6 the lis
 without `--known-open`** (§5.2).
 
 The gate costs 1 to 2 minutes after the Release builds: 113 s against managed `vib-self.dll` and 75 s against
-native `vib-stage2` on candidate 6 pre14 (400 mutants from 35 bases, plus the 104 corpus files).
+native `vib-stage2` on candidate 6 pre14 (400 mutants from 35 bases, plus the 104 corpus files; the corpus has 124
+files since the 20 campaign-6 repros moved in, not re-timed).
 
 ## 5. Results on candidate 6 (not a release certification)
 
