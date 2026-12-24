@@ -204,6 +204,11 @@ switch (mode)
             // OK: every frontend gives the expected result; OK*: the expected ID plus secondary IDs; violation otherwise
             string Verdict()
             {
+                // A crash is never a pass, also on a row that expects the VIB000 an Analyzer crash is reported as.
+                if (o.Sdk!.AnalyzerCrash is not null || o.Stage0!.Crash is not null)
+                {
+                    return "violation";
+                }
                 string[] got = [an, s0, sf];
                 if (exp == "accept")
                 {

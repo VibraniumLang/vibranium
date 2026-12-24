@@ -41,6 +41,33 @@ public static class BorrowAndMoveAnalyzer
         return engine.Run();
     }
 
+    // next[i] is the local that compiler ref temp i was bound through, or -1; only that missing edge marks a root.
+    // An acyclic walk visits each local at most once, so running out of locals means a cycle.
+    internal static int ResolveCompilerRefRoot(int[] next, int start)
+    {
+        int current = start;
+        for (int visited = 0; visited < next.Length && current >= 0 && current < next.Length; visited++)
+        {
+            if (next[current] == -1)
+            {
+                return current;
+            }
+            current = next[current];
+        }
+        throw new InvalidOperationException("Invalid compiler-ref chain.");
+    }
+
+    // Binds temp to the root behind target. The walk and the self-link test both precede the write.
+    internal static void StoreCompilerRefRoot(int[] next, int temp, int target)
+    {
+        int root = ResolveCompilerRefRoot(next, target);
+        if (root == temp)
+        {
+            throw new InvalidOperationException("Invalid compiler-ref chain.");
+        }
+        next[temp] = root;
+    }
+
     internal static List<VibraniumDiagnostic> DeduplicateAndSort(IEnumerable<VibraniumDiagnostic> items)
     {
         var seen = new HashSet<(string Id, string FilePath, int Start, int Length)>();
@@ -333,9 +360,10 @@ public static class BorrowAndMoveAnalyzer
         public bool IsTwoPhaseReserved { get; }
 
         // N141: a PlaceBorrow whose path is exactly the region `*carrier` denotes, so a field projection taken through the
-        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot). Other loans
-        // may cover a prefix (`ref H r = ref GetF(ref o)` holds `o` for `o.F`) or a place borrowed by a value stored
-        // in the carrier. They are compared whole: appending `.B` to `o` would name `o.B`, disjoint from `o.F.B`.
+        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot, and the D4 narrowing
+        // in ComputeLoansForPlaceBorrow). Other loans may cover a prefix (`ref H r = ref GetF(ref o)` holds `o` for `o.F`) or
+        // a place borrowed by a value stored in the carrier. They are compared whole: appending `.B` to `o` would name `o.B`,
+        // disjoint from `o.F.B`.
         public bool IsExactReferent { get; }
 
         public bool IsActiveExclusive => IsExclusive && !IsTwoPhaseReserved;
@@ -1509,16 +1537,9 @@ public static class BorrowAndMoveAnalyzer
                 case MirStatement.BindRef br:
                     if (IsSwitchMatchBorrow(br.RefLocalId) || IsCallHold(br.RefLocalId)) break;
                     if (br.RefLocalId >= 0 && br.RefLocalId < _localCount &&
-                        _fn.Locals[br.RefLocalId].IsCompilerTemp &&
-                        br.Target.LocalId >= 0 && br.Target.LocalId < _localCount)
+                        _fn.Locals[br.RefLocalId].IsCompilerTemp)
                     {
-                        int rootId = br.Target.LocalId;
-                        int hops = 0;
-                        while (rootId >= 0 && rootId < _localCount && _compilerRefRootLocal[rootId] >= 0 && hops++ < 32)
-                        {
-                            rootId = _compilerRefRootLocal[rootId];
-                        }
-                        _compilerRefRootLocal[br.RefLocalId] = rootId;
+                        StoreCompilerRefRoot(_compilerRefRootLocal, br.RefLocalId, br.Target.LocalId);
                     }
                     EvaluatePlaceBorrowed(br.Target, isOut: br.IsOut || _initializationSnapshots.ContainsKey(br.RefLocalId), state, br.Span, emitDiagnostics);
                     SetLocalInitialized(br.RefLocalId, state, br.Span, emitDiagnostics);
@@ -2062,9 +2083,9 @@ public static class BorrowAndMoveAnalyzer
             }
 
             int checkLocalId = target.LocalId;
-            if (_fn.Locals[checkLocalId].IsCompilerTemp && _compilerRefRootLocal[checkLocalId] >= 0)
+            if (_fn.Locals[checkLocalId].IsCompilerTemp)
             {
-                checkLocalId = _compilerRefRootLocal[checkLocalId];
+                checkLocalId = ResolveCompilerRefRoot(_compilerRefRootLocal, checkLocalId);
             }
             var local = _fn.Locals[checkLocalId];
             var cur = state.Init[checkLocalId];
@@ -2455,7 +2476,8 @@ public static class BorrowAndMoveAnalyzer
                         br.Span,
                         emitDiagnostics);
 
-                    var loans = ComputeLoansForPlaceBorrow(br.Target, br.IsMutable, prov, reserveTwoPhase, br.IsAssignmentTargetSnapshot);
+                    var loans = ComputeLoansForPlaceBorrow(br.Target, br.IsMutable, prov, reserveTwoPhase, br.IsAssignmentTargetSnapshot,
+                        narrowsDirectOwner: isExplicitUserBindRef || br.IsOut);
                     loans.RemoveWhere(l =>
                         (l.Kind == LoanKind.StepCursor && l.CursorOrStackLocalId == br.RefLocalId) ||
                         (l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == br.RefLocalId));
@@ -3256,9 +3278,12 @@ public static class BorrowAndMoveAnalyzer
         // The borrow's own loan is rooted at the borrowed place and has one segment per projection, so it is exact.
         // An inherited loan keeps its bit through a bare `*r` (the new carrier denotes the same region) and, for an
         // assignment-target snapshot of `(*r).F...`, is extended by the fields only while it is exact: the result is exact when
-        // the tail is all fields. An inherited prefix is never extended (`ref H r2 = ref r1.F` holds `o` for the referent
-        // `o.F`: `o` + `.B` would name `o.B`, not `o.F.B`), and every other projection leaves the copy a prefix.
-        private HashSet<Loan> ComputeLoansForPlaceBorrow(MirPlace place, bool isExclusive, ProvenanceState prov, bool isTwoPhaseReserved = false, bool isAssignmentTargetSnapshot = false)
+        // the tail is all fields. An inherited prefix is never extended (`ref H r2 = ref GetF(ref o)` holds `o` for the
+        // referent `o.F`: `o` + `.B` would name `o.B`, not `o.F.B`), and every other projection leaves the copy a prefix.
+        // D4: a named ref or an `out` target on `(*r).F`, F a struct field (`narrowsDirectOwner`), borrows only F of an exact
+        // whole-local referent `s`, so it copies that loan as `s.F`. It copies every other loan whole, and `s.F` is not marked
+        // exact, so no later borrow extends it.
+        private HashSet<Loan> ComputeLoansForPlaceBorrow(MirPlace place, bool isExclusive, ProvenanceState prov, bool isTwoPhaseReserved = false, bool isAssignmentTargetSnapshot = false, bool narrowsDirectOwner = false)
         {
             var loans = new HashSet<Loan>();
             bool isBareDeref = place.Projections.Count == 1 && place.Projections[0] is MirProjection.Deref;
@@ -3294,6 +3319,13 @@ public static class BorrowAndMoveAnalyzer
                             }
                             path = new PlacePath(path.RootLocalId, segments);
                             exact = allFields;
+                        }
+                        else if (narrowsDirectOwner && inherited.IsExactReferent && path.Segments.Count == 0 &&
+                            place.Projections.Count == 2 && place.Projections[0] is MirProjection.Deref &&
+                            place.Projections[1] is MirProjection.Field { ThroughClassHeap: false } member)
+                        {
+                            // `exact` stays false: a later reborrow must not extend this path.
+                            path = new PlacePath(path.RootLocalId, new[] { PathSegment.Field(member.FieldName) });
                         }
                         if (!isExclusive)
                         {
@@ -3557,7 +3589,7 @@ public static class BorrowAndMoveAnalyzer
                     if (loan.Kind == LoanKind.PlaceBorrow && loan.Path is not null)
                     {
                         // N141: only an exact referent is extended by the fields taken through the carrier. A prefix loan
-                        // (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`) + `.B` would name `o.B`, disjoint from the
+                        // (`ref H r2 = ref GetF(ref o)` holds `o` for the referent `o.F`) + `.B` would name `o.B`, disjoint from the
                         // real `o.F.B`, and miss the overlap: it stays whole, which over-approximates.
                         if (loan.IsExactReferent && place.Projections.Count > 0 && place.Projections[0] is MirProjection.Deref)
                         {

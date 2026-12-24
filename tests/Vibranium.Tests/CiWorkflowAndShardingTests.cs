@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -41,6 +43,23 @@ public sealed class CiWorkflowAndShardingTests
         var start = HeavyGateProcess.CreateStartInfo("tool", ["arg"], null);
         Assert.Equal(isCi ? "tool" : "heavy", start.FileName);
         Assert.Equal(isCi ? ["arg"] : ["tool", "arg"], start.ArgumentList);
+    }
+
+    [Fact]
+    public void NativeStepRunsEveryTestClassThatSupportsStage2()
+    {
+        string workflow = File.ReadAllText(Path.Combine(RepoRoot(), ".github", "workflows", "ci.yml"));
+        Assert.Contains("VIBRANIUM_TEST_STAGE2=\"$scratch/vib-stage2\" dotnet test", workflow);
+        string[] listed = Regex.Matches(workflow, @"\bRound12\w+").Select(m => m.Value).ToArray();
+        // Round12RuleWitnessTests.cs holds the shared helpers; its own classes never run the native leg.
+        string[] classes = Directory.GetFiles(Path.Combine(RepoRoot(), "tests", "Vibranium.Tests"), "Round12*.cs")
+            .Where(path => Path.GetFileName(path) != "Round12RuleWitnessTests.cs")
+            .Select(File.ReadAllText)
+            .Where(text => Regex.IsMatch(text, @"RuleWitness\.AssertSelfNative\(|SelfRefCycleParity\.\w+\(|GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)"))
+            .SelectMany(text => Regex.Matches(text, @"(?m)^public sealed class (\w+Tests)\b").Select(m => m.Groups[1].Value))
+            .ToArray();
+        Assert.Contains("Round12SelfN139N138RejectTests", classes);
+        Assert.All(classes, name => Assert.Contains(listed, prefix => name.StartsWith(prefix, StringComparison.Ordinal)));
     }
 
     [Fact]

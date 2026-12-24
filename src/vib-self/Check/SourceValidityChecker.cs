@@ -110,8 +110,9 @@ public static class SourceValidityChecker
         int width = slots.Count;
         var reached = new Vec<byte>(fn.BlockCount);
         reached.Resize(fn.BlockCount, 0);
-        var inputs = new Vec<byte>(fn.BlockCount * width);
-        inputs.Resize(fn.BlockCount * width, 1);
+        int inputLength = OwnershipChecker.DenseLength(fn.BlockCount, width, false);
+        var inputs = new Vec<byte>(inputLength);
+        inputs.Resize(inputLength, 1);
         var state = new Vec<byte>(width);
         state.Resize(width, 0);
         for (int i = 0; i < width; i++)
@@ -230,7 +231,7 @@ public static class SourceValidityChecker
                     int placeStart = inst.D & 0xFFFFF;
                     for (int a = 0; a < placeCount; a++)
                     {
-                        CheckPlace(mir.ExtraLists[placeStart + a], true, inst.TokIdx, report, in fn,
+                        CheckPlace(mir.PlaceLists[placeStart + a], true, inst.TokIdx, report, in fn,
                             in ta, in mir, in slots, in snapshots, in state, ref diags);
                     }
                     break;
@@ -765,7 +766,7 @@ public static class SourceValidityChecker
         int placeStart = inst.D & 0xFFFFF;
         for (int a = 0; a < placeCount; a++)
         {
-            int next = PlaceContext(mir.ExtraLists[placeStart + a], receiverReference,
+            int next = PlaceContext(mir.PlaceLists[placeStart + a], receiverReference,
                 in fn, in types, in mir, in references, in values);
             if (next > context) context = next;
         }

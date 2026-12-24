@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
@@ -7,12 +6,9 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
-using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
-using Vibranium.Frontend.Roslyn;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -140,7 +136,7 @@ public sealed class Round11BindingTests
                 public static int F(int x) => x switch { int Value when Value > 0 => 1, _ => 2 };
             }
             """;
-        await AssertDifferential(source, "2\n1\n");
+        await Round10BindingTests.AssertDifferential(source, "2\n1\n");
     }
 
     [Theory]
@@ -205,7 +201,7 @@ public sealed class Round11BindingTests
             }; }
             static int Unused(int value) { WriteLine(999); return value; }
             """;
-        await AssertDifferential(source, "4\n7\n");
+        await Round10BindingTests.AssertDifferential(source, "4\n7\n");
     }
 
     private static void AssertRejected(string source, string roslynId, string? selfMessage, string caseName = "", string selfId = "VIB000")
@@ -228,64 +224,6 @@ public sealed class Round11BindingTests
             Assert.True(self.Exit != 0, caseName + " unexpectedly passed vib-self check");
             Assert.Equal(new[] { selfId }, Regex.Matches(self.Out + self.Err, @"VIB\d{3}").Select(m => m.Value).Distinct().OrderBy(id => id).ToArray());
             if (selfMessage is not null) Assert.Contains(selfMessage, self.Out + self.Err, StringComparison.Ordinal);
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
-    }
-
-    private static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = false)
-    {
-        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r11-binding-diff-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(temp);
-        try
-        {
-            string path = Path.Combine(temp, "Program.cs");
-            File.WriteAllText(path, source);
-            var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round11BindingManaged", includeStd: true);
-            Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity >= DiagnosticSeverity.Warning));
-            var frontend = VibraniumFrontend.CompileAndCheck(compilation);
-            Assert.Empty(frontend.Diagnostics);
-            var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
-            Assert.Empty(analyzer);
-            string dll = Path.Combine(temp, "Round11BindingManaged.dll");
-            string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
-            var emit = managedCompilation.Emit(dll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round11BindingManaged.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
-            var managed = Run(DotnetExe, dll);
-            Assert.Equal((expectedExit, expected, expectedError), managed);
-
-            var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
-            Assert.True(stage0.Success, string.Join("\n", stage0.Errors));
-            string c0Ir = Path.Combine(temp, "stage0.ll");
-            File.WriteAllText(c0Ir, stage0.LlvmIr);
-            string selfIr = Path.Combine(temp, "self.ll");
-            var self = Run(DotnetExe, SelfCompiler, "emit-ll", path, "--sysroot", Path.Combine(RepoRoot, "src"), "--asan", "-o", selfIr);
-            Assert.True(self.Exit == 0, self.Out + self.Err);
-            foreach (string ir in new[] { c0Ir, selfIr })
-            {
-                var verify = Run("opt-18", "-passes=verify", "-disable-output", ir);
-                Assert.True(verify.Exit == 0, verify.Err);
-                foreach (string optimization in includeUnoptimized ? new[] { "-O0", "-O3" } : new[] { "-O3" })
-                foreach (bool sanitize in new[] { false, true })
-                {
-                    string native = ir + optimization + (sanitize ? ".asan" : ".native");
-                    var args = new List<string> { optimization, ir, "-o", native };
-                    if (sanitize) args.Add("-fsanitize=address,leak");
-                    var build = Run("clang-18", args.ToArray());
-                    Assert.True(build.Exit == 0, build.Err);
-                    var actual = Run(native);
-                    Assert.Equal(managed, actual);
-                }
-            }
         }
         finally
         {

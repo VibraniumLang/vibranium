@@ -526,17 +526,14 @@ public struct TypeTable
             case TypeKinds.Struct:
             {
                 if ((ast.Types[ti.A].Flags & DeclFlags.IsDisposable) != 0) return false;
-                if (ContainsInt(in visited, typeId)) return false;
+                // Layouts are acyclic (CS0523) and the first field that is not
+                // Copy ends the whole walk, so a struct seen before passed.
+                if (ContainsInt(in visited, typeId)) return true;
                 visited.Push(typeId);
                 for (int i = 0; i < ti.FieldCount; i++)
                 {
-                    if (!IsCopyInner(Fields[ti.FieldStart + i].TypeId, in ast, ref visited))
-                    {
-                        _ = visited.Pop();
-                        return false;
-                    }
+                    if (!IsCopyInner(Fields[ti.FieldStart + i].TypeId, in ast, ref visited)) return false;
                 }
-                _ = visited.Pop();
                 return true;
             }
             default:
@@ -580,17 +577,13 @@ public struct TypeTable
             case TypeKinds.Struct:
             {
                 if ((ast.Types[ti.A].Flags & DeclFlags.IsDisposable) != 0) return false;
-                if (ContainsInt(in visited, typeId)) return false;
+                // As in IsCopy: a struct seen before passed.
+                if (ContainsInt(in visited, typeId)) return true;
                 visited.Push(typeId);
                 for (int i = 0; i < ti.FieldCount; i++)
                 {
-                    if (!IsZeroSafeInner(Fields[ti.FieldStart + i].TypeId, in ast, ref visited))
-                    {
-                        _ = visited.Pop();
-                        return false;
-                    }
+                    if (!IsZeroSafeInner(Fields[ti.FieldStart + i].TypeId, in ast, ref visited)) return false;
                 }
-                _ = visited.Pop();
                 return true;
             }
             default:
@@ -621,17 +614,14 @@ public struct TypeTable
             case TypeKinds.Struct:
             {
                 if ((ast.Types[ti.A].Flags & DeclFlags.IsDisposable) != 0) return true;
+                // The first linear field ends the whole walk, so a struct seen
+                // before held none.
                 if (ContainsInt(in visited, typeId)) return false;
                 visited.Push(typeId);
                 for (int i = 0; i < ti.FieldCount; i++)
                 {
-                    if (IsLinearInner(Fields[ti.FieldStart + i].TypeId, in ast, ref visited))
-                    {
-                        _ = visited.Pop();
-                        return true;
-                    }
+                    if (IsLinearInner(Fields[ti.FieldStart + i].TypeId, in ast, ref visited)) return true;
                 }
-                _ = visited.Pop();
                 return false;
             }
             default:

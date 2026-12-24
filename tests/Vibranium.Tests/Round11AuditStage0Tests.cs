@@ -7,7 +7,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
 using Vibranium.Backend.Llvm;
@@ -261,6 +260,11 @@ internal static class Round11AuditAssertions
         }
     }
 
+    // The Analyzer reports its own crash as a VIB000; AD0001 is left for a failure before its handler is entered.
+    internal static void AssertNoAnalyzerCrash(IEnumerable<Diagnostic> diagnostics) =>
+        Assert.DoesNotContain(diagnostics, d => d.Id == "AD0001" ||
+            (d.Id == "VIB000" && d.GetMessage().StartsWith(VibraniumDiagnosticAnalyzer.InternalErrorPrefix, StringComparison.Ordinal)));
+
     internal static (int Exit, string Out, string Err) Run(string command, params string[] args)
     {
         var start = new ProcessStartInfo(command)
@@ -341,16 +345,7 @@ internal static class Round11AuditAssertions
             var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
             Assert.Empty(analyzer);
             string dll = Path.Combine(temp, "Round11AuditManaged.dll");
-            string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
-            var emit = managedCompilation.Emit(dll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round11AuditManaged.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
+            ManagedTestApp.EmitWithStd(compilation, Path.Combine(RepoRoot, "src"), dll);
             var managed = Run(DotnetExe, dll);
             Assert.Equal((expectedExit, expected, expectedError), managed);
 

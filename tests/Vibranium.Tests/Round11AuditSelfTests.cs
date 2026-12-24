@@ -7,10 +7,8 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
-using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
 using Vibranium.Frontend.Roslyn;
 using Xunit;
@@ -172,7 +170,7 @@ public sealed class Round11AuditSelfTests
     }
 
     [Fact]
-    public Task ConditionalArgumentOwnerTemporaries_LiveThroughBothSelectedArms() => AssertDifferential(
+    public Task ConditionalArgumentOwnerTemporaries_LiveThroughBothSelectedArms() => Round11SourceValidityTests.AssertDifferential(
         """
         bool c = Cond();
         Vec<int> v = [9];
@@ -188,7 +186,7 @@ public sealed class Round11AuditSelfTests
     [InlineData("Vec<int>a=[1,2];Vec<int>b=[3,4];var s=Pick(a.AsReadOnlySpan(),b.AsReadOnlySpan());b.Add(5);WriteLine(s[0]);[return:LifetimeOf(\"x\")]static ReadOnlySpan<int> Pick(ReadOnlySpan<int>x,ReadOnlySpan<int>y)=>x;", "1\n")]
     [InlineData("Vec<int>a=[1,2];var s=First(a.AsReadOnlySpan());WriteLine(s[1]);static ReadOnlySpan<int> First(ReadOnlySpan<int>x)=>x;", "2\n")]
     [InlineData("var h=new H();Vec<int>b=[3];var s=h.Get(b.AsReadOnlySpan());b.Add(9);WriteLine(s[0]);class H{Vec<int>items=[1,2];public ReadOnlySpan<int> Get(ReadOnlySpan<int>other)=>items.AsReadOnlySpan();}", "1\n")]
-    public Task ReturnedViews_KeepValidExplicitAndElidedOrigins(string source, string output) => AssertDifferential(source, output);
+    public Task ReturnedViews_KeepValidExplicitAndElidedOrigins(string source, string output) => Round11SourceValidityTests.AssertDifferential(source, output);
 
     [Theory]
     [InlineData("Vec<int>v=[1,2];var s=v.AsSpan();F(s,s,1);static void F(Span<int>a,Span<int>b,int x){a[0]=x;WriteLine(b[0]);}")]
@@ -200,7 +198,7 @@ public sealed class Round11AuditSelfTests
         "Vec<int>v=[1,2];var s=v.AsSpan();F(s,G(s));static void F(Span<int>a,int x){a[0]=x;}static int G(Span<int>b){b[0]=3;return 1;}", "VIB003");
 
     [Fact]
-    public Task IndependentSpanOperands_ReleaseTheirParentReborrowsAfterInvocation() => AssertDifferential(
+    public Task IndependentSpanOperands_ReleaseTheirParentReborrowsAfterInvocation() => Round11SourceValidityTests.AssertDifferential(
         "Vec<int>v=[1,2];Vec<int>w=[5,6];var s=v.AsSpan();var t=w.AsSpan();F(s,t,3);WriteLine(s[0]);WriteLine(t[0]);static void F(Span<int>a,Span<int>b,int x){a[0]=x;b[0]=x+1;}", "3\n4\n");
 
     [Theory]
@@ -240,69 +238,5 @@ public sealed class Round11AuditSelfTests
             }
         }
         finally { Directory.Delete(temp, recursive: true); }
-    }
-
-    private static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = true, string? expectedWarning = null)
-    {
-        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r11-source-diff-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(temp);
-        try
-        {
-            string path = Path.Combine(temp, "Program.cs");
-            File.WriteAllText(path, source);
-            var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round11SourceManaged", includeStd: true);
-            var sourceDiagnostics = compilation.GetDiagnostics().Where(d => d.Severity >= DiagnosticSeverity.Warning).ToArray();
-            if (expectedWarning is null) Assert.Empty(sourceDiagnostics);
-            else
-            {
-                Assert.NotEmpty(sourceDiagnostics);
-                Assert.All(sourceDiagnostics, d => { Assert.Equal(expectedWarning, d.Id); Assert.Equal(DiagnosticSeverity.Warning, d.Severity); });
-            }
-            var frontend = VibraniumFrontend.CompileAndCheck(compilation);
-            Assert.Empty(frontend.Diagnostics);
-            var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
-            Assert.Empty(analyzer);
-            string dll = Path.Combine(temp, "Round11SourceManaged.dll");
-            string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
-            var emit = managedCompilation.Emit(dll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round11SourceManaged.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
-            var managed = Run(DotnetExe, dll);
-            Assert.Equal((expectedExit, expected, expectedError), managed);
-
-            var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
-            Assert.True(stage0.Success, string.Join("\n", stage0.Errors));
-            string c0Ir = Path.Combine(temp, "stage0.ll");
-            File.WriteAllText(c0Ir, stage0.LlvmIr);
-            string selfIr = Path.Combine(temp, "self.ll");
-            var self = Run(DotnetExe, SelfCompiler, "emit-ll", path, "--sysroot", Path.Combine(RepoRoot, "src"), "--asan", "-o", selfIr);
-            Assert.True(self.Exit == 0, self.Out + self.Err);
-            foreach (string ir in new[] { c0Ir, selfIr })
-            {
-                var verify = Run("opt-18", "-passes=verify", "-disable-output", ir);
-                Assert.True(verify.Exit == 0, verify.Err);
-                foreach (string optimization in includeUnoptimized ? new[] { "-O0", "-O3" } : new[] { "-O3" })
-                foreach (bool sanitize in new[] { false, true })
-                {
-                    string native = ir + optimization + (sanitize ? ".asan" : ".native");
-                    var args = new List<string> { optimization, ir, "-o", native };
-                    if (sanitize) args.Add("-fsanitize=address,leak");
-                    var build = Run("clang-18", args.ToArray());
-                    Assert.True(build.Exit == 0, build.Err);
-                    var actual = Run(native);
-                    Assert.Equal(managed, actual);
-                }
-            }
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
     }
 }

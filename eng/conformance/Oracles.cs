@@ -120,7 +120,13 @@ internal sealed class SdkOracle
             new AnalyzerOptions([]), (ex, _, _) => crash = ex.GetType().Name + ": " + ex.Message, concurrentAnalysis: false, logAnalyzerExecutionTime: false));
         foreach (var d in cwa.GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult())
         {
-            analyzer.Add(Line(d));
+            var line = Line(d);
+            // The Analyzer reports its own crash as a VIB000, so onAnalyzerException never sees it.
+            if (line.Id == "VIB000" && line.Message.StartsWith(VibraniumDiagnosticAnalyzer.InternalErrorPrefix, StringComparison.Ordinal))
+            {
+                crash = line.Message;
+            }
+            analyzer.Add(line);
         }
         return new Result(comp, errors, warnings, analyzer, crash);
     }

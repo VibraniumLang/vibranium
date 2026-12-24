@@ -95,47 +95,63 @@ try
 
     if (command == "check")
     {
-        if (VibraniumFrontend.HasDeclarationCuts(compilation))
+        var lines = new List<string>();
+        if (!VibraniumCompilerDriver.TryRunCompilerPhase(() =>
         {
-            foreach (var diagnostic in VibraniumFrontend.CompileAndCheck(compilation).Diagnostics)
+            if (VibraniumFrontend.HasDeclarationCuts(compilation))
             {
-                Console.Error.WriteLine(diagnostic.ToString());
+                foreach (var diagnostic in VibraniumFrontend.CompileAndCheck(compilation).Diagnostics)
+                {
+                    lines.Add(diagnostic.ToString());
+                }
+                return 1;
             }
-            return 1;
-        }
-        var errors = compilation.GetDiagnostics();
-        bool hasCSharpErrors = false;
-        foreach (var d in errors)
-        {
-            if (VibraniumFrontend.IsPromotedSemanticWarning(d.Id)) continue;
-            if (d.Severity == DiagnosticSeverity.Error || d.IsWarningAsError)
+            var errors = compilation.GetDiagnostics();
+            bool hasCSharpErrors = false;
+            foreach (var d in errors)
             {
-                Console.Error.WriteLine(d.ToString());
-                hasCSharpErrors = true;
+                if (VibraniumFrontend.IsPromotedSemanticWarning(d.Id)) continue;
+                if (d.Severity == DiagnosticSeverity.Error || d.IsWarningAsError)
+                {
+                    lines.Add(d.ToString());
+                    hasCSharpErrors = true;
+                }
             }
-        }
-        if (hasCSharpErrors)
-        {
-            return 1;
-        }
+            if (hasCSharpErrors)
+            {
+                return 1;
+            }
 
-        var res = VibraniumFrontend.CompileAndCheck(compilation);
-        if (res.Diagnostics.Count > 0)
-        {
-            foreach (var d in res.Diagnostics)
+            var res = VibraniumFrontend.CompileAndCheck(compilation);
+            if (res.Diagnostics.Count > 0)
             {
-                Console.Error.WriteLine(d.ToString());
+                foreach (var d in res.Diagnostics)
+                {
+                    lines.Add(d.ToString());
+                }
+                return 1;
             }
+            return 0;
+        }, Console.Error, out int checkExit))
+        {
             return 1;
         }
-        return 0;
+        foreach (string line in lines)
+        {
+            Console.Error.WriteLine(line);
+        }
+        return checkExit;
     }
 
     var emitOpts = new LlvmEmitOptions(
         SharedNoAlias: sharedNoAlias,
         AddressSanitizer: asan,
         IncludeStdNative: includeStd ? null : false);
-    var outcome = VibraniumCompilerDriver.CheckAndEmitIr(compilation, emitOpts);
+    if (!VibraniumCompilerDriver.TryRunCompilerPhase(
+            () => VibraniumCompilerDriver.CheckAndEmitIr(compilation, emitOpts), Console.Error, out var outcome))
+    {
+        return 1;
+    }
     if (!outcome.Success || outcome.LlvmIr is null)
     {
         foreach (string err in outcome.Errors)
@@ -160,22 +176,46 @@ try
 
     if (command is "build" or "run")
     {
-        if (emitLlPath is not null)
+        string binPath = outputPath ?? Path.Combine(Path.GetTempPath(), $"vib-bin-{Guid.NewGuid():N}");
+        if (!IsReplaceable(binPath))
         {
-            File.WriteAllText(emitLlPath, outcome.LlvmIr);
+            Console.Error.WriteLine($"vib error: output path '{binPath}' exists and is not a regular file.");
+            return 1;
         }
 
-        string binPath = outputPath ?? Path.Combine(Path.GetTempPath(), $"vib-bin-{Guid.NewGuid():N}");
-        var (clangExit, clangOut) = Llvm18Backend.CompileToExecutable(
-            outcome.LlvmIr,
-            binPath,
-            optLevel,
-            asan,
-            clangPath);
-        if (clangExit != 0)
+        // Nothing public appears until the link has succeeded: link to a fresh path beside the final binary.
+        string staged = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(binPath))!, $".vib-{Guid.NewGuid():N}");
+        try
         {
-            Console.Error.WriteLine(clangOut);
-            return 1;
+            var (clangExit, clangOut) = Llvm18Backend.CompileToExecutable(
+                outcome.LlvmIr,
+                staged,
+                optLevel,
+                asan,
+                clangPath);
+            if (clangExit != 0)
+            {
+                Console.Error.WriteLine(clangOut);
+                return 1;
+            }
+            var linked = new FileInfo(staged);
+            if (!linked.Exists || linked.Length == 0)
+            {
+                Console.Error.WriteLine("vib error: clang exited with code 0 but wrote no binary.");
+                return 1;
+            }
+            if (emitLlPath is not null)
+            {
+                File.WriteAllText(emitLlPath, outcome.LlvmIr);
+            }
+            File.Move(staged, binPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(staged))
+            {
+                File.Delete(staged);
+            }
         }
 
         if (command == "build")
@@ -218,6 +258,12 @@ catch (Exception ex)
     Console.Error.WriteLine($"vib error: {ex.Message}");
     return 1;
 }
+
+// Publishing renames over the binary, so a binary path that exists must be a regular file or a link to one,
+// never a node such as /dev/null. The IR is written in place, so its path is not restricted.
+static bool IsReplaceable(string path) =>
+    (!File.Exists(path) && !Directory.Exists(path)) ||
+    Process.Run("/usr/bin/test", new[] { "-f", Path.GetFullPath(path) }).ExitCode == 0;
 
 static void PrintUsage()
 {

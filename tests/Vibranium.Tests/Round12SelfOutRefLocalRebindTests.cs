@@ -74,21 +74,54 @@ public sealed class Round12SelfOutRefLocalRebindTests
         WriteLine(k + b1.V + r.V);
         """ + "\n" + Helpers, "209\n");
 
+    // N145: `out r.A` keeps both `r.A` and the old `s1.A`, so the rebinding argument may still read the old `s1.B`.
     [Fact]
-    public async Task OriginalOwnerSiblingReadIsAKnownPreciseDivergence()
+    public Task CanReadOriginalOwnerSiblingAfterRebindingRefLocal() =>
+        Round12RuleWitness.AcceptAsync(OriginalOwnerWitness("B"), "610790\n");
+
+    [Fact]
+    public Task CannotReadOriginalOwnerOutFieldAfterRebindingRefLocal() =>
+        Round12RuleWitness.RejectAsync(OriginalOwnerWitness("A"), "VIB003", exact: true, requireNoWarnings: true);
+
+    [Fact]
+    public Task CanReadSiblingFieldThroughRefLocalUnderOut() => Round12RuleWitness.AcceptAsync("""
+        var s = new S(10, 20);
+        ref S r = ref s;
+        long k = F(out r.A, 1 + r.B);
+        WriteLine(k + s.A + s.B);
+        static long F(out int a, int b) { a = 700; return b * 10000; }
+        struct S(int a, int b) { public int A = a; public int B = b; }
+        """, "210720\n");
+
+    // Two `out` targets of different fields, or an `out` and a `ref`, through one named ref.
+    [Theory]
+    [InlineData("Set(out r.X, out r.Y); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }", "7\n")]
+    [InlineData("Set(out r.X, ref r.Y); WriteLine(s.X + s.Y); static void Set(out int a, ref int b) { a = 3; b += 4; }", "9\n")]
+    public Task OutFieldThroughRefLocalLeavesTheSiblingFree(string body, string expected) =>
+        Round12RuleWitness.AcceptAsync(OutThroughRef(body), expected);
+
+    [Fact]
+    public Task OutFieldThroughRefLocalStillRejectsTheSameField() => Round12RuleWitness.RejectAsync(
+        OutThroughRef("Set(out r.X, out r.X); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }"),
+        "VIB002", exact: true, requireNoWarnings: true);
+
+    // Known sound difference: a branching later argument makes Stage-0 capture the target before it, and that capture borrows
+    // the whole owner.
+    [Fact]
+    public async Task BranchingLaterArgumentIsAKnownDifference()
     {
         var result = await Round12RuleWitness.CheckAllAsync("""
             var s1 = new S(10, 20);
-            var s2 = new S(30, 40);
             ref S r = ref s1;
-            long k = F(out r.A, 1 + (r = ref s2).B + s1.B);
-            WriteLine(k + s1.A + s1.B + s2.A + s2.B);
+            bool f = true;
+            long k = F(out r.A, f ? s1.B : 0);
+            WriteLine(k + s1.A);
             static long F(out int a, int b) { a = 700; return b * 10000; }
             struct S(int a, int b) { public int A = a; public int B = b; }
-            """);
+            """, requireNoWarnings: true);
         Assert.Equal(new[] { "VIB003" }, result.Stage0);
         Assert.Equal(new[] { "VIB003" }, result.Analyzer);
-        Assert.True(result.Self.Length == 0, $"known sound divergence: vib-self keeps only s1.A reserved:\n{result.SelfOutput}");
+        Assert.True(result.Self.Length == 0, $"known sound difference, vib-self accepts:\n{result.SelfOutput}");
     }
 
     [Fact]
@@ -110,6 +143,19 @@ public sealed class Round12SelfOutRefLocalRebindTests
             WriteLine(r.M.L.Y);
             WriteLine(a);
             """ + "\n" + DeepTypes, "0\n0\n");
+
+    private static string OutThroughRef(string body) =>
+        "var s = new S(1, 2);\nref S r = ref s;\n" + body + "\npublic struct S(int x, int y) { public int X = x; public int Y = y; }";
+
+    private static string OriginalOwnerWitness(string ownerField) => $$"""
+        var s1 = new S(10, 20);
+        var s2 = new S(30, 40);
+        ref S r = ref s1;
+        long k = F(out r.A, 1 + (r = ref s2).B + s1.{{ownerField}});
+        WriteLine(k + s1.A + s1.B + s2.A + s2.B);
+        static long F(out int a, int b) { a = 700; return b * 10000; }
+        struct S(int a, int b) { public int A = a; public int B = b; }
+        """;
 
     private static string ProjectedFieldWitness(string readField) => $$"""
         var s1 = new S(10, 20);

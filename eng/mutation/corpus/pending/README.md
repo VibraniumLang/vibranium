@@ -2,7 +2,7 @@
 
 C#-invalid programs found by campaign-6 (seed 20261122) and its hand triage that self still accepts on candidate
 c6 (checked on tree6 pre13; pre14 keeps the same self sources). The exception is
-`hand-c6-CS0220-enum-long-analyzer.cs`: self rejects it, but the tool's in-process Analyzer still throws on it.
+`hand-c6-CS0220-enum-long-analyzer.cs`: self rejects it, but the tool's in-process Analyzer crashed on it.
 `run-mutation.sh ci` reads only the top level of `eng/mutation/corpus/`, so these files do not fail the gate yet.
 
 `PENDING.tsv` lists each file with its family and the fix it waits for:
@@ -14,6 +14,7 @@ c6 (checked on tree6 pre13; pre14 keeps the same self sources). The exception is
 * N4: top-level statements with valued returns whose end is reachable (CS0161).
 * N5: a parameterless struct constructor that is not public (CS8958).
 * AD0001: the Analyzer and Stage-0 crash in `TryMakeConstantOperand` on a non-int enum constant outside Int32.
+  The family keeps that name; an Analyzer crash is now a VIB000 internal error, which the tool reports as `crash`.
 
 When a fix is in the tree, move its files up one level (one `mv` per file, or the handoff's
 `after-fixes/land-pending.sh`), delete their rows here, and run the gate on managed and native self without

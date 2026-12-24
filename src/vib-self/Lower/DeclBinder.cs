@@ -450,7 +450,16 @@ public static class DeclBinder
     public const int MaxGenericDepth = 16;
 
     public static long PackNameArity(int nameId, int arity) =>
-        ((long)nameId << 16) | (long)(arity & 0xFFFF);
+        ((long)nameId << 32) | (uint)arity;
+
+    // Dedup key of a builtin using-static target. It shares a list with the
+    // non-negative user owner keys, so bit 63 is set; bId (0 or a negative
+    // BuiltinStaticIds selector) takes bits 62..31 and bTid bits 30..0.
+    public static long StaticUsingKey(int bId, int bTid)
+    {
+        if (bTid < 0) VibraniumRuntime.Panic("Invalid using-static binding state");
+        return long.MinValue | ((long)bId << 31) | (uint)bTid;
+    }
 
     public static void BindDeclarations(
         ref AstArena ast,
@@ -814,9 +823,10 @@ public static class DeclBinder
                 }
                 else if (expr.Kind == AstKind.ExprStrLit || expr.Kind == AstKind.ExprIdent || expr.Kind == AstKind.ExprMember)
                 {
+                    var bindingValues = new IntMap<ConstEvalVal>(0);
                     value = EvalConstNode(arg.A, fd.LifetimeLexicalOwner, 0, emitDiags: true,
                         in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag,
-                        outerBindings.AsReadOnlySpan(), -1, primaryParamsFirstInOwner: false);
+                        outerBindings.AsReadOnlySpan(), -1, primaryParamsFirstInOwner: false, ref bindingValues);
                 }
                 if (value.Kind != 5)
                 {
@@ -900,7 +910,7 @@ public static class DeclBinder
                                 continue;
                             }
                             bool dummyHadDiag = false;
-                            ConstEvalVal ev = EvalConstNode(fd.InitExpr, t, 0, emitDiags: false, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref dummyHadDiag, default, -1, primaryParamsFirstInOwner: false);
+                            ConstEvalVal ev = EvalConstOutsideLocals(fd.InitExpr, t, emitDiags: false, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref dummyHadDiag, primaryParamsFirstInOwner: false);
                             long convE = 0;
                             bool okEnum = ev.Kind != 0 && ev.EnumDeclId < 0 &&
                                 TryConvertConstToFieldTarget(ev, TypeIds.I32, -1, ta.Tokens[fd.TokIdx], emitDiags: false, in types, ref diags, out convE);
@@ -948,7 +958,7 @@ public static class DeclBinder
                         continue;
                     }
                     bool dummyHadDiag = false;
-                    ConstEvalVal ev = EvalConstNode(fd.InitExpr, t, 0, emitDiags: false, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref dummyHadDiag, default, -1, primaryParamsFirstInOwner: true);
+                    ConstEvalVal ev = EvalConstOutsideLocals(fd.InitExpr, t, emitDiags: false, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref dummyHadDiag, primaryParamsFirstInOwner: true);
                     if (ev.Kind != 0 && TryConvertConstToFieldTarget(ev, fPrimOrTypeId, fEnumDeclId, ta.Tokens[fd.TokIdx], emitDiags: false, in types, ref diags, out long storedBits))
                     {
                         ast.Fields[idx] = new FieldDecl(fd.NameId, fd.TypeNode, fd.InitExpr, fd.Flags, storedBits, 1, fd.TokIdx);
@@ -982,7 +992,7 @@ public static class DeclBinder
                     if (fd.InitExpr >= 0)
                     {
                         bool hadDiag = false;
-                        ConstEvalVal ev = EvalConstNode(fd.InitExpr, t, 0, emitDiags: true, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, default, -1, primaryParamsFirstInOwner: false);
+                        ConstEvalVal ev = EvalConstOutsideLocals(fd.InitExpr, t, emitDiags: true, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, primaryParamsFirstInOwner: false);
                         if (ev.Kind == 0)
                         {
                             if (!hadDiag)
@@ -1028,7 +1038,7 @@ public static class DeclBinder
                 }
 
                 bool hadDiag = false;
-                ConstEvalVal ev = EvalConstNode(fd.InitExpr, t, 0, emitDiags: true, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, default, -1, primaryParamsFirstInOwner: true);
+                ConstEvalVal ev = EvalConstOutsideLocals(fd.InitExpr, t, emitDiags: true, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, primaryParamsFirstInOwner: true);
                 if (ev.Kind == 0)
                 {
                     if (!hadDiag)
@@ -1204,7 +1214,7 @@ public static class DeclBinder
         var dummyDiags = new DiagnosticBag(0);
         var scratchStrChunks = new Vec<int>();
         bool dummyHadDiag = false;
-        ConstEvalVal ev = EvalConstNode(exprId, currentOwnerDeclId, 0, emitDiags: false, in ast, in ta, in names, in bctx, ref scratchStrChunks, ref dummyDiags, ref dummyHadDiag, default, -1, primaryParamsFirstInOwner: false);
+        ConstEvalVal ev = EvalConstOutsideLocals(exprId, currentOwnerDeclId, emitDiags: false, in ast, in ta, in names, in bctx, ref scratchStrChunks, ref dummyDiags, ref dummyHadDiag, primaryParamsFirstInOwner: false);
         if (ev.Kind == 1 || ev.Kind == 2)
         {
             val = ev.IntVal;
@@ -1821,6 +1831,24 @@ public static class DeclBinder
         return false;
     }
 
+    // Evaluates an expression that no local binding can reach.
+    private static ConstEvalVal EvalConstOutsideLocals(
+        int exprId,
+        int currentOwnerDeclId,
+        bool emitDiags,
+        in AstArena ast,
+        in TokenArena ta,
+        in Interner names,
+        in BinderCtx bctx,
+        ref Vec<int> strChunks,
+        ref DiagnosticBag diags,
+        ref bool hadDiag,
+        bool primaryParamsFirstInOwner)
+    {
+        var bindingValues = new IntMap<ConstEvalVal>(0);
+        return EvalConstNode(exprId, currentOwnerDeclId, 0, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, default, -1, primaryParamsFirstInOwner, ref bindingValues);
+    }
+
     private static ConstEvalVal EvalConstNode(
         int exprId,
         int currentOwnerDeclId,
@@ -1835,7 +1863,8 @@ public static class DeclBinder
         ref bool hadDiag,
         ReadOnlySpan<SourceLexicalBinding> localBindings,
         int localLimitTokIdx,
-        bool primaryParamsFirstInOwner)
+        bool primaryParamsFirstInOwner,
+        ref IntMap<ConstEvalVal> bindingValues)
     {
         if (exprId < 0) return ConstEvalVal.Invalid();
         AstNode n = ast.Nodes[exprId];
@@ -1945,10 +1974,16 @@ public static class DeclBinder
                     {
                         scopeEnd += 1;
                     }
+                    // Each binding is evaluated once per checking context: constants that
+                    // use an earlier one twice would otherwise double the work at every step.
+                    long key = 2L * binding.NodeId + (uncheckedDepth == 0 ? 0 : 1);
+                    if (bindingValues.Get(key) is Some<ConstEvalVal> known) return known.Value;
                     // The initializer can only reference constants in this or outer scopes declared before this binding.
-                    return EvalConstNode(ast.Nodes[binding.NodeId].C, currentOwnerDeclId, uncheckedDepth, emitDiags,
+                    ConstEvalVal bound = EvalConstNode(ast.Nodes[binding.NodeId].C, currentOwnerDeclId, uncheckedDepth, emitDiags,
                         in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag,
-                        localBindings.Slice(0, scopeEnd), binding.TokIdx, primaryParamsFirstInOwner: false);
+                        localBindings.Slice(0, scopeEnd), binding.TokIdx, primaryParamsFirstInOwner: false, ref bindingValues);
+                    bindingValues.Set(key, bound);
+                    return bound;
                 }
                 ReadOnlySpan<byte> identText = names.Text(n.A);
                 for (int d = currentOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
@@ -2200,7 +2235,7 @@ public static class DeclBinder
                 TokKind uop = (TokKind)n.A;
                 if (uop == TokKind.KwUnchecked)
                 {
-                    return EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth + 1, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
+                    return EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth + 1, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
                 }
                 if (uop == TokKind.KwChecked)
                 {
@@ -2226,7 +2261,7 @@ public static class DeclBinder
                     }
                 }
 
-                ConstEvalVal inner = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
+                ConstEvalVal inner = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
                 if (inner.Kind == 0) return ConstEvalVal.Invalid();
 
                 if (uop == TokKind.Bang)
@@ -2303,7 +2338,7 @@ public static class DeclBinder
                     return ConstEvalVal.Invalid();
                 }
 
-                ConstEvalVal src = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
+                ConstEvalVal src = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
                 if (src.Kind == 0) return ConstEvalVal.Invalid();
 
                 if (dstEnum >= 0 || (dstPrim >= TypeIds.I8 && dstPrim <= TypeIds.NUInt))
@@ -2397,9 +2432,9 @@ public static class DeclBinder
 
             case AstKind.ExprCond:
             {
-                ConstEvalVal cond = EvalConstNode(n.A, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
-                ConstEvalVal whenTrue = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
-                ConstEvalVal whenFalse = EvalConstNode(n.C, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
+                ConstEvalVal cond = EvalConstNode(n.A, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
+                ConstEvalVal whenTrue = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
+                ConstEvalVal whenFalse = EvalConstNode(n.C, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
                 if (cond.Kind != 2 || whenTrue.Kind == 0 || whenFalse.Kind == 0)
                 {
                     return ConstEvalVal.Invalid();
@@ -2412,7 +2447,7 @@ public static class DeclBinder
             }
 
             case AstKind.ExprBinary:
-                return EvalConstBinary(in n, tok, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
+                return EvalConstBinary(in n, tok, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
 
             default:
                 return ConstEvalVal.Invalid();
@@ -2434,11 +2469,12 @@ public static class DeclBinder
         ref bool hadDiag,
         ReadOnlySpan<SourceLexicalBinding> localBindings,
         int localLimitTokIdx,
-        bool primaryParamsFirstInOwner)
+        bool primaryParamsFirstInOwner,
+        ref IntMap<ConstEvalVal> bindingValues)
     {
         TokKind bop = (TokKind)n.A;
-        ConstEvalVal l = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
-        ConstEvalVal r = EvalConstNode(n.C, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner);
+        ConstEvalVal l = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
+        ConstEvalVal r = EvalConstNode(n.C, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
         if (l.Kind == 0 || r.Kind == 0) return ConstEvalVal.Invalid();
 
         // String '+' and '=='/'!=' are banned in Vibranium (docs/SPEC.md:58)
@@ -3220,7 +3256,8 @@ public static class DeclBinder
         outBits = 0L;
         var digits = new Vec<byte>(32);
         bool seenDot = false;
-        int decExp = 0;
+        // Wide: a long mantissa and an equally large exponent cancel exactly.
+        long decExp = 0L;
         bool truncatedNonZero = false;
         int i = 0;
 
@@ -3278,7 +3315,11 @@ public static class DeclBinder
             {
                 i += 1;
             }
-            int parsedExp = 0;
+            // At this ceiling the value overflows or underflows whatever the
+            // mantissa (at most int.MaxValue bytes) says, so later digits
+            // cannot change the result.
+            long expCeiling = (long)int.MaxValue + 326L;
+            long parsedExp = 0L;
             while (i < raw.Length)
             {
                 byte b = raw[i];
@@ -3289,9 +3330,9 @@ public static class DeclBinder
                 }
                 if (b >= (byte)'0' && b <= (byte)'9')
                 {
-                    if (parsedExp < 10000000)
+                    if (parsedExp < expCeiling)
                     {
-                        parsedExp = parsedExp * 10 + (b - (byte)'0');
+                        parsedExp = parsedExp * 10L + (long)(b - (byte)'0');
                     }
                     i += 1;
                 }
@@ -3321,7 +3362,7 @@ public static class DeclBinder
             decExp += 1;
         }
 
-        int sciExp = decExp + digits.Count - 1;
+        long sciExp = decExp + (long)digits.Count - 1L;
         int prec;
         int eMax;
         int eMin;
@@ -3373,16 +3414,18 @@ public static class DeclBinder
 
         var den = new Vec<uint>(36);
         den.Push(1U);
-        if (decExp > 0)
+        // In range with at most 801 digits, decExp lies in [-1125, 308].
+        int scale = (int)decExp;
+        if (scale > 0)
         {
-            BigMulPow5(ref num, decExp);
+            BigMulPow5(ref num, scale);
         }
-        else if (decExp < 0)
+        else if (scale < 0)
         {
-            BigMulPow5(ref den, -decExp);
+            BigMulPow5(ref den, -scale);
         }
 
-        int binExp = decExp;
+        int binExp = scale;
         int numBits = BigBitLength(in num);
         int denBits = BigBitLength(in den);
         int shift = numBits - denBits;
@@ -5719,7 +5762,7 @@ public static class DeclBinder
                 {
                     int bId = bctx.UsingBoundId[uIdx];
                     int bTid = bctx.UsingBoundTypeId[uIdx];
-                    long dedupKey = -1000000L + ((long)bId << 16) + bTid;
+                    long dedupKey = StaticUsingKey(bId, bTid);
                     bool dup = false;
                     for (int s = 0; s < seenOwners.Count; s++)
                     {
