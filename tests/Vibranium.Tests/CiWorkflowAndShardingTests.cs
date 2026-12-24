@@ -53,6 +53,7 @@ public sealed class CiWorkflowAndShardingTests
         Assert.Contains("xunit-shards.py verify --shards 6", workflow);
         Assert.Contains("xunit-shards.py run --shard", workflow);
         Assert.Contains("bootstrap.sh --skip-benchmark", workflow);
+        Assert.Contains("VIBRANIUM_TEST_STAGE2=\"$scratch/vib-stage2\" dotnet test", workflow);
         Assert.Equal(3, workflow.Split("run: ./eng/conformance/run-conformance.sh ci", StringSplitOptions.None).Length - 1);
         Assert.Contains("CONF_PROFILE: activation", workflow);
         Assert.Contains("CONF_PROFILE: soundness", workflow);

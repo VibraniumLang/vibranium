@@ -43,6 +43,16 @@ jobs:
       - name: Verify Self-Hosting Triple-Identity Bootstrap (vib-self)
         run: ./eng/bootstrap/bootstrap.sh --skip-benchmark
 
+      - name: Run self-hosted parity tests on native vib-stage2
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          OUT_DIR="$scratch" ./eng/bootstrap/bootstrap.sh --skip-dotnet-build --skip-benchmark
+          test -x "$scratch/vib-stage2"
+          filter=$(printf '|FullyQualifiedName~Vibranium.Tests.%s' Round12SelfOpenGenericBinding Round12SelfOutLeak \
+            Round12SelfRbWrap Round12SelfReadOnlySpanView Round12SelfRefCycle Round12SelfSwitchGuardBorrow)
+          VIBRANIUM_TEST_STAGE2="$scratch/vib-stage2" dotnet test --disable-build-servers Vibranium.slnx --no-build --filter "${filter#|}"
+
   xunit:
     name: "xUnit Differential & Analyzer Parity (${{ matrix.shard }}/6)"
     runs-on: ubuntu-24.04
