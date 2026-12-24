@@ -425,17 +425,8 @@ public sealed class Round11Stage0Tests
         Assert.Empty(VibraniumFrontend.CompileAndCheck(compilation).Diagnostics);
         Assert.Empty(await compilation.WithAnalyzers(Analyzers()).GetAnalyzerDiagnosticsAsync());
 
-        string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-        var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-            File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
         string dll = Path.Combine(test.Directory, "Program.dll");
-        var emit = managedCompilation.Emit(dll);
-        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-        File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(test.Directory, "Vibranium.Core.dll"));
-        File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(test.Directory, "Vibranium.Std.dll"));
-        File.WriteAllText(Path.Combine(test.Directory, "Program.runtimeconfig.json"), """
-            {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-            """);
+        ManagedTestApp.EmitWithStd(compilation, Path.Combine(RepoRoot, "src"), dll);
         var managed = Run(DotnetExe, dll);
         Assert.Equal((0, expected, ""), managed);
 

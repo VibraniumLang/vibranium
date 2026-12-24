@@ -7,7 +7,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
 using Vibranium.Backend.Llvm;
@@ -644,7 +643,7 @@ public sealed class Round10BindingTests
         }
     }
 
-    private static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = false)
+    internal static async Task AssertDifferential(string source, string expected, int expectedExit = 0, string expectedError = "", bool includeUnoptimized = false)
     {
         string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r10-binding-diff-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temp);
@@ -659,16 +658,7 @@ public sealed class Round10BindingTests
             var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
             Assert.Empty(analyzer);
             string dll = Path.Combine(temp, "Round10BindingManaged.dll");
-            string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
-            var emit = managedCompilation.Emit(dll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round10BindingManaged.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
+            ManagedTestApp.EmitWithStd(compilation, Path.Combine(RepoRoot, "src"), dll);
             var managed = Run(DotnetExe, dll);
             Assert.Equal((expectedExit, expected, expectedError), managed);
 
