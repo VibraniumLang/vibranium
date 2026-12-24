@@ -262,15 +262,22 @@ var binPathBuf = new StringBuf(128);
 
 if (mode == 2)
 {
+    var requested = new StringBuf(128);
     if (hasOutPath)
     {
-        binPathBuf.Append(cliPool.Get(outPath));
+        requested.Append(cliPool.Get(outPath));
     }
     else
     {
-        DeriveDefaultExePath(cliPool.Get(inputs[0]), ref binPathBuf);
+        DeriveDefaultExePath(cliPool.Get(inputs[0]), ref requested);
     }
 
+    // One spelling for the destination check, the private directory and the rename, normalized as `Fs` does it.
+    if (!PathText.Normalize(requested.AsUtf8(), ref binPathBuf))
+    {
+        Stdio.WriteErr("vib: invalid output path\n"u8);
+        return 1;
+    }
     if (!IsReplaceable(binPathBuf.AsUtf8())) return 1;
 }
 else
@@ -326,7 +333,8 @@ if (status == 0 && mode == 2)
 }
 else if (status == 0)
 {
-    // Execute built binary for `vib run`
+    // Execute built binary for `vib run`. Ctrl-C can strand the private directory, so the IR goes first.
+    RemoveScratch(llPathBuf.AsUtf8());
     var runCmd = new Command(stagedBinBuf.AsUtf8());
     for (int a = 0; a < runAppArgs.Count; a++)
     {
@@ -345,19 +353,13 @@ else if (status == 0)
     }
 }
 
-RemoveStageDirectory(stageDir.AsUtf8());
+RemoveScratch(stageDir.AsUtf8());
 return status;
 
-// Reserves `<binary>.vib-<nonce>/`, a new owner-only directory on the binary's filesystem.
+// Reserves `<parent>/.vib-<nonce>`, a new owner-only directory on the binary's filesystem, short even beside a long
+// name. A relative one starts with `./`, so clang can't read a path inside it as an option.
 static bool ReserveStageDirectory(ReadOnlySpan<byte> binPath, ref StringBuf stageDir)
 {
-    // Normalized as `Fs` will normalize the path of the IR written inside it.
-    if (!PathText.Normalize(binPath, ref stageDir))
-    {
-        Stdio.WriteErr("vib: invalid output path\n"u8);
-        return false;
-    }
-
     var nonce = new Vec<byte>();
     nonce.Resize(16, 0);
     if (File.OpenRead("/dev/urandom"u8).IsErr(out var opened, out var openErr))
@@ -371,6 +373,8 @@ static bool ReserveStageDirectory(ReadOnlySpan<byte> binPath, ref StringBuf stag
         Stdio.WriteErr("vib: failed to read /dev/urandom\n"u8);
         return false;
     }
+    if (binPath[0] != (byte)'/') stageDir.Append("./"u8);
+    stageDir.Append(binPath.Slice(0, Bytes.LastIndexOfByte(binPath, (byte)'/') + 1));
     stageDir.Append(".vib-"u8);
     for (int k = 0; k < nonce.Count; k++)
     {
@@ -451,12 +455,12 @@ static bool MoveFile(ReadOnlySpan<byte> source, ReadOnlySpan<byte> target)
     return Succeeds(in mv);
 }
 
-static void RemoveStageDirectory(ReadOnlySpan<byte> stageDir)
+static void RemoveScratch(ReadOnlySpan<byte> path)
 {
     var rm = new Command("/bin/rm"u8);
     rm.Arg("-rf"u8);
     rm.Arg("--"u8);
-    rm.Arg(stageDir);
+    rm.Arg(path);
     _ = Succeeds(in rm);
 }
 

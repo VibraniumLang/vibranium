@@ -53,6 +53,9 @@ public sealed class Round12LimitStagedOutputTests
                 (linkFailure, "", ["build", "Program.cs", "-o", "app", "--emit-ll", "/dev/stdout", "--cc", failing]),
                 (1, "wrote no binary", [.. build, "--cc", "/bin/true"]),
                 (1, driver.SelfHosted ? "failed to invoke" : "no-such-cc", [.. build, "--cc", box.In("no-such-cc")]),
+                // Publishing fails after a good link: the IR is written first, so the binary is not renamed.
+                (1, driver.SelfHosted ? "failed to write LLVM IR output" : "missing-dir",
+                    ["build", "Program.cs", "-O0", "-o", "app", "--emit-ll", "missing-dir/out.ll", "--cc", "clang-18"]),
             ];
 
             foreach (bool existing in new[] { true, false })
@@ -106,6 +109,16 @@ public sealed class Round12LimitStagedOutputTests
             // Stage-0 prints the temporary path it chose; vib-self names the binary after the input.
             string binary = driver.SelfHosted ? box.In("Program") : unnamed.Out.TrimEnd('\n');
             Assert.Equal(program, Round11AuditAssertions.Run(binary));
+
+            // Names that start with a dash: clang must not read a staged path as an option.
+            Directory.CreateDirectory(box.In("-dir"));
+            foreach (string dashed in new[] { "-app", "-dir/app" })
+            {
+                var result = box.Run(driver, "build", "Program.cs", "-O0", "-o", dashed, "--emit-ll", "out.ll", "--cc", clang);
+                Assert.True(result.Exit == 0, $"{driver.Name} -o {dashed}: {result.Out}{result.Err}");
+                box.AssertLinkedPrivately(driver);
+                Assert.Equal(program, Round11AuditAssertions.Run(box.In(dashed)));
+            }
         }
     }
 
@@ -212,7 +225,7 @@ public sealed class Round12LimitStagedOutputTests
             if (driver.SelfHosted)
             {
                 string reserved = Path.GetDirectoryName(staged)!;
-                Assert.Matches(@"\.vib-[0-9A-F]{32}$", reserved);
+                Assert.Matches(@"/\.vib-[0-9A-F]{32}$", reserved);
                 Assert.Equal("700", log[1]);
                 Assert.False(Directory.Exists(reserved), reserved);
             }
