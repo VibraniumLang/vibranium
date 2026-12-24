@@ -7,7 +7,57 @@ This document captures the planned post-`v0.2` language, target, runtime, and fu
 Every roadmap layer preserves Vibranium's foundational contract:
 1. **100% Valid C# 15 Source** — full IDE autocomplete, refactoring, step-through `.NET 11` debugging, and `dotnet test`.
 2. **Zero-GC Standalone Native & WASM Production Binaries** — deterministic affine/linear drop glue via LLVM 18, zero CLR runtime, zero reflection.
-3. **`.NET` BCL Ergonomics & Zero Ceremony** — familiar `.NET` naming, plain `"..."` string literals, C# 15 syntactic sugar, and instant (~2 ms) `vib` feedback for both humans and AI vibe coding.
+3. **`.NET` BCL Ergonomics & Zero Ceremony** — familiar `.NET` naming, plain `"..."` string literals, C# 15 syntactic sugar, and fast `vib` feedback for both humans and AI vibe coding.
+
+---
+
+## Deferred from `v0.2`
+
+[`SPEC.md` §1](SPEC.md#closed-v02-c-subset-vib000) is the list of what v0.2 rejects. This section says why, and what would let a construct back in. Most entries are here for one reason: Stage-0, the Analyzer and the self-hosted compiler must give a construct the same meaning, and the same meaning as .NET, before any of them accepts it.
+
+Every entry needs the same work to return: a rule in `SPEC.md` and `RULES.md`, support in both compilers, tests that compare .NET with native runs, and the construct in the conformance fuzzer. The last column names what it needs beyond that.
+
+| Construct | Why v0.2 leaves it out | What it needs |
+|---|---|---|
+| Declarations and local functions directly in a `switch` section | Their scope is the whole `switch`, so one section can see a variable that another declared. | One scope, assignment and cleanup model for the whole `switch` block. |
+| Field-by-field initialization of a struct with owned fields | The struct is partly initialized, so its cleanup depends on which fields are set. | A cleanup flag per field. |
+| Patterns other than `var` and discard on a value of a generic type parameter | C# adds a runtime type test that specialized native code does not have. | A definition of the test for each specialization. |
+| `#if`, `#define` and the other conditional directives | .NET and native builds must compile the same code. | One set of symbols shared by both builds. |
+| `file` types and `partial` types and members | They add file-dependent names and types spread over files. | File identity and merging in both compilers. |
+| Types nested in a generic type | The nested type depends on the outer type's arguments. | Outer type arguments carried into nested types. |
+| `: this(...)` | A constructor would start from fields another constructor set. | Initialization rules across constructors. |
+| `: base(...)` | Vibranium has no inheritance, and none is planned. | Nothing; it stays out. |
+| `ref readonly` parameters | `in` covers them, and C# adds its own call-site rules. | Those call-site rules in the self-hosted compiler. |
+| Names spelled `_` | The same token is a name in one place and a discard in another. | C#'s rule for when `_` binds to a name. |
+| Optional parameters | The call site gets a value it does not show. | Default values and overload ranking. |
+| Named arguments out of order | Arguments run in source order but are borrowed for parameters in another order. | Borrow rules that follow the source order. |
+| Assigning to `this` | It replaces a whole struct through its own receiver. | Cleanup of the old value and the borrows of `this`. |
+| Conditional refs, `c ? ref a : ref b` | One ref may point to either owner. | Merging of both borrows. |
+| Collection expressions inside other collection expressions, `?:` or switch arms | The inner collection takes its type and storage from the outer expression. | Typing and storage rules for each position. |
+| `nint` and `nuint` | Their size depends on the target. | Width rules, planned with the `wasm32` target. |
+| Constant conditions, guards and selectors | C# decides reachability from constants, and the compilers must agree with it exactly. | C#'s constant reachability in the self-hosted compiler. |
+| Relational patterns and `and` | They need range reasoning for exhaustive and unreachable arms. | The same range analysis in both compilers. |
+| List and slice patterns | A slice pattern creates a view of the value being matched. | Length tests and borrow rules for the view. |
+| `&&`, `\|\|`, `?:`, `switch` and `is` in a field initializer | Stage-0 lowers initializers without a control-flow graph. | Initializers lowered like method bodies. |
+| Property patterns, also on `Option` and `Result` cases | The positional part and the `Value` property name the same payload, so the two parts can overlap or contradict each other. | One rule for combining the two parts. |
+| `&&`, `\|\|`, `?:`, `switch` and `is` in a ref reassignment | The new target is chosen after the old one has been read. | Lowering of a ref target that depends on a branch. |
+| Types from outside the program, `Vibranium.Core` and `Vibranium.Std` | Both compilers would have to know their layout and ownership. | Packages with source, planned for v0.3. |
+| Assembly, module and other attributes | They can change how .NET runs a program without changing the native build. | A meaning for each attribute on both sides. |
+| Conveniences: `with`, `sizeof`, `nameof`, `params`, spread elements, auto-properties, `init`, `using` on an existing variable, `goto case`, tuples, `string` operators, `decimal`, `extension` blocks, user-defined operators and conversions, explicit interface implementations | Each has a plain replacement; §1 names most of them. | Demand, one construct at a time. |
+
+Larger features that §1 rejects, such as string interpolation, closures, interfaces, user-defined unions, threads and `async`, are planned in [`ROADMAP-PROPOSAL.md`](ROADMAP-PROPOSAL.md). Exceptions and class inheritance stay out.
+
+These rules are stricter in v0.2 than safety requires:
+
+| Restriction | Why | What would lift it |
+|---|---|---|
+| An arm that binds the payload of an `OptionMut<T>` place has no guard (§3.4) | The binding is exclusive, but the place is only under a shared borrow until an arm is chosen. | A shared binding while the guard runs. |
+| A re-pointed ref local stays tied to a borrow it was reached through (§3.3) | The checker does not follow which target each step ends on. | Per-step tracking of re-pointed refs. |
+| Fields of a struct behind a ref are told apart only to a small depth ([Known issues](KNOWN-ISSUES.md)) | Deeper paths would need exact targets through calls and copies. | Exact paths in both checkers. |
+| `[LifetimeOf]` takes only string literals and constants (§3.3) | A plain name is enough, and every other form would need the same evaluation in every compiler. | Constant string evaluation in the self-hosted compiler. |
+| A view of a temporary cannot be stored in a variable, a `foreach` variable included (§3.3) | The temporary belongs to the expression that makes it. | Temporaries that live as long as the variable that views them. |
+| A linear `Option` or `Result` has one arm per variant and no guard (§2) | A resource must be consumed exactly once on every path. | Tracking a resource through a failed guard. |
+| Generic nesting stops at 16 levels, and sources have [size limits](SPEC.md#55-implementation-limits) | The compilers' tables and stacks are finite. | Larger tables and less recursion in the compilers. |
 
 ---
 
