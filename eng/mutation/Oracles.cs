@@ -102,6 +102,11 @@ internal sealed class Oracles
         return new SdkResult(compilation, errors);
     }
 
+    /// <summary>The Analyzer reports its own crash as a VIB000; the campaign must not count that as a rejection.</summary>
+    internal static string? InternalError(IEnumerable<Diagnostic> diagnostics) =>
+        diagnostics.Where(d => d.Id == "VIB000").Select(d => d.GetMessage(CultureInfo.InvariantCulture))
+            .FirstOrDefault(message => message.StartsWith(VibraniumDiagnosticAnalyzer.InternalErrorPrefix, StringComparison.Ordinal));
+
     public static FrontendResult Analyzer(SdkResult sdk)
     {
         try
@@ -112,6 +117,7 @@ internal sealed class Oracles
                     (ex, _, _) => failure = ex.GetType().Name, concurrentAnalysis: false, logAnalyzerExecutionTime: false));
             var diagnostics = withAnalyzers.GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult();
             string[] ids = diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => d.Id).Distinct().Order(StringComparer.Ordinal).ToArray();
+            failure ??= InternalError(diagnostics);
             if (failure is not null || ids.Contains("AD0001")) return new FrontendResult("crash", ids, -1, failure ?? "AD0001");
             // The Analyzer frontend is the SDK + analyzer, not the analyzer DLL stripped of its compiler.
             return new FrontendResult(sdk.Errors.Length > 0 || ids.Length > 0 ? "reject" : "accept", ids,

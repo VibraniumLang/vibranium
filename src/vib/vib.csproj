@@ -14,4 +14,7 @@
     <ProjectReference Include="..\Vibranium.Frontend.Roslyn\Vibranium.Frontend.Roslyn.csproj" />
     <ProjectReference Include="..\Vibranium.Backend.Llvm\Vibranium.Backend.Llvm.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vibranium.Tests" />
+  </ItemGroup>
 </Project>

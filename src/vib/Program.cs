@@ -95,47 +95,54 @@ try
 
     if (command == "check")
     {
-        if (VibraniumFrontend.HasDeclarationCuts(compilation))
+        return VibraniumCompilerDriver.TryRunCompilerPhase(() =>
         {
-            foreach (var diagnostic in VibraniumFrontend.CompileAndCheck(compilation).Diagnostics)
+            if (VibraniumFrontend.HasDeclarationCuts(compilation))
             {
-                Console.Error.WriteLine(diagnostic.ToString());
+                foreach (var diagnostic in VibraniumFrontend.CompileAndCheck(compilation).Diagnostics)
+                {
+                    Console.Error.WriteLine(diagnostic.ToString());
+                }
+                return 1;
             }
-            return 1;
-        }
-        var errors = compilation.GetDiagnostics();
-        bool hasCSharpErrors = false;
-        foreach (var d in errors)
-        {
-            if (VibraniumFrontend.IsPromotedSemanticWarning(d.Id)) continue;
-            if (d.Severity == DiagnosticSeverity.Error || d.IsWarningAsError)
+            var errors = compilation.GetDiagnostics();
+            bool hasCSharpErrors = false;
+            foreach (var d in errors)
             {
-                Console.Error.WriteLine(d.ToString());
-                hasCSharpErrors = true;
+                if (VibraniumFrontend.IsPromotedSemanticWarning(d.Id)) continue;
+                if (d.Severity == DiagnosticSeverity.Error || d.IsWarningAsError)
+                {
+                    Console.Error.WriteLine(d.ToString());
+                    hasCSharpErrors = true;
+                }
             }
-        }
-        if (hasCSharpErrors)
-        {
-            return 1;
-        }
+            if (hasCSharpErrors)
+            {
+                return 1;
+            }
 
-        var res = VibraniumFrontend.CompileAndCheck(compilation);
-        if (res.Diagnostics.Count > 0)
-        {
-            foreach (var d in res.Diagnostics)
+            var res = VibraniumFrontend.CompileAndCheck(compilation);
+            if (res.Diagnostics.Count > 0)
             {
-                Console.Error.WriteLine(d.ToString());
+                foreach (var d in res.Diagnostics)
+                {
+                    Console.Error.WriteLine(d.ToString());
+                }
+                return 1;
             }
-            return 1;
-        }
-        return 0;
+            return 0;
+        }, Console.Error, out int checkExit) ? checkExit : 1;
     }
 
     var emitOpts = new LlvmEmitOptions(
         SharedNoAlias: sharedNoAlias,
         AddressSanitizer: asan,
         IncludeStdNative: includeStd ? null : false);
-    var outcome = VibraniumCompilerDriver.CheckAndEmitIr(compilation, emitOpts);
+    if (!VibraniumCompilerDriver.TryRunCompilerPhase(
+            () => VibraniumCompilerDriver.CheckAndEmitIr(compilation, emitOpts), Console.Error, out var outcome))
+    {
+        return 1;
+    }
     if (!outcome.Success || outcome.LlvmIr is null)
     {
         foreach (string err in outcome.Errors)
