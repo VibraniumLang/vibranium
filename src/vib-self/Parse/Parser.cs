@@ -141,7 +141,7 @@ public static class Parser
             TypeDecl td = ast.Types[i];
             if (td.OwnerDeclId < 0 || td.TypeParamCount != 0) continue;
             long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
-            if (ast.NestedTypes.Get(key).IsNone) ast.NestedTypes.Set(key, i);
+            if (!ast.NestedTypes.Get(key).IsSome) ast.NestedTypes.Set(key, i);
         }
         CapturePrimaryParams(in ta, ref names, ref ast, ref diags);
         ValidateFrameworkAttributeUses(ref ast, in ta, in names, ref diags);
@@ -2260,7 +2260,8 @@ public static class Parser
         ref Vec<int> shadowed)
     {
         AstNode paramType = ast.Nodes[param.TypeNode];
-        bool namesItsType = paramType.Kind == AstKind.TypeNamed && paramType.A == param.NameId && paramType.C == 0;
+        bool namesItsType = paramType.Kind == AstKind.TypeNamed && paramType.A == param.NameId && paramType.C == 0 &&
+            ast.TypeRefs[paramType.D].PrefixNsId < 0 && NamesOneType(param.NameId, in ast);
         for (int f = 0; f < owner.FuncCount; f++)
         {
             FuncDecl fd = ast.Funcs[owner.FuncStart + f];
@@ -2302,6 +2303,22 @@ public static class Parser
             found = true;
         }
         return found;
+    }
+
+    // Whether an unqualified type name can mean one type only: no alias has it and one non-generic type does.
+    private static bool NamesOneType(int nameId, in AstArena ast)
+    {
+        for (int i = 0; i < ast.Usings.Count; i++)
+        {
+            UsingEntry entry = ast.Usings[i];
+            if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == nameId) return false;
+        }
+        int count = 0;
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            if (ast.Types[t].NameId == nameId && ast.Types[t].TypeParamCount == 0) count++;
+        }
+        return count == 1;
     }
 
     private static bool IsShadowed(int nameId, in Vec<int> shadowed)
@@ -2402,7 +2419,7 @@ public static class Parser
                     {
                         if (AstSubtreeCapturesIdent(ca.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
                     }
-                    else if (ca.D >= 0)
+                    else if (ca.C != -3 && ca.D >= 0)
                     {
                         shadowed.Push(ca.D);
                     }
@@ -2416,7 +2433,7 @@ public static class Parser
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
                     if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
-                    if (ca.C != -2 && ca.D >= 0) shadowed.Push(ca.D);
+                    if (ca.C != -2 && ca.C != -3 && ca.D >= 0) shadowed.Push(ca.D);
                 }
                 return false;
             }
@@ -2483,6 +2500,7 @@ public static class Parser
             case AstKind.StmtBlock:
             {
                 int mark = shadowed.Count;
+                for (int i = 0; i < n.D; i++) shadowed.Push(ast.Funcs[ast.Extra[n.C + i]].NameId);
                 for (int i = 0; i < n.B; i++)
                 {
                     if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, namesItsType, in ast, in names, ref shadowed))
@@ -2540,8 +2558,8 @@ public static class Parser
 
             case AstKind.StmtForeach:
             {
-                if (AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
                 int mark = shadowed.Count;
+                if (AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
                 shadowed.Push(n.A);
                 bool hit = AstSubtreeCapturesIdent(n.D, targetNameId, namesItsType, in ast, in names, ref shadowed);
                 shadowed.Truncate(mark);

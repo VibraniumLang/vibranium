@@ -162,6 +162,128 @@ public sealed class Round12SelfCtorScopeMemberTests
                 }
             }
             """, "4\n"];
+        // Proof: the static Show of another type named Color kept the parameter out, and Read printed 2.
+        yield return ["color-color-qualified-parameter-type", """
+            var h = new App.Holder(new Lib.Color(6));
+            WriteLine(h.Read());
+            namespace Lib { public readonly struct Color(int shade) { public readonly int Shade = shade; } }
+            namespace App
+            {
+                public static class Color { public static int Show() => 2; }
+                public static class Shades { public static int Show(this Lib.Color c) => c.Shade; }
+                public class Holder(Lib.Color Color) { public int Read() => Color.Show(); }
+            }
+            """, "6\n"];
+        // Proof: rejected, the parameter's type is an alias and another type has its name.
+        yield return ["color-color-alias-parameter-type", """
+            using Color = Lib.Paint;
+            var h = new Holder(new Color());
+            WriteLine(h.Read());
+            namespace Lib { public class Paint { public int Shade = 6; } }
+            namespace Other { public static class Color { public const int Shade = 1; } }
+            class Holder(Color Color) { public int Read() => Color.Shade; }
+            """, "6\n"];
+        // Proof: rejected, a call of the local function captured the ref-like parameter.
+        yield return ["local-function-over-ref-like-primary-parameter", """
+            Span<int> items = [1, 2, 3];
+            var h = new Holder(items);
+            WriteLine(h.Read());
+            class Holder(Span<int> p)
+            {
+                public int Len = p.Length;
+                public int Read()
+                {
+                    static int p() => 99;
+                    return p() + Len;
+                }
+            }
+            """, "102\n"];
+        // Proof: rejected, the parameter moved into the field and again into captured storage.
+        yield return ["local-function-over-moved-primary-parameter", """
+            var c = new C([1, 2, 3]);
+            WriteLine(c.Total());
+            class C(Vec<int> v)
+            {
+                Vec<int> items = v;
+                public int Total()
+                {
+                    static int v() => 10;
+                    return v() + items.Count;
+                }
+            }
+            """, "13\n"];
+        // Proof: rejected, the header's out variable hid the parameter after the loop.
+        yield return ["foreach-header-out-variable-ends-with-the-loop", """
+            var c = new C(5);
+            WriteLine(c.Read());
+            class C(int p)
+            {
+                public int Read()
+                {
+                    int sum = 0;
+                    foreach (int x in Make(out int p)) sum += x + p;
+                    return sum * p;
+                }
+                static Vec<int> Make(out int r) { r = 2; return [1]; }
+            }
+            """, "15\n"];
+        // Control: a typed discard declares no name.
+        yield return ["typed-discard-beside-primary-parameter", """
+            var c = new C(5);
+            WriteLine(c.Read());
+            class C(int p)
+            {
+                public int Read()
+                {
+                    Set(out int _);
+                    return p;
+                }
+                static void Set(out int r) { r = 1; }
+            }
+            """, "5\n"];
+        // Proof: rejected before members hid parameters: the field and captured storage both took it.
+        yield return ["field-over-moved-primary-parameter", """
+            var c = new C([1, 2, 3]);
+            WriteLine(c.Total());
+            class C(Vec<int> V)
+            {
+                Vec<int> V = V;
+                public int Total() => V.Count;
+            }
+            """, "3\n"];
+        // Proof: the same for this member.
+        yield return ["constant-over-moved-primary-parameter", """
+            var c = new C([1, 2, 3]);
+            WriteLine(c.Total());
+            class C(Vec<int> V)
+            {
+                Vec<int> items = V;
+                const int V = 10;
+                public int Total() => V + items.Count;
+            }
+            """, "13\n"];
+        // Proof: the same for this member.
+        yield return ["method-over-moved-primary-parameter", """
+            var c = new C([1, 2, 3]);
+            WriteLine(c.Total());
+            class C(Vec<int> V)
+            {
+                Vec<int> items = V;
+                static int V() => 10;
+                public int Total() => V() + items.Count;
+            }
+            """, "13\n"];
+        // Proof: the same for this member.
+        yield return ["nested-type-over-moved-primary-parameter", """
+            var c = new C([1, 2, 3]);
+            WriteLine(c.Total());
+            class C(Vec<int> V)
+            {
+                Vec<int> items = V;
+                public class V { public const int N = 10; }
+                public int Total() => V.N + items.Count;
+            }
+            """, "13\n"];
     }
 
     [Theory]
@@ -176,7 +298,7 @@ public sealed class Round12SelfCtorScopeMemberTests
     private const string NotConstantEnum = "Enum member initializer must be a compile-time constant expression (CS0133).";
     private const string NotConstantName = "LifetimeOf arguments must be string literals or constant string names (CS1503 for non-string arguments).";
 
-    // All rows are proofs: vib-self accepted each. The diagnostic is reported at the /*at*/ mark.
+    // All rows are proofs: vib-self, or an earlier form of this change, accepted each. The diagnostic is at the /*at*/ mark.
     public static IEnumerable<object[]> CSharpInvalid()
     {
         yield return ["nested-type-over-outer-const", """
@@ -250,6 +372,16 @@ public sealed class Round12SelfCtorScopeMemberTests
                 public int Own() => this/*at*/.p;
             }
             """, "CS1061", "Unsupported, unresolved, or inaccessible member access in Vibranium."];
+        yield return ["color-color-qualified-parameter-type-reads-no-other-type", """
+            var h = new App.Holder(new Lib.Color());
+            WriteLine(h.Read());
+            namespace Lib { public class Color { public const int Green = 1; } }
+            namespace App
+            {
+                public class Color { public const int Green = 2; }
+                public class Holder(Lib.Color Color) { public int Read() => Color/*at*/.Green; }
+            }
+            """, "CS0176", "Unsupported, unresolved, or inaccessible member access in Vibranium."];
     }
 
     [Theory]
