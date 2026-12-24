@@ -108,6 +108,9 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
 
     public string WorkDir => workDir;
 
+    /// <summary>Also run a C#-valid program that only some compilers accept, on the legs of those compilers.</summary>
+    public bool ExecuteAccepted { get; init; }
+
     public Outcome Run(ProgramNode ast, ExecPlan plan) => Run(Printer.Print(ast), Tagger.Collect(ast), plan);
 
     /// <summary>
@@ -149,7 +152,7 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
             // static lowering contract (release-7): emitted IR only, nothing is compiled by clang or run
             CheckIrContract(o, path);
         }
-        if (allAccept && plan != ExecPlan.None)
+        if (plan != ExecPlan.None && (allAccept || ExecuteAccepted && o.Sdk.Errors.Count == 0))
         {
             sw.Restart();
             Execute(o, path, plan);
@@ -522,6 +525,10 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
         (string Leg, long Ms)? fastMatch = null;
         foreach (var (name, asan, opt, isSelf) in legs)
         {
+            if (isSelf ? !o.SelfAccepted : o.Stage0 is not { Accepted: true, Module: not null })
+            {
+                continue;
+            }
             string bin = Path.Combine(workDir, name + ".bin");
             File.Delete(bin);
             bool ok;
