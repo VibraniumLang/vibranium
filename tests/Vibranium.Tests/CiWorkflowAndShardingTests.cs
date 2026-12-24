@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -50,16 +51,24 @@ public sealed class CiWorkflowAndShardingTests
     {
         string workflow = File.ReadAllText(Path.Combine(RepoRoot(), ".github", "workflows", "ci.yml"));
         Assert.Contains("VIBRANIUM_TEST_STAGE2=\"$scratch/vib-stage2\" dotnet test", workflow);
-        string[] listed = Regex.Matches(workflow, @"\bRound12\w+").Select(m => m.Value).ToArray();
-        // Round12RuleWitnessTests.cs holds the shared helpers; its own classes never run the native leg.
-        string[] classes = Directory.GetFiles(Path.Combine(RepoRoot(), "tests", "Vibranium.Tests"), "Round12*.cs")
-            .Where(path => Path.GetFileName(path) != "Round12RuleWitnessTests.cs")
-            .Select(File.ReadAllText)
-            .Where(text => Regex.IsMatch(text, @"RuleWitness\.AssertSelfNative\(|SelfRefCycleParity\.\w+\(|GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)"))
-            .SelectMany(text => Regex.Matches(text, @"(?m)^public sealed class (\w+Tests)\b").Select(m => m.Groups[1].Value))
+        // Only the filter command counts, not a class name elsewhere in the workflow.
+        string filter = Regex.Match(workflow, @"filter=\$\(printf '[^']*'([^)]*)\)").Groups[1].Value;
+        string[] listed = Regex.Matches(filter, @"\w+").Select(m => m.Value).ToArray();
+        var files = Directory.GetFiles(Path.Combine(RepoRoot(), "tests", "Vibranium.Tests"), "*.cs")
+            .Select(path => (Name: Path.GetFileName(path), Text: File.ReadAllText(path)))
             .ToArray();
-        Assert.Contains("Round12SelfN139N138RejectTests", classes);
-        Assert.All(classes, name => Assert.Contains(listed, prefix => name.StartsWith(prefix, StringComparison.Ordinal)));
+        static IEnumerable<string> Classes(string text) =>
+            Regex.Matches(text, @"(?m)^public (?:sealed )?(?:partial )?class (\w+Tests)\b").Select(m => m.Groups[1].Value);
+        // Round12RuleWitnessTests.cs holds the shared helpers; its own classes never run the native leg.
+        string[] native = files
+            .Where(file => file.Name != "Round12RuleWitnessTests.cs")
+            .Where(file => Regex.IsMatch(file.Text, @"RuleWitness\.AssertSelfNative\(|AssertSelfRuntime\w*Async\(|AssertSelfIds\(|SelfOutLeakParity\.Accept\(|LimitBounds\.Drivers\(|GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)"))
+            .SelectMany(file => Classes(file.Text))
+            .ToArray();
+        Assert.Contains("Round12SelfN139N138RejectTests", native);
+        Assert.All(native, name => Assert.Contains(listed, prefix => name.StartsWith(prefix, StringComparison.Ordinal)));
+        string[] all = files.SelectMany(file => Classes(file.Text)).ToArray();
+        Assert.All(listed, prefix => Assert.Contains(all, name => name.StartsWith(prefix, StringComparison.Ordinal)));
     }
 
     [Fact]

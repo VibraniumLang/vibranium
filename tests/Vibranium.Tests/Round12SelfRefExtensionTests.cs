@@ -41,5 +41,6 @@ public sealed class Round12SelfRefExtensionTests
     [InlineData("int x = 1; F(ref unchecked(x)); WriteLine(x);\nstatic void F(ref int n) { n += 1; }\n", "2\n")]
     [InlineData("int x = 1; unchecked(x).Bump(); WriteLine(x);\n" + BumpExtension, "2\n")]
     [InlineData("var b = Make(); unchecked(b.X).Bump(); WriteLine(b.X);\n" + MakeBox + BumpExtension, "2\n")]
+    [InlineData("Vec<int> v = [1]; unchecked(v)[0].Bump(); WriteLine(v[0]);\n" + BumpExtension, "2\n")]
     public Task AcceptedControlsRunTheSameNatively(string source, string expectedOutput) => Round12RuleWitness.AcceptAsync(source, expectedOutput);
 }

@@ -1,6 +1,10 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Vibranium.Cli;
+using Vibranium.Frontend.Roslyn;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -99,6 +103,51 @@ public sealed class Round12N148Tests
             public struct Slot<T>(Option<Cell<T>> item) where T : unmanaged { public Option<Cell<T>> Item = item; public ref T First() => ref Item.UnwrapMut().V; }
             public sealed class Cell<T>(T v) where T : unmanaged { public T V = v; }
             """];
+        yield return ["option-asref-pattern", """
+            var s = new Slot(Some(new Node(1)));
+            ReadOnlySpan<byte> t = s.View();
+            s.Item = None;
+            WriteLine(t);
+            public struct Slot(Option<Node> item)
+            {
+                public Option<Node> Item = item;
+                public readonly ReadOnlySpan<byte> View() { if (Item.AsRef() is Some<Node>(var n)) return n.Text.AsReadOnlySpan(); return ""u8; }
+            }
+            """ + Node];
+        yield return ["option-asmut-pattern", """
+            var s = new Slot(Some(new Node(1)));
+            ReadOnlySpan<byte> t = s.View();
+            s.Item = None;
+            WriteLine(t);
+            public struct Slot(Option<Node> item)
+            {
+                public Option<Node> Item = item;
+                public ReadOnlySpan<byte> View() { if (Item.AsMut() is Some<Node>(var n)) return n.Text.AsReadOnlySpan(); return ""u8; }
+            }
+            """ + Node];
+        yield return ["option-switch", """
+            var s = new Slot(Some(new Node(1)));
+            ReadOnlySpan<byte> t = s.View();
+            s.Item = None;
+            WriteLine(t);
+            public struct Slot(Option<Node> item)
+            {
+                public Option<Node> Item = item;
+                public readonly ReadOnlySpan<byte> View() => Item switch { Some<Node>(var n) => n.Text.AsReadOnlySpan(), _ => ""u8 };
+            }
+            """ + Node];
+        yield return ["scoped-helper", """
+            var s = new Slot(Some(new Node(1)));
+            ref int r = ref s.First();
+            s.Item = None;
+            WriteLine(r);
+            public struct Slot(Option<Node> item)
+            {
+                public Option<Node> Item = item;
+                public ref int First() => ref Get(ref Item);
+                static ref int Get(scoped ref Option<Node> o) => ref o.UnwrapMut().V;
+            }
+            """ + Node];
         // No write after the call: see ExplicitThis for the parity difference there.
         yield return ["explicit-lifetimeof-this", """
             var s = new Slot(Some(new Node(1)));
@@ -165,6 +214,33 @@ public sealed class Round12N148Tests
         public struct Slot({{type}} w) { public {{type}} W = w; public readonly ReadOnlySpan<byte> View() => {{payload}}.Text.AsReadOnlySpan(); }
         """ + Node, ["VIB005", "VIB007"], ["VIB005", "VIB007"]);
 
+    // Binding the payload itself moves it out of `this` too.
+    [Theory]
+    [InlineData("if (!Item.IsNone(out var n)) return n.Text.AsReadOnlySpan();")]
+    [InlineData("if (Item is Some<Node> w) return w.Value.Text.AsReadOnlySpan();")]
+    [InlineData("if (Item is var o) return o.Unwrap().Text.AsReadOnlySpan();")]
+    public Task BoundPayload_IsRejected(string body) => AssertIdsAsync($$"""
+        var s = new Slot(Some(new Node(1)));
+        WriteLine(s.View());
+        public struct Slot(Option<Node> item) { public Option<Node> Item = item; public readonly ReadOnlySpan<byte> View() { {{body}} return ""u8; } }
+        """ + Node, ["VIB005", "VIB007"], ["VIB005", "VIB007"]);
+
+    // The `this` rule rejects, not a local or temporary owner. vib-self's message names no owner.
+    [Fact]
+    public void PayloadBorrow_Stage0NamesThis()
+    {
+        string temp = Directory.CreateTempSubdirectory("vibranium-n148-").FullName;
+        try
+        {
+            string path = Path.Combine(temp, "Program.cs");
+            File.WriteAllText(path, (string)PayloadRows().First()[1]);
+            var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round12N148", includeStd: true);
+            Assert.Contains(VibraniumFrontend.CompileAndCheck(compilation).Diagnostics,
+                d => d.Id == "VIB007" && d.Message.Contains("'this'", StringComparison.Ordinal));
+        }
+        finally { Directory.Delete(temp, recursive: true); }
+    }
+
     // Here VIB001 is the only rule that stops the escape: VIB007 doesn't see the loan behind a ref local at `return ref`.
     [Fact]
     public Task PayloadBorrowThroughRefLocal_IsRejected() => Round12RuleWitness.RejectAsync("""
@@ -188,7 +264,7 @@ public sealed class Round12N148Tests
         static ref int Same(ref int p) { ref int r = ref p; return ref r; }
         """, "VIB001", exact: true);
 
-    // Stage-0 ignores [LifetimeOf("this")] on a struct with nothing to borrow; vib-self ties the result.
+    // Stage-0 ignores [LifetimeOf("this")] on a struct whose fields reach no class, Vec or view; vib-self ties the result.
     [Fact]
     public Task ExplicitThis_KnownParityDifference() => AssertIdsAsync("""
         var t = new Tag(1);

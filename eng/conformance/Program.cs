@@ -169,6 +169,11 @@ switch (mode)
     }
     case "matrix":
     {
+        if (!Engine.BannedWrongIdsSelfTest())
+        {
+            Console.Error.WriteLine("matrix: the banned-wrong-id self-test failed");
+            return 1;
+        }
         using var self = new SelfOracle(tc, true);
         var engine = new Engine(tc, new SdkOracle(tc), new Stage0Oracle(tc), self, Path.Combine(work, "w"));
         var rows = MatrixProbes.Rows.Select(r => (Tag: r.Tag, Expected: Features.Expected.TryGetValue(r.Tag, out var e) ? string.Join("|", e) : "accept", r.Source))

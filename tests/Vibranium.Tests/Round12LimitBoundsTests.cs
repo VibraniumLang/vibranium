@@ -214,6 +214,7 @@ public sealed class Round12LimitBoundsTests
     [Theory]
     [InlineData("Vec<int> v = [1];\nforeach (ref long x in v.AsSpan()) WriteLine(x);\n", "requires the exact element type")]
     [InlineData("double d = 1.0e+999999999999;\nWriteLine((long)d);\n", "error VIB000")]
+    [InlineData("WriteLine(Sub(b: 1, a: 2));\nstatic int Sub(int a, int b) => a - b;\n", "Named arguments out of parameter order")]
     public void SelfStillRejectsWithoutOutput(string source, string message)
     {
         string temp = Directory.CreateTempSubdirectory("vibranium-limit-reject-").FullName;
