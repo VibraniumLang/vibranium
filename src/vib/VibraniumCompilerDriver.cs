@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using Microsoft.CodeAnalysis;
@@ -495,6 +496,23 @@ public static class VibraniumCompilerDriver
             });
 
         return CSharpCompilation.Create(assemblyName, syntaxTrees, references, options);
+    }
+
+    // For the compiler's own phases only: an exception there is a compiler defect. Failures of the user's inputs,
+    // outputs and tools are not run through here and keep their own messages.
+    internal static bool TryRunCompilerPhase<T>(Func<T> phase, TextWriter error, [MaybeNullWhen(false)] out T result)
+    {
+        try
+        {
+            result = phase();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error.WriteLine($"error VIB000: Internal compiler error in the Vibranium compiler: {ex.GetType().Name}; please report it.");
+            result = default;
+            return false;
+        }
     }
 
     public static VibraniumCompileOutcome CheckAndEmitIr(
