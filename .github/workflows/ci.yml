@@ -49,8 +49,9 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           OUT_DIR="$scratch" ./eng/bootstrap/bootstrap.sh --skip-dotnet-build --skip-benchmark
           test -x "$scratch/vib-stage2"
-          filter=$(printf '|FullyQualifiedName~Vibranium.Tests.%s' Round12SelfOpenGenericBinding Round12SelfOutLeak \
-            Round12SelfRbWrap Round12SelfReadOnlySpanView Round12SelfRefCycle Round12SelfSwitchGuardBorrow)
+          filter=$(printf '|FullyQualifiedName~Vibranium.Tests.%s' Round12Limit Round12SelfCtorScope Round12SelfN138 Round12SelfN139 \
+            Round12SelfOpenGenericBinding Round12SelfOutLeak Round12SelfRbWrap Round12SelfReadOnlySpanView Round12SelfRefCycle \
+            Round12SelfSwitchGuardBorrow)
           VIBRANIUM_TEST_STAGE2="$scratch/vib-stage2" dotnet test --disable-build-servers Vibranium.slnx --no-build --filter "${filter#|}"
 
   xunit:
