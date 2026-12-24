@@ -1160,7 +1160,7 @@ public static class Parser
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[expr.TokIdx], "LifetimeOf arguments must be string literals or constant string names."u8);
                     ParseSkippedLifetimeArrayInitializer(ref ctx, expr.TokIdx, ctx.Pos, in ta, ref names, ref ast, ref diags);
                 }
-                else if (ScanLifetimeArgNullDefaults(value, in ast, in ta, in names, ref diags, 0) &&
+                else if (ScanLifetimeArgNullDefaults(value, in ast, in ta, in names, ref diags) &&
                          expr.Kind != AstKind.ExprDefault && expr.Kind != AstKind.ExprUnary && expr.Kind != AstKind.ExprCast)
                 {
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[expr.TokIdx], "LifetimeOf arguments must be string literals or constant string names."u8);
@@ -1197,7 +1197,7 @@ public static class Parser
             {
                 int before = ctx.Pos;
                 int elem = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
-                _ = ScanLifetimeArgNullDefaults(elem, in ast, in ta, in names, ref diags, 0);
+                _ = ScanLifetimeArgNullDefaults(elem, in ast, in ta, in names, ref diags);
                 if (!Match(ref ctx, in ta, TokKind.Comma) || ctx.Pos <= before) break;
             }
         }
@@ -1206,38 +1206,38 @@ public static class Parser
     }
 
     private static bool ScanLifetimeArgNullDefaults(int exprId, in AstArena ast, in TokenArena ta,
-        in Interner names, ref DiagnosticBag diags, int depth)
+        in Interner names, ref DiagnosticBag diags)
     {
-        if (exprId < 0 || depth > 64) return false;
+        if (exprId < 0) return false;
         AstNode n = ast.Nodes[exprId];
         switch (n.Kind)
         {
             case AstKind.ExprDefault:
-                if (n.A >= 0 && !IsLifetimeNullDefaultType(n.A, in ast, in names, 0)) return false;
+                if (n.A >= 0 && !IsLifetimeNullDefaultType(n.A, in ast, in names)) return false;
                 diags.ReportTok(VibCodes.NullOrZeroUnsafe, ta.Tokens[n.TokIdx], "LifetimeOf cannot use a null name or array."u8);
                 return true;
             case AstKind.ExprBinary:
             case AstKind.ExprAssign:
             {
-                bool l = ScanLifetimeArgNullDefaults(n.B, in ast, in ta, in names, ref diags, depth + 1);
-                bool r = ScanLifetimeArgNullDefaults(n.C, in ast, in ta, in names, ref diags, depth + 1);
+                bool l = ScanLifetimeArgNullDefaults(n.B, in ast, in ta, in names, ref diags);
+                bool r = ScanLifetimeArgNullDefaults(n.C, in ast, in ta, in names, ref diags);
                 return l || r;
             }
             case AstKind.ExprUnary:
             case AstKind.ExprCast:
-                return ScanLifetimeArgNullDefaults(n.B, in ast, in ta, in names, ref diags, depth + 1);
+                return ScanLifetimeArgNullDefaults(n.B, in ast, in ta, in names, ref diags);
             case AstKind.ExprCond:
             {
-                bool c = ScanLifetimeArgNullDefaults(n.A, in ast, in ta, in names, ref diags, depth + 1);
-                bool t = ScanLifetimeArgNullDefaults(n.B, in ast, in ta, in names, ref diags, depth + 1);
-                bool e = ScanLifetimeArgNullDefaults(n.C, in ast, in ta, in names, ref diags, depth + 1);
+                bool c = ScanLifetimeArgNullDefaults(n.A, in ast, in ta, in names, ref diags);
+                bool t = ScanLifetimeArgNullDefaults(n.B, in ast, in ta, in names, ref diags);
+                bool e = ScanLifetimeArgNullDefaults(n.C, in ast, in ta, in names, ref diags);
                 return c || t || e;
             }
             case AstKind.ExprCollLit:
             {
                 bool found = false;
                 for (int i = 0; i < n.B; i++)
-                    if (ScanLifetimeArgNullDefaults(ast.Extra[n.A + i], in ast, in ta, in names, ref diags, depth + 1)) found = true;
+                    if (ScanLifetimeArgNullDefaults(ast.Extra[n.A + i], in ast, in ta, in names, ref diags)) found = true;
                 return found;
             }
             default:
@@ -1245,30 +1245,89 @@ public static class Parser
         }
     }
 
-    private static bool IsLifetimeNullDefaultType(int typeNodeId, in AstArena ast, in Interner names, int depth)
+    private static bool IsLifetimeNullDefaultType(int typeNodeId, in AstArena ast, in Interner names)
     {
-        if (typeNodeId < 0 || depth > 16) return false;
-        AstNode tn = ast.Nodes[typeNodeId];
+        int target = FollowTypeAliases(typeNodeId, in ast, in names, out int hiding);
+        if (target < 0 || hiding >= 0) return false;
+        AstNode tn = ast.Nodes[target];
         if (tn.Kind == AstKind.TypeArray) return true;
         if (tn.Kind == AstKind.TypePrim)
             return (TokKind)tn.A == TokKind.KwString || (TokKind)tn.A == TokKind.KwObject;
         if (tn.Kind != AstKind.TypeNamed || tn.C != 0) return false;
         TypeRefContext trc = ast.TypeRefs[tn.D];
-        if ((trc.PrefixNsId < 0 || Bytes.Eq(names.Text(trc.PrefixNsId), "System"u8) || Bytes.Eq(names.Text(trc.PrefixNsId), "global::System"u8)) &&
-            (Bytes.Eq(names.Text(tn.A), "String"u8) || Bytes.Eq(names.Text(tn.A), "Object"u8)))
-            return true;
-        if (trc.PrefixNsId >= 0) return false;
-        ReadOnlySpan<byte> current = trc.CurrentNsId >= 0 ? names.Text(trc.CurrentNsId) : default;
+        return (trc.PrefixNsId < 0 || Bytes.Eq(names.Text(trc.PrefixNsId), "System"u8) || Bytes.Eq(names.Text(trc.PrefixNsId), "global::System"u8)) &&
+            (Bytes.Eq(names.Text(tn.A), "String"u8) || Bytes.Eq(names.Text(tn.A), "Object"u8));
+    }
+
+    // The type node that a simple name stands for after following using aliases.
+    // Each target is looked up in its own using slice, which holds only directives
+    // completed before it, so every step goes to an earlier entry and the walk ends.
+    // `hiding` is the type that hides an alias of the name the walk stops at, or -1.
+    public static int FollowTypeAliases(int typeNode, in AstArena ast, in Interner names, out int hiding)
+    {
+        hiding = -1;
+        while (typeNode >= 0)
+        {
+            AstNode node = ast.Nodes[typeNode];
+            if (node.Kind != AstKind.TypeNamed || node.C != 0) break;
+            TypeRefContext context = ast.TypeRefs[node.D];
+            if (context.PrefixNsId >= 0) break;
+            int alias = FindTypeAlias(node.A, in context, in ast, in names, out hiding);
+            if (alias < 0) break;
+            typeNode = ast.Usings[alias].TargetNode;
+        }
+        return typeNode;
+    }
+
+    // The using alias that a simple type name binds to, or -1. Namespaces are tried
+    // from the inner one out, a file alias before a global one.
+    private static int FindTypeAlias(int name, in TypeRefContext context, in AstArena ast, in Interner names, out int hiding)
+    {
+        hiding = -1;
+        ReadOnlySpan<byte> current = context.CurrentNsId >= 0 ? names.Text(context.CurrentNsId) : default;
         int prefixLength = current.Length;
         while (true)
         {
-            int alias = FindAttributeAliasAtScope(names.Text(tn.A), current.Slice(0, prefixLength), trc.UsingExtraStart, trc.UsingCount, in ast, in names);
-            if (alias >= 0) return IsLifetimeNullDefaultType(ast.Usings[alias].TargetNode, in ast, in names, depth + 1);
+            int alias = FindAttributeAliasAtScope(names.Text(name), current.Slice(0, prefixLength), context.UsingExtraStart, context.UsingCount, in ast, in names);
+            if (alias >= 0)
+            {
+                hiding = FindHidingType(name, in context, prefixLength, in ast, in names);
+                return hiding < 0 ? alias : -1;
+            }
             if (prefixLength == 0) break;
             prefixLength -= 1;
             while (prefixLength > 0 && current[prefixLength] != (byte)'.') prefixLength -= 1;
         }
-        return false;
+        return -1;
+    }
+
+    // A nested type of an enclosing type, or a type of a namespace at least as near
+    // as the alias (given by the length of its name), hides the alias.
+    private static int FindHidingType(int name, in TypeRefContext context, int aliasScopeLength, in AstArena ast, in Interner names)
+    {
+        for (int owner = context.EnclosingOwnerDeclId; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
+        {
+            for (int i = 0; i < ast.Types.Count; i++)
+            {
+                TypeDecl nested = ast.Types[i];
+                if (nested.OwnerDeclId == owner && nested.NameId == name && nested.TypeParamCount == 0) return i;
+            }
+        }
+        ReadOnlySpan<byte> current = context.CurrentNsId >= 0 ? names.Text(context.CurrentNsId) : default;
+        int prefixLength = current.Length;
+        while (true)
+        {
+            for (int i = 0; i < ast.Types.Count; i++)
+            {
+                TypeDecl type = ast.Types[i];
+                if (type.OwnerDeclId < 0 && type.NameId == name && type.TypeParamCount == 0 &&
+                    AttributeScopeEquals(type.NsId, current.Slice(0, prefixLength), in names)) return i;
+            }
+            if (prefixLength == aliasScopeLength) break;
+            prefixLength -= 1;
+            while (prefixLength > 0 && current[prefixLength] != (byte)'.') prefixLength -= 1;
+        }
+        return -1;
     }
 
     private static int ParseAttributeName(ref ParserCtx ctx, in TokenArena ta, ref Interner names,
@@ -1470,24 +1529,26 @@ public static class Parser
     private static int ResolveFrameworkAttributeName(ReadOnlySpan<byte> written, int flags, in TypeRefContext context,
         bool allowSuffix, in AstArena ast, in Interner names, ref StringBuf resolved)
     {
-        int kind = ResolveAttributePath(written, flags, in context, 0, in ast, in names, ref resolved);
+        int kind = ResolveAttributePath(written, flags, in context, in ast, in names, ref resolved);
         if (kind == 3) return FrameworkAttributeIdentity(resolved.AsUtf8());
         if (!allowSuffix) return 0;
         var suffixed = new StringBuf();
         suffixed.Append(written);
         suffixed.Append("Attribute"u8);
         resolved.Clear();
-        return ResolveAttributePath(suffixed.AsUtf8(), flags, in context, 0, in ast, in names, ref resolved) == 3
+        return ResolveAttributePath(suffixed.AsUtf8(), flags, in context, in ast, in names, ref resolved) == 3
             ? FrameworkAttributeIdentity(resolved.AsUtf8()) : 0;
     }
 
     // 0=unresolved, 1=namespace, 2=source type, 3=supported framework attribute.
     // Resolve the first segment at one lexical tier, then stay in that binding:
     // a nearer namespace/type must not fall through to an outer System name.
-    private static int ResolveAttributePath(ReadOnlySpan<byte> path, int flags, in TypeRefContext context, int depth,
+    // Alias targets and imported namespaces are resolved in their own using slice,
+    // which holds only earlier directives, so the recursion ends.
+    private static int ResolveAttributePath(ReadOnlySpan<byte> path, int flags, in TypeRefContext context,
         in AstArena ast, in Interner names, ref StringBuf resolved)
     {
-        if (depth >= 64 || path.Length == 0) return 0;
+        if (path.Length == 0) return 0;
         int dot = path.IndexOf((byte)'.');
         ReadOnlySpan<byte> first = dot < 0 ? path : path.Slice(0, dot);
         ReadOnlySpan<byte> rest = dot < 0 ? default : path.Slice(dot + 1);
@@ -1533,7 +1594,7 @@ public static class Parser
                 var targetPath = new StringBuf();
                 int targetFlags = AppendAttributeTypePath(in target, in targetContext, in names, ref targetPath);
                 var aliasPath = new StringBuf();
-                int kind = ResolveAttributePath(targetPath.AsUtf8(), targetFlags, in targetContext, depth + 1, in ast, in names, ref aliasPath);
+                int kind = ResolveAttributePath(targetPath.AsUtf8(), targetFlags, in targetContext, in ast, in names, ref aliasPath);
                 if (kind == 0) return 0;
                 return FinishAttributePath(aliasPath.AsUtf8(), kind, rest, in ast, in names, ref resolved);
             }
@@ -1551,7 +1612,7 @@ public static class Parser
                     var targetPath = new StringBuf();
                     int targetFlags = AppendAttributeTypePath(in target, in targetContext, in names, ref targetPath);
                     var namespacePath = new StringBuf();
-                    if (ResolveAttributePath(targetPath.AsUtf8(), targetFlags, in targetContext, depth + 1, in ast, in names, ref namespacePath) != 1) continue;
+                    if (ResolveAttributePath(targetPath.AsUtf8(), targetFlags, in targetContext, in ast, in names, ref namespacePath) != 1) continue;
                     namespacePath.AppendAscii((byte)'.');
                     namespacePath.Append(first);
                     int kind = AttributeAbsolutePathKind(namespacePath.AsUtf8(), in ast, in names);
