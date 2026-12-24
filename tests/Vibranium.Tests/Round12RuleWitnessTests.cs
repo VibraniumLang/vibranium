@@ -114,6 +114,7 @@ internal static class Round12RuleWitness
             Assert.True(csharp.Length == 0, (requireNoWarnings ? "a witness must compile without C# warnings:\n" : "a witness must be C#-valid:\n") + string.Join("\n", csharp.Select(d => d.ToString())));
             var stage0 = VibraniumFrontend.CompileAndCheck(compilation);
             var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
+            Round11AuditAssertions.AssertNoAnalyzerCrash(analyzer);
             var args = new List<string> { Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src };
             if (!includeStd) args.Add("--no-std");
             var self = Run(Round11AuditAssertions.DotnetExe, null, args.ToArray());
@@ -188,7 +189,7 @@ internal static class Round12RuleWitness
             var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round12WitnessCSharp", includeStd: true);
             var all = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAllDiagnosticsAsync();
             Assert.Contains(all, d => d.Id == csId && d.Severity == DiagnosticSeverity.Error);
-            Assert.DoesNotContain(all, d => d.Id == "AD0001");
+            Round11AuditAssertions.AssertNoAnalyzerCrash(all);
             var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation);
             Assert.False(stage0.Success);
             Assert.Contains(stage0.Errors, e => e.Contains(csId, StringComparison.Ordinal)

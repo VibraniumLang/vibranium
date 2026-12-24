@@ -7,4 +7,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Vibranium.Compiler.Core\Vibranium.Compiler.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vibranium.Tests" />
+  </ItemGroup>
 </Project>

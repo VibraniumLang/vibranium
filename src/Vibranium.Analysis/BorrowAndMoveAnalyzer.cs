@@ -41,6 +41,33 @@ public static class BorrowAndMoveAnalyzer
         return engine.Run();
     }
 
+    // next[i] is the local that compiler ref temp i was bound through, or -1; only that missing edge marks a root.
+    // An acyclic walk visits each local at most once, so running out of locals means a cycle.
+    internal static int ResolveCompilerRefRoot(int[] next, int start)
+    {
+        int current = start;
+        for (int visited = 0; visited < next.Length && current >= 0 && current < next.Length; visited++)
+        {
+            if (next[current] == -1)
+            {
+                return current;
+            }
+            current = next[current];
+        }
+        throw new InvalidOperationException("Invalid compiler-ref chain.");
+    }
+
+    // Binds temp to the root behind target. The walk and the self-link test both precede the write.
+    internal static void StoreCompilerRefRoot(int[] next, int temp, int target)
+    {
+        int root = ResolveCompilerRefRoot(next, target);
+        if (root == temp)
+        {
+            throw new InvalidOperationException("Invalid compiler-ref chain.");
+        }
+        next[temp] = root;
+    }
+
     internal static List<VibraniumDiagnostic> DeduplicateAndSort(IEnumerable<VibraniumDiagnostic> items)
     {
         var seen = new HashSet<(string Id, string FilePath, int Start, int Length)>();
@@ -1509,16 +1536,9 @@ public static class BorrowAndMoveAnalyzer
                 case MirStatement.BindRef br:
                     if (IsSwitchMatchBorrow(br.RefLocalId) || IsCallHold(br.RefLocalId)) break;
                     if (br.RefLocalId >= 0 && br.RefLocalId < _localCount &&
-                        _fn.Locals[br.RefLocalId].IsCompilerTemp &&
-                        br.Target.LocalId >= 0 && br.Target.LocalId < _localCount)
+                        _fn.Locals[br.RefLocalId].IsCompilerTemp)
                     {
-                        int rootId = br.Target.LocalId;
-                        int hops = 0;
-                        while (rootId >= 0 && rootId < _localCount && _compilerRefRootLocal[rootId] >= 0 && hops++ < 32)
-                        {
-                            rootId = _compilerRefRootLocal[rootId];
-                        }
-                        _compilerRefRootLocal[br.RefLocalId] = rootId;
+                        StoreCompilerRefRoot(_compilerRefRootLocal, br.RefLocalId, br.Target.LocalId);
                     }
                     EvaluatePlaceBorrowed(br.Target, isOut: br.IsOut || _initializationSnapshots.ContainsKey(br.RefLocalId), state, br.Span, emitDiagnostics);
                     SetLocalInitialized(br.RefLocalId, state, br.Span, emitDiagnostics);
@@ -2062,9 +2082,9 @@ public static class BorrowAndMoveAnalyzer
             }
 
             int checkLocalId = target.LocalId;
-            if (_fn.Locals[checkLocalId].IsCompilerTemp && _compilerRefRootLocal[checkLocalId] >= 0)
+            if (_fn.Locals[checkLocalId].IsCompilerTemp)
             {
-                checkLocalId = _compilerRefRootLocal[checkLocalId];
+                checkLocalId = ResolveCompilerRefRoot(_compilerRefRootLocal, checkLocalId);
             }
             var local = _fn.Locals[checkLocalId];
             var cur = state.Init[checkLocalId];

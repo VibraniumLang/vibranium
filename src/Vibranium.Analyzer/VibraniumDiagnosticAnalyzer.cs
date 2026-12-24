@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Threading;
 using Vibranium.Compiler.Core;
 using Vibranium.Frontend.Roslyn;
 using Microsoft.CodeAnalysis;
@@ -13,6 +14,9 @@ namespace Vibranium.Analyzer;
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class VibraniumDiagnosticAnalyzer : DiagnosticAnalyzer
 {
+    // The test tools in eng/ match this to tell a crashed checker from a rejection.
+    public const string InternalErrorPrefix = "Internal compiler error in the Vibranium analyzer:";
+
     public static readonly DiagnosticDescriptor UnsupportedRule = CreateRule(
         VibraniumDiagnosticIds.Unsupported,
         "Unsupported C# construct in Vibranium",
@@ -117,48 +121,74 @@ public sealed class VibraniumDiagnosticAnalyzer : DiagnosticAnalyzer
 
         context.CancellationToken.ThrowIfCancellationRequested();
 
-        VibraniumCheckResult result;
-        if (VibraniumFrontend.HasRegisteredTrustedTrees(csharpCompilation))
-        {
-            result = VibraniumFrontend.CompileAndCheck(csharpCompilation);
-        }
-        else
-        {
-            var trustedManagedAdapterTrees = new HashSet<SyntaxTree>();
-            var trustedSysCatalogTrees = new HashSet<SyntaxTree>();
-            if (string.Equals(csharpCompilation.AssemblyName, "Vibranium.Std", StringComparison.Ordinal))
-            {
-                foreach (var tree in csharpCompilation.SyntaxTrees)
-                {
-                    if (VibraniumFrontend.IsOfficialStdSysManagedTreeStructure(tree))
-                    {
-                        trustedManagedAdapterTrees.Add(tree);
-                    }
-                    else if (VibraniumFrontend.IsOfficialStdSysCatalogTreeStructure(tree))
-                    {
-                        trustedSysCatalogTrees.Add(tree);
-                    }
-                }
-            }
-            result = VibraniumFrontend.CompileAndCheck(
-                csharpCompilation,
-                trustedManagedAdapterTrees,
-                trustedSysCatalogTrees,
-                officialStdTrees: null);
-        }
-
-        foreach (var diag in result.Diagnostics)
+        foreach (var diagnostic in Analyze(csharpCompilation, Check, context.CancellationToken))
         {
             context.CancellationToken.ThrowIfCancellationRequested();
+            context.ReportDiagnostic(diagnostic);
+        }
+    }
 
-            if (!RulesById.TryGetValue(diag.Id, out var descriptor))
+    // A crashed checker must not leave a program accepted: the host only warns (AD0001) about an analyzer that
+    // throws. The whole list is built before anything is reported, so a failure replaces any partial result.
+    internal static ImmutableArray<Diagnostic> Analyze(
+        CSharpCompilation compilation,
+        Func<CSharpCompilation, VibraniumCheckResult> check,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var diagnostics = ImmutableArray.CreateBuilder<Diagnostic>();
+            foreach (var diag in check(compilation).Diagnostics)
             {
-                descriptor = UnsupportedRule;
+                if (!RulesById.TryGetValue(diag.Id, out var descriptor))
+                {
+                    descriptor = UnsupportedRule;
+                }
+
+                var location = ResolveLocation(compilation, diag.Span);
+                diagnostics.Add(Diagnostic.Create(descriptor, location, diag.Message));
             }
 
-            var location = ResolveLocation(csharpCompilation, diag.Span);
-            context.ReportDiagnostic(Diagnostic.Create(descriptor, location, diag.Message));
+            return diagnostics.ToImmutable();
         }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            return ImmutableArray.Create(Diagnostic.Create(
+                UnsupportedRule,
+                Location.None,
+                $"{InternalErrorPrefix} {ex.GetType().Name}; please report it."));
+        }
+    }
+
+    private static VibraniumCheckResult Check(CSharpCompilation compilation)
+    {
+        if (VibraniumFrontend.HasRegisteredTrustedTrees(compilation))
+        {
+            return VibraniumFrontend.CompileAndCheck(compilation);
+        }
+
+        var trustedManagedAdapterTrees = new HashSet<SyntaxTree>();
+        var trustedSysCatalogTrees = new HashSet<SyntaxTree>();
+        if (string.Equals(compilation.AssemblyName, "Vibranium.Std", StringComparison.Ordinal))
+        {
+            foreach (var tree in compilation.SyntaxTrees)
+            {
+                if (VibraniumFrontend.IsOfficialStdSysManagedTreeStructure(tree))
+                {
+                    trustedManagedAdapterTrees.Add(tree);
+                }
+                else if (VibraniumFrontend.IsOfficialStdSysCatalogTreeStructure(tree))
+                {
+                    trustedSysCatalogTrees.Add(tree);
+                }
+            }
+        }
+
+        return VibraniumFrontend.CompileAndCheck(
+            compilation,
+            trustedManagedAdapterTrees,
+            trustedSysCatalogTrees,
+            officialStdTrees: null);
     }
 
     private static Location ResolveLocation(CSharpCompilation compilation, VibraniumSpan span)

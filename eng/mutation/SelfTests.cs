@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using Microsoft.CodeAnalysis;
+using Vibranium.Analyzer;
 
 namespace Vibranium.Mutation;
 
@@ -23,6 +25,10 @@ internal static class SelfTests
         Check(valid.Errors.Length == 0, "app implicit usings and bootstrap compile");
         var validAnalyzer = Oracles.Analyzer(valid);
         Check(validAnalyzer.Status == "accept" && validAnalyzer.Ids.Length == 0, "in-process Analyzer accepts a valid app (trusted bootstrap source)");
+        Diagnostic Vib000(string message) => Diagnostic.Create(VibraniumDiagnosticAnalyzer.UnsupportedRule, Location.None, message);
+        Check(Oracles.InternalError([Vib000(VibraniumDiagnosticAnalyzer.InternalErrorPrefix + " X; please report it.")]) is not null,
+            "Analyzer internal error is a crash");
+        Check(Oracles.InternalError([Vib000("rejected")]) is null, "ordinary Analyzer VIB000 is not a crash");
         var charError = oracles.Sdk("char c = 65; WriteLine((int)c); return 0;");
         Check(charError.Errors.Any(e => e.Id == "CS0266" && !e.WarningAsError && e.Promotion == "error"), "implicit int-to-char error");
         var warning = oracles.Sdk("int unused = 1; return 0;");

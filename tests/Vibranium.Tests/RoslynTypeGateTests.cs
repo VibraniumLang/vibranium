@@ -197,7 +197,7 @@ public sealed class RoslynTypeGateTests
     public async Task InvalidCSharpAttributeApplicationDoesNotCrashAnalyzer(string declaration)
     {
         var (_, analyzer) = await CompileAsync("WriteLine(5); struct K { int x; " + declaration + " }", validCSharp: false);
-        Assert.DoesNotContain(analyzer, d => d.Id == "AD0001");
+        Round11AuditAssertions.AssertNoAnalyzerCrash(analyzer);
     }
 
     public static TheoryData<string, string, string?> LifetimeArgumentCases()
@@ -769,7 +769,7 @@ public sealed class RoslynTypeGateTests
             var errors = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
             var analyzer = await compilation.WithAnalyzers(
                 ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
-            Assert.DoesNotContain(analyzer, d => d.Id == "AD0001");
+            Round11AuditAssertions.AssertNoAnalyzerCrash(analyzer);
             if (!validCSharp)
             {
                 Assert.NotEmpty(errors);

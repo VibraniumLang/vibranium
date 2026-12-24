@@ -13,6 +13,9 @@
     <ProjectReference Include="..\Vibranium.Analysis\Vibranium.Analysis.csproj" PrivateAssets="all" />
     <ProjectReference Include="..\Vibranium.Frontend.Roslyn\Vibranium.Frontend.Roslyn.csproj" PrivateAssets="all" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vibranium.Tests" />
+  </ItemGroup>
   <Target Name="AddProjectReferenceDllsToAnalyzer" BeforeTargets="GetTargetPath" DependsOnTargets="ResolveProjectReferences">
     <ItemGroup>
       <TargetPathWithTargetPlatformMoniker Include="@(_ResolvedProjectReferencePaths)" IncludeRuntimeDependency="false" />
