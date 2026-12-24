@@ -450,25 +450,37 @@ public sealed class Round12LimitBoundsTests
         }
     }
 
-    // A birthday search over the emitter's 32-bit FNV-1a: about 20 of the 300,000 x 300,000 pairs collide.
+    // A birthday search over the emitter's 32-bit FNV-1a: about 58 of the 500,000 x 500,000 pairs collide. The names vary in
+    // every letter, because FNV spreads too little for names that differ in a few digits.
     private static (string First, string Second) CollidingNames(string firstKey, string secondKey)
     {
         var (head, tail) = Around(firstKey, "Q0000000");
         uint state = Fnv(2166136261u, head);
         var seen = new Dictionary<uint, string>();
-        for (int i = 0; i < 300_000; i++)
+        for (int i = 0; i < 500_000; i++)
         {
-            string name = $"Q{i:x7}";
+            string name = Name('Q', i);
             seen[Fnv(Fnv(state, name), tail)] = name;
         }
         (head, tail) = Around(secondKey, "R0000000");
         state = Fnv(2166136261u, head);
-        for (int i = 0; i < 300_000; i++)
+        for (int i = 0; i < 500_000; i++)
         {
-            string name = $"R{i:x7}";
+            string name = Name('R', i);
             if (seen.TryGetValue(Fnv(Fnv(state, name), tail), out string? first)) return (first, name);
         }
         throw new InvalidOperationException("No colliding names.");
+    }
+
+    // The i-th of 26^7 names in a fixed scattered order: 5,000,000,029 shares no factor with 26, so no name repeats.
+    private static string Name(char first, int i)
+    {
+        long rest = (long)((UInt128)5_000_000_029 * (uint)(i + 1) % 8_031_810_176);
+        return string.Create(8, (first, rest), static (chars, state) =>
+        {
+            chars[0] = state.first;
+            for (int at = 1; at < chars.Length; at++, state.rest /= 26) chars[at] = (char)('A' + state.rest % 26);
+        });
     }
 
     private static (string Head, string Tail) Around(string key, string name)
