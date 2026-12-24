@@ -256,11 +256,9 @@ if (mode == 1)
     return 0;
 }
 
-// Mode 2 (`build`) or Mode 3 (`run`): compile `.ll` -> native ELF binary via `clang-18`
+// Mode 2 (`build`) or Mode 3 (`run`): compile `.ll` -> native ELF binary via `clang-18`.
+// Nothing public appears before clang succeeds: the IR and the binary are made in a private directory.
 var binPathBuf = new StringBuf(128);
-var llPathBuf = new StringBuf(128);
-bool deleteLlAfter = false;
-bool deleteBinAfter = false;
 
 if (mode == 2)
 {
@@ -273,34 +271,23 @@ if (mode == 2)
         DeriveDefaultExePath(cliPool.Get(inputs[0]), ref binPathBuf);
     }
 
-    if (hasEmitLlPath)
-    {
-        llPathBuf.Append(cliPool.Get(emitLlPath));
-    }
-    else
-    {
-        llPathBuf.Append(binPathBuf.AsUtf8());
-        llPathBuf.Append(".tmp.ll"u8);
-        deleteLlAfter = true;
-    }
+    if (!IsReplaceable(binPathBuf.AsUtf8())) return 1;
 }
 else
 {
-    // `vib run`: allocate collision-free paths in `/tmp` (starts with `/`, required by `Command`)
-    long argHash = ComputeArgsHash(in cliArgs);
-    binPathBuf.Append("/tmp/vib_run_"u8);
-    binPathBuf.AppendHex(argHash, 16);
-    llPathBuf.Append(binPathBuf.AsUtf8());
-    llPathBuf.Append(".ll"u8);
-    deleteLlAfter = true;
-    deleteBinAfter = true;
+    // `vib run`: the binary stays in its private directory under `/tmp` (starts with `/`, required by `Command`)
+    binPathBuf.Append("/tmp/vib_run"u8);
 }
 
-if (Fs.WriteAllBytes(llPathBuf.AsUtf8(), irBytes).IsErr(out _, out var writeLlErr))
-{
-    ReportIoError("failed to write temporary LLVM IR"u8, writeLlErr.Error);
-    return 1;
-}
+var stageDir = new StringBuf(128);
+if (!ReserveStageDirectory(binPathBuf.AsUtf8(), ref stageDir)) return 1;
+
+var llPathBuf = new StringBuf(128);
+llPathBuf.Append(stageDir.AsUtf8());
+llPathBuf.Append("/out.ll"u8);
+var stagedBinBuf = new StringBuf(128);
+stagedBinBuf.Append(stageDir.AsUtf8());
+stagedBinBuf.Append("/out.bin"u8);
 
 var resolvedCc = new StringBuf(64);
 ResolveCcExecutable(cliPool.Get(ccPath), ref resolvedCc);
@@ -315,53 +302,170 @@ if (asan)
 }
 clangCmd.Arg(llPathBuf.AsUtf8());
 clangCmd.Arg("-o"u8);
-clangCmd.Arg(binPathBuf.AsUtf8());
+clangCmd.Arg(stagedBinBuf.AsUtf8());
 
-var clangRes = Process.Run(in clangCmd);
-if (deleteLlAfter)
+// Every path from here on reaches the removal of the private directory.
+int status = LinkStaged(llPathBuf.AsUtf8(), irBytes, in clangCmd, stagedBinBuf.AsUtf8());
+
+if (status == 0 && mode == 2)
 {
-    RemoveFileQuiet(llPathBuf.AsUtf8());
+    // Publish the requested IR first and the binary last, so that a failed step never leaves a new binary.
+    if (hasEmitLlPath)
+    {
+        if (Fs.WriteAllBytes(cliPool.Get(emitLlPath), irBytes).IsErr(out _, out var emitErr))
+        {
+            ReportIoError("failed to write LLVM IR output"u8, emitErr.Error);
+            status = 1;
+        }
+    }
+    if (status == 0 && !MoveFile(stagedBinBuf.AsUtf8(), binPathBuf.AsUtf8()))
+    {
+        Stdio.WriteErr("vib: failed to move the binary to its output path\n"u8);
+        status = 1;
+    }
+}
+else if (status == 0)
+{
+    // Execute built binary for `vib run`
+    var runCmd = new Command(stagedBinBuf.AsUtf8());
+    for (int a = 0; a < runAppArgs.Count; a++)
+    {
+        runCmd.Arg(cliPool.Get(runAppArgs[a]));
+    }
+
+    var runRes = Process.Run(in runCmd);
+    if (runRes.IsErr(out int appExitCode, out var runErr))
+    {
+        ReportIoError("failed to execute compiled program"u8, runErr.Error);
+        status = 1;
+    }
+    else
+    {
+        status = appExitCode;
+    }
 }
 
-if (clangRes.IsErr(out int clangRc, out var spawnErr))
+RemoveStageDirectory(stageDir.AsUtf8());
+return status;
+
+// Reserves `<binary>.vib-<nonce>/`, a new owner-only directory on the binary's filesystem.
+static bool ReserveStageDirectory(ReadOnlySpan<byte> binPath, ref StringBuf stageDir)
 {
-    ReportIoError("failed to invoke clang-18"u8, spawnErr.Error);
-    if (deleteBinAfter) RemoveFileQuiet(binPathBuf.AsUtf8());
-    return 1;
-}
-if (clangRc != 0)
-{
-    Stdio.WriteErr("vib: clang-18 exited with code "u8);
-    var rcBuf = new StringBuf(16);
-    rcBuf.AppendInt(clangRc);
-    rcBuf.AppendLine();
-    Stdio.WriteErr(rcBuf.AsUtf8());
-    if (deleteBinAfter) RemoveFileQuiet(binPathBuf.AsUtf8());
-    return clangRc;
+    // Normalized as `Fs` will normalize the path of the IR written inside it.
+    if (!PathText.Normalize(binPath, ref stageDir))
+    {
+        Stdio.WriteErr("vib: invalid output path\n"u8);
+        return false;
+    }
+
+    var nonce = new Vec<byte>();
+    nonce.Resize(16, 0);
+    if (File.OpenRead("/dev/urandom"u8).IsErr(out var opened, out var openErr))
+    {
+        ReportIoError("failed to open /dev/urandom"u8, openErr.Error);
+        return false;
+    }
+    using var random = opened;
+    if (random.Read(nonce.AsSpan()).IsErr(out int got, out _) || got != 16)
+    {
+        Stdio.WriteErr("vib: failed to read /dev/urandom\n"u8);
+        return false;
+    }
+    stageDir.Append(".vib-"u8);
+    for (int k = 0; k < nonce.Count; k++)
+    {
+        stageDir.AppendHex((long)nonce[k], 2);
+    }
+
+    // Without `-p`, an existing name fails, and a failed reservation is never removed.
+    var mkdir = new Command("/bin/mkdir"u8);
+    mkdir.Arg("-m"u8);
+    mkdir.Arg("700"u8);
+    mkdir.Arg("--"u8);
+    mkdir.Arg(stageDir.AsUtf8());
+    if (Succeeds(in mkdir)) return true;
+    Stdio.WriteErr("vib: failed to create a private build directory\n"u8);
+    return false;
 }
 
-if (mode == 2)
+// Writes the IR into the private directory and links it there: 0 with a nonempty binary, else clang's status or 1.
+static int LinkStaged(ReadOnlySpan<byte> llPath, ReadOnlySpan<byte> irBytes, in Command clangCmd, ReadOnlySpan<byte> stagedBin)
 {
+    if (Fs.WriteAllBytes(llPath, irBytes).IsErr(out _, out var writeLlErr))
+    {
+        ReportIoError("failed to write temporary LLVM IR"u8, writeLlErr.Error);
+        return 1;
+    }
+
+    var clangRes = Process.Run(in clangCmd);
+    if (clangRes.IsErr(out int clangRc, out var spawnErr))
+    {
+        ReportIoError("failed to invoke clang-18"u8, spawnErr.Error);
+        return 1;
+    }
+    if (clangRc != 0)
+    {
+        Stdio.WriteErr("vib: clang-18 exited with code "u8);
+        var rcBuf = new StringBuf(16);
+        rcBuf.AppendInt(clangRc);
+        rcBuf.AppendLine();
+        Stdio.WriteErr(rcBuf.AsUtf8());
+        return clangRc;
+    }
+    if (!TestPath("-s"u8, stagedBin))
+    {
+        Stdio.WriteErr("vib: clang-18 exited with code 0 but wrote no binary\n"u8);
+        return 1;
+    }
     return 0;
 }
 
-// Execute built binary for `vib run`
-var runCmd = new Command(binPathBuf.AsUtf8());
-for (int a = 0; a < runAppArgs.Count; a++)
+// Publishing renames over the binary, so a binary path that exists must be a regular file or a link to one,
+// never a node such as /dev/null. The IR is written in place, so its path is not restricted.
+static bool IsReplaceable(ReadOnlySpan<byte> path)
 {
-    runCmd.Arg(cliPool.Get(runAppArgs[a]));
+    if (TestPath("-f"u8, path)) return true;
+    if (!TestPath("-e"u8, path) && !TestPath("-L"u8, path)) return true;
+    Stdio.WriteErr("vib: output path '"u8);
+    Stdio.WriteErr(path);
+    Stdio.WriteErr("' exists and is not a regular file\n"u8);
+    return false;
 }
 
-var runRes = Process.Run(in runCmd);
-RemoveFileQuiet(binPathBuf.AsUtf8());
-
-if (runRes.IsErr(out int appExitCode, out var runErr))
+static bool TestPath(ReadOnlySpan<byte> op, ReadOnlySpan<byte> path)
 {
-    ReportIoError("failed to execute compiled program"u8, runErr.Error);
-    return 1;
+    var test = new Command("/usr/bin/test"u8);
+    test.Arg(op);
+    test.Arg(path);
+    return Succeeds(in test);
 }
 
-return appExitCode;
+// A rename within one filesystem: the output is the old file or the whole new binary, never a part.
+static bool MoveFile(ReadOnlySpan<byte> source, ReadOnlySpan<byte> target)
+{
+    var mv = new Command("/bin/mv"u8);
+    mv.Arg("-fT"u8);
+    mv.Arg("--"u8);
+    mv.Arg(source);
+    mv.Arg(target);
+    return Succeeds(in mv);
+}
+
+static void RemoveStageDirectory(ReadOnlySpan<byte> stageDir)
+{
+    var rm = new Command("/bin/rm"u8);
+    rm.Arg("-rf"u8);
+    rm.Arg("--"u8);
+    rm.Arg(stageDir);
+    _ = Succeeds(in rm);
+}
+
+static bool Succeeds(in Command tool)
+{
+    var result = Process.Run(in tool);
+    if (result.IsErr(out int code, out _)) return false;
+    return code == 0;
+}
 
 static void ResolveCcExecutable(ReadOnlySpan<byte> rawCc, ref StringBuf outPath)
 {
@@ -382,14 +486,6 @@ static void ResolveCcExecutable(ReadOnlySpan<byte> rawCc, ref StringBuf outPath)
     }
     outPath.Append("/usr/bin/"u8);
     outPath.Append(rawCc);
-}
-
-static void RemoveFileQuiet(ReadOnlySpan<byte> path)
-{
-    var rm = new Command("/bin/rm"u8);
-    rm.Arg("-f"u8);
-    rm.Arg(path);
-    _ = Process.Run(in rm);
 }
 
 static void DeriveDefaultExePath(ReadOnlySpan<byte> firstInput, ref StringBuf outBin)
@@ -426,17 +522,6 @@ static void DeriveDefaultExePath(ReadOnlySpan<byte> firstInput, ref StringBuf ou
     {
         outBin.Append(baseName);
     }
-}
-
-static long ComputeArgsHash(in ArgList cliArgs)
-{
-    var all = new StringBuf(128);
-    for (int k = 0; k < cliArgs.Count; k++)
-    {
-        all.Append(cliArgs.Get(k));
-        all.AppendAscii((byte)'|');
-    }
-    return Bytes.Hash(all.AsUtf8());
 }
 
 static void ApplyAsanAttributes(ReadOnlySpan<byte> src, ref StringBuf dst)
