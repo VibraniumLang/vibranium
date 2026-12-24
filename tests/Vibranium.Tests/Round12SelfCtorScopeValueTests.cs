@@ -55,6 +55,29 @@ public sealed class Round12SelfCtorScopeValueTests
             public struct Point { public const int Zero = 0; public int X; public Point(int x) { X = x; } }
             public class C { public Point Point => new Point(5); public int R() => Point.X + Point.Zero; }
             """, "5\n"];
+        yield return ["primary-parameter-behind-a-property-named-like-its-type", """
+            var s = new Shape(new Point(3));
+            WriteLine(s.Left());
+            public readonly struct Point(int x) { public readonly int X = x; }
+            public class Shape(Point Point)
+            {
+                readonly Point at = Point;
+                public Point Point => at;
+                public int Left() => Point.X;
+            }
+            """, "3\n"];
+        yield return ["primary-parameter-behind-a-property-named-like-unrelated-type", """
+            var c = new C(new Foo(3));
+            WriteLine(c.R());
+            public static class Box { public const int N = 9; }
+            public readonly struct Foo(int n) { public readonly int N = n; }
+            public class C(Foo Box)
+            {
+                readonly Foo kept = Box;
+                public Foo Box => kept;
+                public int R() => Box.N;
+            }
+            """, "3\n"];
         yield return ["nearer-static-property-import-over-outer-const", """
             using static Lib.Far;
             WriteLine(App.T.F());
