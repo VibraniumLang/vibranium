@@ -21,7 +21,7 @@ internal static class Features
     private static Feature S(string tag, string area, string desc, string spec, string anchor) => new(tag, "supported", area, desc, spec, [], anchor);
     private static Feature N(string tag, string area, string desc, string spec, string anchor) => new(tag, "near-miss", area, desc, spec, [], anchor);
     private static Feature B(string tag, string area, string desc, string spec, params string[] expected) => new(tag, "banned", area, desc, spec, expected, "Banned");
-    private static Feature C(string tag, string area, string desc, string anchor) => new(tag, "cut", area, desc, "user-approved v0.2 cut (not yet in SPEC)", ["VIB000"], anchor);
+    private static Feature C(string tag, string area, string desc, string anchor) => new(tag, "cut", area, desc, "§1 closed subset", ["VIB000"], anchor);
 
     // extended profile (--profile extended): supported rows (X) and C#-valid, Vibranium-invalid rows (V, expected ID in the text)
     private static Feature X(string tag, string area, string desc, string spec, string anchor) => new(tag, "supported", area, desc, spec, [], anchor + " (extended)");
@@ -35,7 +35,7 @@ internal static class Features
     /// <summary>Soundness-profile scenario coordinate: no expectation (any accepted program must run sanitizer-clean).</summary>
     private static Feature SN(string tag, string desc) => new(tag, "scenario", "soundness", desc, "§3 ownership and borrows (expectation-free)", [], "Snd* (soundness)");
     private static Feature R12(string tag, string desc) => new(tag, "cut", "cut", desc, "user-approved v0.2 cut (2026-11-17)", ["VIB000"], MatrixOnly + "; tagged by the C10–C21 scan");
-    private static Feature CA(string tag, string desc, string anchor) => new(tag, "cut", "cut", desc, "decided v0.2 cut (SPEC/cut list pending)", ["VIB000"], anchor + " (activation)");
+    private static Feature CA(string tag, string desc, string anchor) => new(tag, "cut", "cut", desc, "§1 closed subset", ["VIB000"], anchor + " (activation)");
 
     /// <summary>Anchor text of rows that only the matrix probes cover (the generator has no production for them).</summary>
     public const string MatrixOnly = "matrix probes only";
@@ -204,7 +204,7 @@ internal static class Features
         X("span.from-vec", "span", "`Span<int>` borrowed from a `Vec<int>` (`AsSpan()`, `Slice`, `v[..]`)", "§3.5 Vec table", "SpanSlice"),
         X("span.vec-range", "span", "`v[a..b]` on a `Vec<T>` (implicit Range pattern over `Count` + `Slice`)", "§3.5 Vec table", "SpanSlice"),
         X("span.vec-slice-call", "span", "`v.AsSpan()` / `v.Slice(start, length)`", "§3.5 Vec table", "SpanSlice"),
-        X("span.vec-after-borrow", "span", "the owning `Vec` read after its span borrow ended (NLL)", "§3.2, §3.4", "SpanSlice"),
+        X("span.vec-after-borrow", "span", "the owning `Vec` read after its span borrow ended (NLL)", "§3.2", "SpanSlice"),
         X("span.range", "span", "`s[a..b]`, `s[a..]` slicing", "§3.5 Span table", "SpanSlice"),
         X("span.range-from-end", "span", "`s[..^k]`, `s[a..^k]` ranges from the end", "§3.5 Span table", "SpanSlice"),
         X("span.index-from-end", "span", "`s[^k]` and `r[^1]` reads", "§3.2(2)", "SpanSlice"),
@@ -246,7 +246,7 @@ internal static class Features
         V("optmut.nm-alias", "option slots", "`o` read while an `OptionMut` of it is live", "§3.2", "VIB003", "OptionSlot"),
         V("optref.nm-write", "option slots", "field write through an `AsRef()` (shared) binding", "§3.1 shared pattern binding", "VIB004", "OptionSlot"),
         V("optslot.nm-place-write", "option slots", "field write through a plain `o is Some<Cell>(var c)` place binding (shared unless `.AsMut()`)", "§3.1", "VIB004", "OptionSlot"),
-        V("optmut.nm-move", "option slots", "an `AsMut()` binding passed by value (move out of a borrow)", "§3", "a rejection (ID not fixed by SPEC)", "OptionSlot"),
+        V("optmut.nm-move", "option slots", "an `AsMut()` binding passed by value (move out of a borrow)", "§3.4", "VIB005", "OptionSlot"),
         V("optmut.nm-overlap", "option slots", "`Two(o.AsMut(), o.AsMut())`", "§3.3", "VIB002", "OptionSlot"),
         // extended profile: [Mut] receivers
         X("mut.local", "[Mut] receivers", "class with `[Mut]` methods held in a local", "§3.1 receiver conventions", "MutReceiver"),
@@ -264,10 +264,10 @@ internal static class Features
         X("mut.nested-field", "[Mut] receivers", "`[Mut]` method forwarding to a `[Mut]` method of a class field", "§3.1", "MutReceiver"),
         V("mut.nm-from-shared", "[Mut] receivers", "unmarked method calling a `[Mut]` method on `this`", "§3.1 `[Mut]` body verification", "VIB004", "MutReceiver"),
         V("mut.nm-in-param", "[Mut] receivers", "`[Mut]` call through an `in` parameter", "§3.1", "VIB004", "MutReceiver"),
-        V("mut.nm-two-phase", "[Mut] receivers", "`a.Add(a.Drain())`: exclusive argument under a reserved exclusive receiver", "§3.2 two-phase", "VIB002 or VIB003", "MutReceiver"),
+        V("mut.nm-two-phase", "[Mut] receivers", "`a.Add(a.Drain())`: exclusive argument under a reserved exclusive receiver", "§3.2 two-phase", "VIB003", "MutReceiver"),
         V("mut.nm-borrow-live", "[Mut] receivers", "`a.Add(1)` while a span of `a.Items` is live", "§3.2", "VIB003", "MutReceiver"),
         V("mut.nm-foreach-mutate", "[Mut] receivers", "`foreach (var g in a.Items) a.Add(g)`", "§3.2 foreach", "VIB003", "MutReceiver"),
-        V("mut.nm-moved", "[Mut] receivers", "`var h = a;` moves the class, then `a.Add(1)`", "§3.4", "VIB001", "MutReceiver"),
+        V("mut.nm-moved", "[Mut] receivers", "`var h = a;` moves the class, then `a.Add(1)`", "§4 VIB001", "VIB001", "MutReceiver"),
         // extended profile: foreach over UTF-8 views
         X("utf8.string-lines", "UTF-8 views", "`foreach (var l in \"..\".Lines())`", "§2 closed foreach views", "Utf8View"),
         X("utf8.span-local", "UTF-8 views", "`ReadOnlySpan<byte> u = \"..\"u8;`", "§2", "Utf8View"),
@@ -303,16 +303,16 @@ internal static class Features
         X("std.bytes-prefix", "Std", "`StartsWith(string)`", "§3.6 ByteSpanExtensions", "StdText"),
         X("std.bytes-contains", "Std", "`Contains(string)`", "§3.6 ByteSpanExtensions", "StdText"),
         X("std.tryparse", "Std", "`int`/`long.TryParse` over `string` and `u8` inputs incl. edge values", "§3.5 BCL aliases", "StdText"),
-        V("std.nm-map-moved", "Std", "`var m2 = m;` moves an `IntMap`, then `m.Set(..)`", "§3.4", "VIB001", "StdText"),
+        V("std.nm-map-moved", "Std", "`var m2 = m;` moves an `IntMap`, then `m.Set(..)`", "§4 VIB001", "VIB001", "StdText"),
         V("std.nm-map-key-borrow", "Std", "`m.Set(..)` while a `KeyAt` slice of `m` is live", "§3.2", "VIB003", "StdText"),
         V("std.nm-buf-borrow", "Std", "`sb.Append(..)` while `sb.AsUtf8()` is live", "§3.2", "VIB003", "StdText"),
         // activation profile: borrow + move of related places in one call or assignment (call-activation model)
-        A("ca.owner-vec", "call-activation", "owner is a `Vec<int>` local", "§3.2, §3.4", "CaCall/CaReceiver/CaAssign"),
-        A("ca.owner-class", "call-activation", "owner is a sealed class instance", "§3.2, §3.4", "CaCall/CaReceiver"),
-        A("ca.owner-holder", "call-activation", "owner is a class holding a class field `N` and a `Vec<int>` field `Items` (projections)", "§3.2, §3.4", "CaCall/CaReceiver/CaAssign"),
-        A("ca.owner-option", "call-activation", "owner is an `Option<T>` of a class", "§3.2, §3.4", "CaCall"),
-        A("ca.owner-linear", "call-activation", "owner is an `IDisposable` class (linear)", "§2, §3.4", "CaCall"),
-        A("ca.owner-struct", "call-activation", "owner is a readonly struct holding a `Vec<int>`", "§3.2, §3.4", "CaReceiver"),
+        A("ca.owner-vec", "call-activation", "owner is a `Vec<int>` local", "§3.2, §3.3", "CaCall/CaReceiver/CaAssign"),
+        A("ca.owner-class", "call-activation", "owner is a sealed class instance", "§3.2, §3.3", "CaCall/CaReceiver"),
+        A("ca.owner-holder", "call-activation", "owner is a class holding a class field `N` and a `Vec<int>` field `Items` (projections)", "§3.2, §3.3", "CaCall/CaReceiver/CaAssign"),
+        A("ca.owner-option", "call-activation", "owner is an `Option<T>` of a class", "§3.2, §3.3", "CaCall"),
+        A("ca.owner-linear", "call-activation", "owner is an `IDisposable` class (linear)", "§2, §3.3", "CaCall"),
+        A("ca.owner-struct", "call-activation", "owner is a readonly struct holding a `Vec<int>`", "§3.2, §3.3", "CaReceiver"),
         A("ca.rel-same", "call-activation", "the loaned and the moved place are the same local", "§3.2", "CaCall/CaReceiver/CaAssign"),
         A("ca.rel-ext", "call-activation", "the loaned place extends the moved place (`x.N` loaned, `x` moved)", "§3.2", "CaCall/CaReceiver/CaAssign"),
         A("ca.rel-prefix", "call-activation", "the moved place extends the loaned place (`x` loaned, `x.N` moved)", "§3.2", "CaCall/CaAssign"),
@@ -330,9 +330,9 @@ internal static class Features
         A("ca.loan-this-in", "call-activation", "`this in` extension receiver", "§3.2", "CaReceiver"),
         A("ca.loan-this-ref", "call-activation", "`this ref` extension receiver", "§3.2", "CaReceiver"),
         A("ca.loan-target", "call-activation", "the assignment target is the loan (indexer set, compound index, ref local, field)", "§3.2", "CaAssign"),
-        A("ca.move-bare", "call-activation", "move by passing the owner by value", "§3.4", "CaCall/CaReceiver/CaAssign"),
-        A("ca.move-explicit", "call-activation", "move through `Move(x)`", "§3.4", "CaCall/CaReceiver/CaAssign"),
-        A("ca.move-consume", "call-activation", "move through a consuming call (`o.Unwrap()`)", "§3.4", "CaCall"),
+        A("ca.move-bare", "call-activation", "move by passing the owner by value", "§3.3", "CaCall/CaReceiver/CaAssign"),
+        A("ca.move-explicit", "call-activation", "move through `Move(x)`", "§3.3", "CaCall/CaReceiver/CaAssign"),
+        A("ca.move-consume", "call-activation", "move through a consuming call (`o.Unwrap()`)", "§3.3", "CaCall"),
         A("ca.form-local", "call-activation", "the call is to a static local function", "§3.2", "CaCall"),
         A("ca.form-static", "call-activation", "the call is to a static method", "§3.2", "CaCall"),
         A("ca.form-instance", "call-activation", "the call is to an instance method", "§3.2", "CaCall/CaReceiver"),
@@ -346,9 +346,9 @@ internal static class Features
         A("ca.form-assign-field", "call-activation", "field assignment whose value moves the owner (`x.N = Take(x)`, `x.N.V = PeekH(x)`)", "§3.2", "CaAssign"),
         A("ca.control-unrelated", "call-activation", "control: the same shapes on distinct owners (accepted; executed)", "§3.2", "CaCall/CaReceiver/CaAssign"),
         A("ca.control-shared-read-reserved", "call-activation", "control: shared reads of the target owner in the value (`x[0] = x.Count + x[1]`)", "§3.2 two-phase", "CaAssign"),
-        A("ca.control-own-slot", "call-activation", "control: `x = Move(x)` (own slot, legal)", "§3.4", "CaAssign"),
-        R("ca.borrow-then-move", "call-activation", "an earlier argument, receiver or assignment target borrows a place that a later operand of the same call or assignment moves", "§3.2 call activation (model; SPEC text pending)", "VIB003", "CaCall/CaReceiver/CaAssign"),
-        R("ca.move-then-use", "call-activation", "an earlier argument moves a place that a later argument borrows", "§3.4 use after move", "VIB001", "CaCall"),
+        A("ca.control-own-slot", "call-activation", "control: `x = Move(x)` (own slot, legal)", "§3.3", "CaAssign"),
+        R("ca.borrow-then-move", "call-activation", "an earlier argument, receiver or assignment target borrows a place that a later operand of the same call or assignment moves", "§3.3 call activation", "VIB003", "CaCall/CaReceiver/CaAssign"),
+        R("ca.move-then-use", "call-activation", "an earlier argument moves a place that a later argument borrows", "§4 VIB001", "VIB001", "CaCall"),
         // activation profile: views returned through parameters
         A("view.lifetimeof", "views", "`[return: LifetimeOf(\"x\")]` that returns a view of `x` (or a slice of it)", "§3.3 LifetimeOf", "ViewReturn"),
         A("view.lifetimeof-two", "views", "`[return: LifetimeOf(\"x\", \"y\")]`", "§3.3 LifetimeOf", "ViewReturn"),
@@ -412,9 +412,9 @@ internal static class Features
         S("uswitch.stmt-nonunion-label", "union-switch", "a switch statement with such a label (root N19: self dropped these labels)", "§3.4", "UnionSwitch"),
         S("uswitch.expr-whole-union-arm", "union-switch", "a switch expression with such an arm", "§3.4", "UnionSwitch"),
         // activation profile: conditional temporaries
-        A("cond.temp-arm-arg", "temporaries", "a temporary `Vec` viewed in one arm of a conditional passed as an argument", "§3.7 temporaries", "CondTemp"),
-        A("cond.temp-both-arms", "temporaries", "temporaries viewed in both arms of a conditional argument", "§3.7 temporaries", "CondTemp"),
-        R("cond.temp-escapes-statement", "temporaries", "a conditional whose arm views a temporary is stored in a local", "§3.7 temporaries", "VIB007", "CondTemp"),
+        A("cond.temp-arm-arg", "temporaries", "a temporary `Vec` viewed in one arm of a conditional passed as an argument", "§3.3 temporaries", "CondTemp"),
+        A("cond.temp-both-arms", "temporaries", "temporaries viewed in both arms of a conditional argument", "§3.3 temporaries", "CondTemp"),
+        R("cond.temp-escapes-statement", "temporaries", "a conditional whose arm views a temporary is stored in a local", "§3.3 temporaries", "VIB007", "CondTemp"),
         // activation profile: constant float conversions to native integers
         Retired("arith.float-nint-const", "arith", "`unchecked((nint)c)` / `(nuint)` of an in-range float constant", "C17", "the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`)"),
         Retired("arith.float-nint-const-oob", "arith", "`unchecked((nint)c)` / `(nuint)` of an out-of-range float constant (saturating)", "C17", "the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`)"),
@@ -428,8 +428,8 @@ internal static class Features
         A("arith.int-bounds", "arith", "`long.MinValue`/`MaxValue`, `ulong.MaxValue`, `int.MinValue`/`MaxValue`, `uint.MaxValue`", "§5 numeric lowering", "FloatNint"),
         // activation profile: Std, generated code, declarations
         A("std.append-nonseekable", "Std", "`File.AppendAllText` / `File.OpenAppend(..).WriteAll` to `/dev/stdout` or `/dev/stderr` (a pipe in the harness)", "§3.6 File", "StdAppend"),
-        A("gen.auto-generated-header", "generated", "`// <auto-generated/>` first line: the Analyzer must still report", "§6 analyzer parity", "*"),
-        A("gen.file-name-g-cs", "generated", "the program is compiled as `Program.g.cs`: the Analyzer must still report", "§6 analyzer parity", "*"),
+        A("gen.auto-generated-header", "generated", "`// <auto-generated/>` first line: the Analyzer must still report", "§4 diagnostic parity", "*"),
+        A("gen.file-name-g-cs", "generated", "the program is compiled as `Program.g.cs`: the Analyzer must still report", "§4 diagnostic parity", "*"),
         A("pp.region", "declarations", "control for C5: `#region`/`#endregion` stay valid", "decided C5 scope", "DeclCuts"),
         A("type.nested-nongeneric", "declarations", "control for C8: a class nested in a non-generic class", "decided C8 scope", "DeclCuts"),
         A("type.multi-ctor", "declarations", "control for C9: two constructors without chaining", "decided C9 scope", "DeclCuts"),
@@ -437,7 +437,7 @@ internal static class Features
         A("decl.ctor-static-call", "declarations", "control for N15: a constructor assigns its fields and calls a static method with its parameter", "§2 zero-safety", "DeclCuts"),
         R("decl.this-call-before-init", "declarations", "a constructor calls an instance method on `this` before a non-zero-safe field is initialized", "§2 zero-safety", "VIB008", "DeclCuts"),
         // decided N13 rule (matrix probes; the generator reaches it only by chance)
-        new("flow.unreachable-section", "supported", "flow", "borrow/move checks follow Roslyn reachability: a `default:` section that Roslyn proves unreachable (earlier value cases cover the input, CS0162) is not flow-checked, code after `return` and code after an unconditional Panic (`when false` and `if (false)` are cut C19 since 2026-11-17); a use after move there is accepted, the same body in a reachable `default:` is VIB001", "decided N13 rule (SPEC text pending)", [], MatrixOnly),
+        new("flow.unreachable-section", "supported", "flow", "borrow/move checks follow Roslyn reachability: a `default:` section that Roslyn proves unreachable (earlier value cases cover the input, CS0162) is not flow-checked, code after `return` and code after an unconditional Panic (`when false` and `if (false)` are cut C19 since 2026-11-17); a use after move there is accepted, the same body in a reachable `default:` is VIB001", "§3.7(3)", [], MatrixOnly),
         // banned by design (SPEC §1 closed subset)
         B("banned.null", "banned", "`null` literal", "§1(2), §4 VIB008", "VIB008"),
         B("banned.nullable", "banned", "nullable annotation `T?`", "§1(2), §4 VIB008", "VIB008"),
@@ -459,8 +459,8 @@ internal static class Features
         B("banned.object", "banned", "`object` / boxing", "§1", "VIB000"),
         B("banned.checked", "banned", "`checked(...)`", "§1", "VIB000"),
         B("banned.inheritance", "banned", "class inheritance", "§1", "VIB000"),
-        B("banned.object-initializer", "banned", "object/collection member initializer `new S { A = 1 }` (listed in SPEC from candidate-freeze-3; freeze-2 frontends already fail closed)", "§1 closed subset", "VIB000"),
-        B("banned.collection-return-span", "banned", "collection expression returned as `ReadOnlySpan<T>`/`Span<T>` on a reachable path (`return [];`, `return [1, 2];`, `=> [1]`); a collection rvalue has its destination's storage and there is no static-data promotion", "§3.7 storage contract (decided; SPEC text pending)", "VIB007"),
+        B("banned.object-initializer", "banned", "object/collection member initializer `new S { A = 1 }`", "§1 closed subset", "VIB000"),
+        B("banned.collection-return-span", "banned", "collection expression returned as `ReadOnlySpan<T>`/`Span<T>` on a reachable path (`return [];`, `return [1, 2];`, `=> [1]`); a collection rvalue has its destination's storage and there is no static-data promotion", "§3.7 storage contract", "VIB007"),
         B("banned.default-nonzerosafe", "banned", "`default` of a non-zero-safe type (Vec<T>)", "§2 zero-safety (1)", "VIB008"),
         // soundness profile (--profile soundness): scenario coordinates, no expectation; an accepted program must run
         // ASan/LSan-clean at O0 and O3 with the managed output
@@ -505,12 +505,12 @@ internal static class Features
         SN("snd.use-write", "the later use writes through the loan"),
         // static expectations of the soundness scenarios (release-7): the expectation oracle checks them with or without execution
         new("snd.expect-conflict", "vib-reject", "soundness", "a later use keeps the loan live across a conflicting invalidation of its owner (placements after, branch, loop, switch, after-loop, nested-use-last, scope-exit)", "§3.2 borrows", ["VIB003"], "Snd* (soundness)"),
-        new("snd.expect-use-after-move", "vib-reject", "soundness", "the loan is re-acquired from an owner that an earlier statement moved (placements reacquire, loop-reacquire with a moving invalidator)", "§3.1 moves", ["VIB001"], "Snd* (soundness)"),
-        new("snd.expect-field-move", "vib-reject", "soundness", "a `Vec` field is moved out of a class (`var it = h.Items;`), whatever the placement", "§3.1 moves", ["VIB005"], "Snd* (soundness)"),
+        new("snd.expect-use-after-move", "vib-reject", "soundness", "the loan is re-acquired from an owner that an earlier statement moved (placements reacquire, loop-reacquire with a moving invalidator)", "§4 VIB001", ["VIB001"], "Snd* (soundness)"),
+        new("snd.expect-field-move", "vib-reject", "soundness", "a `Vec` field is moved out of a class (`var it = h.Items;`), whatever the placement", "§4 VIB005", ["VIB005"], "Snd* (soundness)"),
         // user-approved cuts
         C("cut.localfunc-in-switch-section", "cut", "local function declared directly in a switch section (inside a braced block stays valid)", "SwitchStmt/Const"),
         C("cut.struct-piecewise-owned", "cut", "piecewise init (field assignment or out) of a not-yet-fully-initialized struct with owned/drop fields, directly or nested", "StructInit/RefParams"),
-        new("cut.generic-pattern", "cut", "cut", "any pattern other than `var` and discard on a value of open type-parameter type: constant, relational, type and declaration patterns (`x is 0`, `x is > 0 or <= 0`, `x is int`, `x is Box b`, `x is int and > 0`) and switch arms or case labels of those kinds; one VIB000 at the governing expression (`x is var v` and `_` stay valid)", "decided v0.2 cut C4 (SPEC/cut list pending)", ["VIB000"], MatrixOnly),
+        new("cut.generic-pattern", "cut", "cut", "any pattern other than `var` and discard on a value of open type-parameter type: constant, relational, type and declaration patterns (`x is 0`, `x is > 0 or <= 0`, `x is int`, `x is Box b`, `x is int and > 0`) and switch arms or case labels of those kinds; one VIB000 at the governing expression (`x is var v` and `_` stay valid)", "§1 closed subset (cut C4)", ["VIB000"], MatrixOnly),
         CA("cut.preprocessor", "conditional compilation directives (`#if`, `#elif`, `#else`, `#endif`, `#define`, `#undef`); one VIB000 per file at the first directive keyword (`#region`, `#pragma`, `#nullable` stay valid)", "DeclCuts"),
         CA("cut.file-type", "file-local types (`file class`, `file struct`); VIB000 at `file`", "DeclCuts"),
         CA("cut.partial", "partial types and members (single-part `partial` classes included; the Std Sys catalog is exempt); VIB000 at `partial`", "DeclCuts"),
@@ -528,7 +528,7 @@ internal static class Features
         R12("cut.native-int", "C17: `nint`/`nuint` (and `IntPtr`/`UIntPtr`) in any type position, cast, `sizeof`, generic argument or member access; anchor the type token"),
         R12("cut.switch-section-decl", "C18: a statement directly in a switch section that declares a switch-block-scoped local (local declaration, or an out/pattern/deconstruction variable in an expression statement or `if` condition); anchor the statement's first token (a local function reports both C1 and C18)"),
         R12("cut.constant-condition", "C19: a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or a constant switch selector (literal `true` loop conditions and `for (;;)` stay); anchor the condition's first token"),
-        R12("cut.relational-and-pattern", "C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard, property, positional and list patterns stay)"),
+        R12("cut.relational-and-pattern", "C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard and positional patterns stay)"),
         new("cut.base-ctor-call", "cut", "cut", "C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays)", "decided v0.2 cut C21 (2026-11-18)", ["VIB000"], MatrixOnly + "; tagged by the C10–C21 scan"),
     ];
 

@@ -35,7 +35,7 @@ if (mode is "help" or "--help")
           fuzz            --seed S --count N | --minutes M  [--workers 4] [--out DIR] [--exec-rate 0.5] [--asan-rate 0.05]
                           [--profile default|extended|activation|soundness]  extended adds Span/Option-slot/[Mut]/UTF-8/Std anchors;
                                                             activation adds call-activation, view-return, conditional
-                                                            temporary, float->nint, Std append, C5-C9 and generated-code
+                                                            temporary, float->integer, Std append, C5-C9 and generated-code
                                                             anchors with the vib-reject expectation oracle
                           [--self inproc|process] [--reduce-budget 250] [--reduce-budget-exec 80] [--max-min 6] [--roots FILE]
                           [--fail-on none|new|open|any]     exit 1 when such buckets exist (CI gate)
