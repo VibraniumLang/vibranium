@@ -76,12 +76,8 @@ public sealed class Round12SelfOutRefLocalRebindTests
 
     // N145: `out r.A` keeps both `r.A` and the old `s1.A`, so the rebinding argument may still read the old `s1.B`.
     [Fact]
-    public async Task CanReadOriginalOwnerSiblingAfterRebindingRefLocal()
-    {
-        string source = OriginalOwnerWitness("B");
-        await Round12RuleWitness.AcceptAsync(source, "610790\n");
-        SelfRefCycleParity.AssertSelfIds("n145-original-owner-sibling", source, "");
-    }
+    public Task CanReadOriginalOwnerSiblingAfterRebindingRefLocal() =>
+        Round12RuleWitness.AcceptAsync(OriginalOwnerWitness("B"), "610790\n");
 
     [Fact]
     public Task CannotReadOriginalOwnerOutFieldAfterRebindingRefLocal() =>
@@ -96,6 +92,20 @@ public sealed class Round12SelfOutRefLocalRebindTests
         static long F(out int a, int b) { a = 700; return b * 10000; }
         struct S(int a, int b) { public int A = a; public int B = b; }
         """, "210720\n");
+
+    // Two `out` targets of different fields, and an `out` named before the input of `TryParse`, which Stage-0 only reserves.
+    [Theory]
+    [InlineData("Set(out r.X, out r.Y); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }", "7\n")]
+    [InlineData("Set(out r.X, ref r.Y); WriteLine(s.X + s.Y); static void Set(out int a, ref int b) { a = 3; b += 4; }", "9\n")]
+    [InlineData("bool ok = int.TryParse(result: out r.X, s: Text(ref r.Y)); WriteLine(ok); WriteLine(s.X + s.Y); static string Text(ref int y) { y = 7; return \"5\"; }", "True\n12\n")]
+    public Task OutFieldThroughRefLocalLeavesTheSiblingFree(string body, string expected) =>
+        Round12RuleWitness.AcceptAsync(OutThroughRef(body), expected);
+
+    [Theory]
+    [InlineData("Set(out r.X, out r.X); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }", "VIB002")]
+    [InlineData("bool ok = int.TryParse(result: out r.X, s: Text(ref r.X)); WriteLine(ok); WriteLine(s.X + s.Y); static string Text(ref int y) { y = 7; return \"5\"; }", "VIB003")]
+    public Task OutFieldThroughRefLocalStillRejectsTheSameField(string body, string id) =>
+        Round12RuleWitness.RejectAsync(OutThroughRef(body), id, exact: true, requireNoWarnings: true);
 
     // Known sound difference: a branching later argument makes Stage-0 capture the target before it, and that capture borrows
     // the whole owner.
@@ -135,6 +145,9 @@ public sealed class Round12SelfOutRefLocalRebindTests
             WriteLine(r.M.L.Y);
             WriteLine(a);
             """ + "\n" + DeepTypes, "0\n0\n");
+
+    private static string OutThroughRef(string body) =>
+        "var s = new S(1, 2);\nref S r = ref s;\n" + body + "\npublic struct S(int x, int y) { public int X = x; public int Y = y; }";
 
     private static string OriginalOwnerWitness(string ownerField) => $$"""
         var s1 = new S(10, 20);

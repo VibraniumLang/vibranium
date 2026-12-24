@@ -81,6 +81,8 @@ public sealed class Round12N141Tests
 
     private const string SameHFn = "static ref H SameH(ref H s) => ref s;";
 
+    private const string SameOFn = "static ref O SameO(ref O s) => ref s;";
+
     private const string HType = "public struct H(Vec<int> a, Vec<int> b) { public Vec<int> A = a; public Vec<int> B = b; }";
 
     private const string OType = "public struct O(H f) { public H F = f; }";
@@ -349,7 +351,7 @@ public sealed class Round12N141Tests
     }
 
     // Rejected: a store through a ref whose loans are only prefixes of its referent. The ref is
-    // derived through a field projection (`ref H r2 = ref r1.F`, `r1` from ChooseO, holds `o` for `o.F`); the call-returned
+    // derived through a field projection (`ref H r2 = ref r1.F`, `r1` returned by a call, holds `o` for `o.F`); the call-returned
     // form is N142_CallReturnedSubfieldRejectsConflictingWrite. Extending `o` by the stored field `.B` named `o.B`, disjoint
     // from the real `o.F.B` that a holder re-pointed in the window borrows, so the store freed a buffer the holder still read
     // (a heap use-after-free natively). Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and
@@ -378,20 +380,20 @@ public sealed class Round12N141Tests
         // at the base too: the target paths were {s.*, o.B, r1.*.F.B, r2.*.B} and none overlapped the o.F.B that `q` borrows.
         yield return ["w2-non-ancestor-field-hop", Prog(OPlain,
             "ref readonly int q = ref z;",
-            "ref O r1 = ref o;",
+            "ref O r1 = ref SameO(ref o);",
             "ref H r2 = ref r1.F;",
             "r2.B = Mk((q = ref o.F.B[0]) + 1);",
             "WriteLine(q);",
-            MkFn, HType, OType)];
+            SameOFn, MkFn, HType, OType)];
         // w2m: the mutable twin of w2. `rm` writes into the freed buffer after the store (a write-after-free).
         yield return ["w2m-non-ancestor-field-hop-mut", Prog(OPlain,
             "ref int rm = ref z;",
-            "ref O r1 = ref o;",
+            "ref O r1 = ref SameO(ref o);",
             "ref H r2 = ref r1.F;",
             "r2.B = Mk((rm = ref o.F.B[0]) + 1);",
             "rm = 99;",
             "WriteLine(o.F.B[0]);",
-            MkFn, HType, OType)];
+            SameOFn, MkFn, HType, OType)];
     }
 
     // w3: GetF returns a field of o. Its result loan must keep the whole o as a prefix, not narrow to o.B.

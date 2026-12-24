@@ -360,9 +360,10 @@ public static class BorrowAndMoveAnalyzer
         public bool IsTwoPhaseReserved { get; }
 
         // N141: a PlaceBorrow whose path is exactly the region `*carrier` denotes, so a field projection taken through the
-        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot). Other loans
-        // may cover a prefix (`ref H r = ref GetF(ref o)` holds `o` for `o.F`) or a place borrowed by a value stored
-        // in the carrier. They are compared whole: appending `.B` to `o` would name `o.B`, disjoint from `o.F.B`.
+        // carrier extends the path by those fields (ExpandEffectivePaths, the assignment-target snapshot, and the D4 narrowing
+        // in ComputeLoansForPlaceBorrow). Other loans may cover a prefix (`ref H r = ref GetF(ref o)` holds `o` for `o.F`) or
+        // a place borrowed by a value stored in the carrier. They are compared whole: appending `.B` to `o` would name `o.B`,
+        // disjoint from `o.F.B`.
         public bool IsExactReferent { get; }
 
         public bool IsActiveExclusive => IsExclusive && !IsTwoPhaseReserved;
