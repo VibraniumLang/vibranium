@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
 using Vibranium.Backend.Llvm;
@@ -212,17 +211,8 @@ public sealed class PanicSourceValidityTests
             var analyzer = await compilation.WithAnalyzers(
                 ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
             Assert.Empty(analyzer);
-            string bootstrap = Path.Combine(RepoRoot, "src", "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
             string dll = Path.Combine(temporary, "SourceValid.dll");
-            var emit = managedCompilation.Emit(dll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(temporary, "Vibranium.Core.dll"));
-            File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(temporary, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temporary, "SourceValid.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
+            ManagedTestApp.EmitWithStd(compilation, Path.Combine(RepoRoot, "src"), dll);
             var managed = Run(DotnetExe, dll);
             Assert.Equal((exitCode, output, error), managed);
             var stage0 = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
