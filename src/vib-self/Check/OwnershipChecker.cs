@@ -3249,8 +3249,8 @@ public static class OwnershipChecker
     // An exclusive ancestor: `childCarrierId` is the candidate itself, or holds an exclusive loan rooted at it (a mutable place
     // loan, a step loan on a cursor, or the origin a snapshot of an assignment target saved). A candidate the child holds only
     // shared loans on, such as the referent of an `in` argument, is a shared ancestor: a use of the child that takes or
-    // writes through an exclusive loan still conflicts with every loan that candidate holds. Roslyn LoansInForce makes no
-    // such distinction yet (N141).
+    // writes through an exclusive loan still conflicts with every loan that candidate holds. Roslyn LoansInForce instead
+    // keeps in force the carriers marked ReservedOverlap (N141).
     private static bool IsExclusiveAncestorCarrier(int childCarrierId, int candidateAncId, in Vec<CarrierLoan> curLoans)
     {
         if (childCarrierId == candidateAncId) return true;

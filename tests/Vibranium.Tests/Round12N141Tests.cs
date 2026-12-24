@@ -37,9 +37,9 @@ namespace Vibranium.Tests;
 //
 // The N142 call-result row is checked on all three frontends. The remaining rows pin Stage-0 and the Analyzer only.
 //
-// Guards that this PR must not move live in other suites and run unchanged: u10, u12, y07, y08, y18 and z28 (a shared ancestor
-// re-pointed BEFORE the statement, which a literal exclusivity-tagged port of the self rule would reject) and n05 (a ChooseS
-// re-point back) in Round12RefCycleTests; the 101 pinned conservative rows and the 132 use-after-free rows can only gain VIB003.
+// Related guards are in Round12RefCycleTests: u10, u12, y07, y08, y18 and z28 (a shared ancestor re-pointed BEFORE the
+// statement, which a literal exclusivity-tagged port of the self rule would reject), n05 (a ChooseS re-point back), and its
+// pinned conservative and use-after-free rows.
 //
 // The rejected witnesses a-e2 also appear in Round12SelfRefCycleTests. d3, e3 and x1-x8 use related shapes; r1 pins that an
 // exclusive (mutable ref) origin was never a hole. s8, fp1, fp1d, fp2, fp3 and the join-* rows are sound programs
@@ -348,10 +348,11 @@ public sealed class Round12N141Tests
     }
 
     // Rejected: a store through a ref whose loans are only prefixes of its referent. The ref is
-    // derived through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`) or returned by a call
-    // (`GetF(ref o)`). Extending `o` by the stored field `.B` named `o.B`, disjoint from the real `o.F.B` that a holder
-    // re-pointed in the window borrows, so the store freed a buffer the holder still read (a heap use-after-free natively).
-    // Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and the Analyzer: exactly {VIB003}.
+    // derived through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`); the call-returned form is
+    // N142_CallReturnedSubfieldRejectsConflictingWrite. Extending `o` by the stored field `.B` named `o.B`, disjoint from
+    // the real `o.F.B` that a holder re-pointed in the window borrows, so the store freed a buffer the holder still read
+    // (a heap use-after-free natively). Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and
+    // the Analyzer: exactly {VIB003}.
     public static IEnumerable<object[]> ExactReferentRows()
     {
         // w1c: the flow-capture form (a branching right-hand side). Narrowing the reserved side wrongly accepts this row.
