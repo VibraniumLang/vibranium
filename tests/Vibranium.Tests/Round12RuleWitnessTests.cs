@@ -8,7 +8,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
 using Vibranium.Backend.Llvm;
@@ -40,6 +39,9 @@ internal static class Round12RuleWitness
 
     internal static (int Exit, string Out, string Err) Run(string command, byte[]? stdin, params string[] args) =>
         Run(command, stdin, withAsan: false, args);
+
+    // A sanitized native binary: LSan on, and the first error halts.
+    internal static (int Exit, string Out, string Err) RunSanitizedNative(string path) => Run(path, null, withAsan: true);
 
     private static (int Exit, string Out, string Err) Run(string command, byte[]? stdin, bool withAsan, params string[] args)
     {
@@ -233,16 +235,7 @@ internal static class Round12RuleWitness
                     $"a warning-only witness must raise exactly C# warning {csharpWarning}, as a warning:\n" + string.Join("\n", reported.Select(d => d.ToString())));
             }
             string dll = Path.Combine(temp, "Round12WitnessManaged.dll");
-            string bootstrap = Path.Combine(Src, "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap), new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap));
-            var emit = managedCompilation.Emit(dll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Vibranium.Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Vibranium.Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round12WitnessManaged.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
+            ManagedTestApp.EmitWithStd(compilation, Src, dll);
             string[] runArgs = appArgs ?? [];
             var managed = Run(Round11AuditAssertions.DotnetExe, stdin, [dll, .. runArgs]);
             Assert.Equal(expected, managed.Out);
