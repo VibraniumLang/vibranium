@@ -368,9 +368,14 @@ static bool ReserveStageDirectory(ReadOnlySpan<byte> binPath, ref StringBuf stag
         return false;
     }
     using var random = opened;
-    if (random.Read(nonce.AsSpan()).IsErr(out int got, out _) || got != 16)
+    if (random.Read(nonce.AsSpan()).IsErr(out int got, out var readErr))
     {
-        Stdio.WriteErr("vib: failed to read /dev/urandom\n"u8);
+        ReportIoError("failed to read /dev/urandom"u8, readErr.Error);
+        return false;
+    }
+    if (got != 16)
+    {
+        Stdio.WriteErr("vib: short read from /dev/urandom\n"u8);
         return false;
     }
     if (binPath[0] != (byte)'/') stageDir.Append("./"u8);
