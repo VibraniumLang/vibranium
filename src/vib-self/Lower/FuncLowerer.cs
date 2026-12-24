@@ -9133,6 +9133,13 @@ public static class FuncLowerer
         return DeclBinder.FindDeclaringOwner(nameId, ownerDeclId, in ast, in names);
     }
 
+    private static int FindStaticRefGetter(int nameId, int selected, in FuncLowerCtx fctx, in AstArena ast, in Interner names)
+    {
+        if (selected < 0 || (selected != fctx.EnclosingOwnerDeclId && ast.Types[selected].TypeParamCount > 0)) return -1;
+        int getter = FindMethodInType(selected, MakePropGetterLookup(nameId, in ast, in names), 0, isStatic: true, in ast);
+        return getter >= 0 && (ast.Funcs[getter].Flags & DeclFlags.ReturnsByRef) != 0 ? getter : -1;
+    }
+
     private static bool TryResolveUsingStaticValueMember(
         int memberNameId,
         int tokIdx,
@@ -10121,7 +10128,8 @@ public static class FuncLowerer
                 }
 
                 // Implicit `this.Field` or constructor field slot
-                if (fctx.OwnerTypeId >= 0)
+                int selected = lid == -2 ? -2 : SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names);
+                if (fctx.OwnerTypeId >= 0 && selected == fctx.EnclosingOwnerDeclId)
                 {
                     int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0)
@@ -10175,29 +10183,40 @@ public static class FuncLowerer
                     }
                 }
 
-                if (TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPlKind, out _, out int usPlOwnerTid, out _, out int usPlPropGet, out _, out bool usPlAmb, out _, out _, out _))
+                int refGetter = FindStaticRefGetter(n.A, selected, in fctx, in ast, in names);
+                int refOwnerTid = selected == fctx.EnclosingOwnerDeclId ? fctx.OwnerTypeId : -1;
+                if (selected == -1 && TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPlKind, out _, out int usPlOwnerTid, out _, out int usPlPropGet, out _, out bool usPlAmb, out _, out _, out _) &&
+                    !usPlAmb && usPlKind == 2 && usPlPropGet >= 0 && (ast.Funcs[usPlPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
-                    if (!usPlAmb && usPlKind == 2 && usPlPropGet >= 0 && (ast.Funcs[usPlPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
+                    refGetter = usPlPropGet;
+                    refOwnerTid = usPlOwnerTid;
+                }
+                if (refGetter >= 0)
+                {
+                    var emptyM = new Vec<int>();
+                    int gInst = DeclBinder.EnsureFuncInstance(refGetter, refOwnerTid, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+                    FuncInstance fnInst = mir.FuncInstances[gInst];
+                    bool rMut = (fnInst.Flags & DeclFlags.ReturnRefMut) != 0;
+                    if (isMut && !rMut)
                     {
-                        var emptyM = new Vec<int>();
-                        int gInst = DeclBinder.EnsureFuncInstance(usPlPropGet, usPlOwnerTid, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-                        FuncInstance fnInst = mir.FuncInstances[gInst];
-                        bool rMut = (fnInst.Flags & DeclFlags.ReturnRefMut) != 0;
-                        if (isMut && !rMut)
-                        {
-                            diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate through a readonly ref property."u8);
-                        }
-                        int refTmp = fctx.NewTempRef(fnInst.ReturnTypeId, rMut, tokIdx);
-                        fctx.EmitCall(new MirInst(MirOp.Call, -1, refTmp, rMut ? 1 : 0, fnInst.ReturnTypeId, gInst, mir.CallArgs.Count, 0, 0, tokIdx), in mir);
-                        var deref = new Vec<MirProj>(1);
-                        deref.Push(new MirProj(MirProjKinds.Deref, 0, fnInst.ReturnTypeId, -1, 0));
-                        return mir.AddPlace(refTmp, deref.AsReadOnlySpan(), fnInst.ReturnTypeId);
+                        diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate through a readonly ref property."u8);
                     }
+                    int refTmp = fctx.NewTempRef(fnInst.ReturnTypeId, rMut, tokIdx);
+                    fctx.EmitCall(new MirInst(MirOp.Call, -1, refTmp, rMut ? 1 : 0, fnInst.ReturnTypeId, gInst, mir.CallArgs.Count, 0, 0, tokIdx), in mir);
+                    var deref = new Vec<MirProj>(1);
+                    deref.Push(new MirProj(MirProjKinds.Deref, 0, fnInst.ReturnTypeId, -1, 0));
+                    return mir.AddPlace(refTmp, deref.AsReadOnlySpan(), fnInst.ReturnTypeId);
                 }
 
                 diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Unresolved or captured identifier in Vibranium."u8);
                 int fallback = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
-                return mir.AddPlaceLocal(fallback, TypeIds.I32);
+                int fallbackPl = mir.AddPlaceLocal(fallback, TypeIds.I32);
+                if (selected >= 0 && DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind != DeclBinder.MemberField)
+                {
+                    int zero = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.I32, tokIdx));
+                    fctx.Emit(new MirInst(MirOp.AssignUse, fallbackPl, -1, 0, TypeIds.I32, zero, 0, 0, 0, tokIdx));
+                }
+                return fallbackPl;
             }
 
             case AstKind.ExprMember:
@@ -10612,7 +10631,8 @@ public static class FuncLowerer
             {
                 return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             }
-            if (!isC && fctx.OwnerTypeId >= 0)
+            int selected = isC || vLid == -2 ? -2 : SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names);
+            if (fctx.OwnerTypeId >= 0 && selected == fctx.EnclosingOwnerDeclId)
             {
                 if (FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
                 {
@@ -10625,7 +10645,11 @@ public static class FuncLowerer
                     return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
             }
-            if (TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usLpKind, out _, out _, out _, out int usLpPropGet, out _, out bool usLpAmb, out _, out _, out _) &&
+            if (FindStaticRefGetter(n.A, selected, in fctx, in ast, in names) >= 0)
+            {
+                return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            }
+            if (selected == -1 && TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usLpKind, out _, out _, out _, out int usLpPropGet, out _, out bool usLpAmb, out _, out _, out _) &&
                 !usLpAmb && usLpKind == 2 && usLpPropGet >= 0 && (ast.Funcs[usLpPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
             {
                 return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -16957,9 +16981,11 @@ public static class FuncLowerer
             int locV = fctx.FindVar(lhs.A, out bool isLocC, out _, out _);
             if (locV >= 0 || locV == -2 || isLocC) return false;
 
-            int curOwnerDecl = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+            int curOwnerDecl = fctx.EnclosingOwnerDeclId;
+            int selected = SelectValueOwner(lhs.A, curOwnerDecl, in fctx, in ast, in names);
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 TypeDecl otd = ast.Types[d];
                 for (int f = 0; f < otd.FieldCount; f++)
                 {
@@ -16968,7 +16994,7 @@ public static class FuncLowerer
                 }
             }
 
-            if (fctx.OwnerTypeId >= 0)
+            if (fctx.OwnerTypeId >= 0 && selected == curOwnerDecl)
             {
                 if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
 
@@ -17004,6 +17030,7 @@ public static class FuncLowerer
 
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
                 var getBuf = new StringBuf(32);
                 getBuf.Append("get_"u8);
@@ -17027,7 +17054,7 @@ public static class FuncLowerer
                 }
             }
 
-            if (TryResolveUsingStaticValueMember(lhs.A, lhs.TokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPrKind, out _, out int usPrOwnerTid, out _, out int usPrGet, out int usPrSet, out bool usPrAmb, out _, out _, out _))
+            if (selected == -1 && TryResolveUsingStaticValueMember(lhs.A, lhs.TokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPrKind, out _, out int usPrOwnerTid, out _, out int usPrGet, out int usPrSet, out bool usPrAmb, out _, out _, out _))
             {
                 if (!usPrAmb && usPrKind == 2 && usPrSet >= 0 && (!requireGetter || (usPrGet >= 0 && (ast.Funcs[usPrGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
@@ -18911,9 +18938,11 @@ public static class FuncLowerer
         {
             int locV = fctx.FindVar(lhs.A, out bool isLocC, out _, out _);
             if (locV >= 0 || isLocC) return false;
-            int curOwnerDecl = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+            int curOwnerDecl = fctx.EnclosingOwnerDeclId;
+            int selected = SelectValueOwner(lhs.A, curOwnerDecl, in fctx, in ast, in names);
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 TypeDecl otd = ast.Types[d];
                 for (int f = 0; f < otd.FieldCount; f++)
                 {
@@ -18921,7 +18950,7 @@ public static class FuncLowerer
                     if (fd.NameId == lhs.A && (fd.Flags & DeclFlags.IsConst) != 0) return false;
                 }
             }
-            if (fctx.OwnerTypeId >= 0)
+            if (fctx.OwnerTypeId >= 0 && selected == curOwnerDecl)
             {
                 if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
@@ -18930,6 +18959,7 @@ public static class FuncLowerer
             }
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
                 int sGet = FindMethodInType(d, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: true, in ast);
                 if (sGet >= 0 && (ast.Funcs[sGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
