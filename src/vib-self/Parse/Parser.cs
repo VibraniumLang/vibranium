@@ -1279,8 +1279,10 @@ public static class Parser
         return typeNode;
     }
 
-    // The using alias that a simple type name binds to, or -1. Namespaces are tried
-    // from the inner one out, a file alias before a global one.
+    // The nearest using alias of a simple type name, or -1. Namespaces are tried from
+    // the inner one out, a file alias before a global one, and only a declared type
+    // hides the alias. Imported types (`using N;`, `using static`) and type parameters
+    // are not considered, so this is not the binder's full lookup.
     private static int FindTypeAlias(int name, in TypeRefContext context, in AstArena ast, in Interner names, out int hiding)
     {
         hiding = -1;

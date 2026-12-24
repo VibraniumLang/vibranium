@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using Vibranium.Self;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -54,6 +55,21 @@ public sealed class Round12LimitCutoffTests
         AssertSelfCut($"if ((/*move*/nint){condition["(nint)".Length..]}) {{ }}\n", NativeInteger);
     }
 
+    // Each of a circular pair uses the other twice. An expression still being evaluated answers "no", so the checker
+    // ends without a cut, and the binder rejects the circle.
+    [Fact]
+    public void ACircularDoublingPairOfConstantsIsRejectedWithoutACut()
+    {
+        const string source = "static class P { const int A = B + B; const int B = A + A; static void Main() { if (A == 0) { } } }\n";
+        foreach (var (driver, exit, output) in CheckSelf(source))
+        {
+            Assert.True(exit == 1, $"{driver}:\n{output}");
+            Assert.Contains("error VIB000", output, StringComparison.Ordinal);
+            Assert.DoesNotContain(ConstantCondition, output, StringComparison.Ordinal);
+            Assert.DoesNotContain("panic:", output, StringComparison.Ordinal);
+        }
+    }
+
     // All control: shared operands, and enum members with and without a written value, stay constant.
     [Theory]
     [InlineData("const bool A = true;\nconst bool B = true;\nif (/*move*/A && B) { }\n")]
@@ -79,6 +95,23 @@ public sealed class Round12LimitCutoffTests
         await AssertCutAsync(AliasChain(34, "nint", "", body), ConstantCondition);
         // Control: the alias at the root reports the native type by itself.
         await AssertCutAsync(AliasChain(34, "/*move*/nint", "", body.Replace("/*move*/", "", StringComparison.Ordinal)), NativeInteger);
+    }
+
+    // Every link of a chain reports cut 17 before the use does, so only the walk itself shows that the use resolves.
+    [Fact]
+    public void AUseBehind34AliasesResolvesToTheNativeType()
+    {
+        var front = LimitBounds.Load(AliasChain(34, "nint", "", "static class P { static void Main() { var x = default(A34); } }"));
+        Lexer.LexAll(ref front.Sources, ref front.Names, ref front.Tokens, ref front.Diags);
+        Parser.ParseAll(in front.Sources, in front.Tokens, ref front.Names, ref front.Ast, ref front.Diags);
+        var uses = new List<int>();
+        for (int i = 0; i < front.Ast.Nodes.Count; i++)
+        {
+            if (front.Ast.Nodes[i].Kind == AstKind.TypeNamed && front.Names.Text(front.Ast.Nodes[i].A).SequenceEqual("A34"u8)) uses.Add(i);
+        }
+        int target = Parser.FollowTypeAliases(Assert.Single(uses), in front.Ast, in front.Names, out int hiding);
+        AstNode reached = front.Ast.Nodes[target];
+        Assert.Equal((AstKind.TypePrim, (int)TokKind.KwNInt, -1), (reached.Kind, reached.A, hiding));
     }
 
     // The walks took the first alias of the name in the using list, not the nearest meaning of the name.
@@ -165,14 +198,17 @@ public sealed class Round12LimitCutoffTests
         return Round12RuleWitness.AcceptAsync(source.ToString(), "9\n");
     }
 
-    // Control: X is read unchecked and then checked, and the second read must not reuse the first value. The binder
-    // runs alone here, as lowering reports the same overflow at X's own declaration.
-    [Fact]
-    public void AReusedConstantKeepsItsCheckingContext()
+    // Controls: X is read unchecked and then checked, where the second read must not reuse the first value; and read
+    // checked twice, where its overflow shows once (the diagnostic bag also drops an identical second report). The
+    // binder runs alone here, as lowering reports the same overflow at X's own declaration.
+    [Theory]
+    [InlineData("unchecked(X) - X")]
+    [InlineData("X + X")]
+    public void AReusedConstantKeepsItsCheckingContext(string value)
     {
-        var front = LimitBounds.Load("""
+        var front = LimitBounds.Load($$"""
             const int X = int.MaxValue + 1;
-            const int Y = unchecked(X) - X;
+            const int Y = {{value}};
             int value = 9;
             WriteLine(F(in value));
             [return: LifetimeOf(Y)] static ref readonly int F(in int x) => ref x;

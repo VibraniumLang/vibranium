@@ -514,8 +514,9 @@ public static class SubsetCutChecker
     }
 
     // True if this evaluator has met the expression before; `answer` is then its
-    // result, "no" while it is still open. Only a circular constant definition
-    // reaches an open expression again, and the binder rejects those.
+    // result, "no" while it is still open. Only a cycle of names reaches an open
+    // expression again: a circular definition, which the binder rejects, or a false
+    // one made by the approximate owner lookup, whose members are not constant either.
     private static bool Recall(int expression, int rule, ref ConstantMemo memo, out bool answer)
     {
         answer = false;
