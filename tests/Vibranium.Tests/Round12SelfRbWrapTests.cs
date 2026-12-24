@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Text;
 using System.Threading.Tasks;
 using Vibranium.Self;
-using Interner = Vibranium.Std.Interner;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -305,28 +304,32 @@ public sealed class Round12SelfRbWrapTests
         public readonly struct P(int x) { public readonly int X = x; public int Plus(int d) => X + d; }
         """;
 
-    [Fact]
-    public Task GenericReplayKeepsWrapperReceiverBorrow() =>
-        Round12RuleWitness.RejectAsync(GenericReceiver, "VIB003", exact: true, requireNoWarnings: true);
+    // The same hold when the method returns by reference, which replays through a separate caller.
+    private const string GenericRefReceiver = """
+        WriteLine(G(Some(new P(1)), 0));
+        static int G<T>(Some<P> s, T x) => Read(in s.Value.Pick(Set(ref s)));
+        static int Read(in int n) => n;
+        static int Set(ref Some<P> s) { s = Some(new P(40)); return 5; }
+        public readonly struct P(int x)
+        {
+            public readonly int X = x;
+            [System.Diagnostics.CodeAnalysis.UnscopedRef] public ref readonly int Pick(int d) => ref X;
+        }
+        """;
 
-    [Fact]
-    public void ClosedGenericReplayHoldsWrapperReceiverThroughSet()
+    [Theory]
+    [InlineData(GenericReceiver)]
+    [InlineData(GenericRefReceiver)]
+    public Task GenericWrapperReceiverBorrow_RejectsOnAllFrontends(string program) =>
+        Round12RuleWitness.RejectAsync(program, "VIB003", exact: true, requireNoWarnings: true);
+
+    [Theory]
+    [InlineData(GenericReceiver)]
+    [InlineData(GenericRefReceiver)]
+    public void ClosedGenericReplayHoldsWrapperReceiverThroughSet(string program)
     {
-        byte[] source = Encoding.UTF8.GetBytes(GenericReceiver);
-        var sources = new SourceTable(1);
-        sources.AddFile("Program.cs"u8, source, UnitKinds.App);
-        var names = new Interner(64);
-        var tokens = new TokenArena(128);
-        var ast = new AstArena(128);
-        var lowering = new DiagnosticBag(8);
-        Lexer.LexAll(ref sources, ref names, ref tokens, ref lowering);
-        Parser.ParseAll(in sources, in tokens, ref names, ref ast, ref lowering);
-        var binder = new BinderCtx(ref names, compilingStdItself: false, hasStdUnit: false);
-        var types = new TypeTable(64);
-        var mir = new MirModuleArena(64);
-        DeclBinder.BindDeclarations(ref ast, in tokens, ref names, ref binder, ref types, ref mir, ref lowering);
-        Assert.False(lowering.HasErrors);
-        FuncLowerer.LowerAllReachable(in ast, in tokens, ref names, ref binder, ref types, ref mir, ref lowering);
+        byte[] source = Encoding.UTF8.GetBytes(program);
+        SelfRefCycleParity.Lower(source, out var tokens, out var ast, out var names, out var types, out var mir);
 
         int g = names.Intern("G"u8);
         var closed = Assert.Single(mir.Funcs.AsReadOnlySpan().ToArray(), fn =>
@@ -360,7 +363,7 @@ public sealed class Round12SelfRbWrapTests
         """, "2\n");
 
     [Fact]
-    public Task UncheckedGuardedSwitchBorrowsIndexedPlace() => Round12RuleWitness.AcceptAsync("""
+    public Task UncheckedGuardedSwitchAcceptsIndexedPlace() => Round12RuleWitness.AcceptAsync("""
         Vec<Option<int>> v = [Some(7)];
         int limit = 5;
         switch (unchecked(v[0]))

@@ -25,6 +25,8 @@ public sealed class Round12SelfRefExtensionTests
     [InlineData("Make().X.Bump();\n" + MakeBox + BumpExtension, "CS1612")]
     [InlineData("F(ref unchecked(Make().X));\nstatic void F(ref int n) { n += 1; }\n" + MakeBox, "CS1612")]
     [InlineData("unchecked(Make().X) = 2;\n" + MakeBox, "CS1612")]
+    // `unchecked` around the receiver doesn't reach the index.
+    [InlineData("Vec<int> v = [1]; unchecked(v)[int.MaxValue + 1].Bump();\n" + BumpExtension, "CS0220")]
     public Task RejectsInvalidCSharp(string source, string csharpId) => Round12SelfCSharpValidity.RejectAsync(source, csharpId);
 
     [Theory]

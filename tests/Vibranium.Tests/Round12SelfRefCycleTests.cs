@@ -49,6 +49,26 @@ internal static class SelfRefCycleParity
         }
     }
 
+    // vib-self's front half in process, for tests that read its MIR or check one function alone.
+    internal static void Lower(byte[] source, out TokenArena tokens, out AstArena ast, out Interner names,
+        out TypeTable types, out MirModuleArena mir)
+    {
+        var sources = new SourceTable(1);
+        sources.AddFile("Program.cs"u8, source, UnitKinds.App);
+        names = new Interner(64);
+        tokens = new TokenArena(128);
+        ast = new AstArena(128);
+        var lowering = new DiagnosticBag(8);
+        Lexer.LexAll(ref sources, ref names, ref tokens, ref lowering);
+        Parser.ParseAll(in sources, in tokens, ref names, ref ast, ref lowering);
+        var binder = new BinderCtx(ref names, compilingStdItself: false, hasStdUnit: false);
+        types = new TypeTable(64);
+        mir = new MirModuleArena(64);
+        DeclBinder.BindDeclarations(ref ast, in tokens, ref names, ref binder, ref types, ref mir, ref lowering);
+        Assert.False(lowering.HasErrors);
+        FuncLowerer.LowerAllReachable(in ast, in tokens, ref names, ref binder, ref types, ref mir, ref lowering);
+    }
+
     private static void AssertIds(string shape, string who, (int Exit, string Out, string Err) run, string[] expected, int writeLine, int[]? vib003Lines)
     {
         string output = run.Out + run.Err;
@@ -128,7 +148,7 @@ public sealed class Round12SelfRefCycleConservativeTests
     public async Task StackAllocationIdCollision_DoesNotSuspendRefRepointSnapshot()
     {
         // r is local 1. The second Span literal is stack allocation 1, not a borrow through r.
-        // Re-derive the collision if local or stack allocation numbering changes.
+        // Re-derive the program if the collision assertion below fails.
         // The outer re-point retains r's old exclusive loan while Pick's first argument reads the view.
         const string source = """
             Run();
@@ -145,6 +165,15 @@ public sealed class Round12SelfRefCycleConservativeTests
             }
             static ref int Pick(int value, ref int result) => ref result;
             """;
+        SelfRefCycleParity.Lower(Encoding.UTF8.GetBytes(source), out _, out var ast, out var names, out _, out var mir);
+        int run = names.Intern("Run"u8);
+        var body = Assert.Single(mir.Funcs.AsReadOnlySpan().ToArray(),
+            fn => ast.Funcs[mir.FuncInstances[fn.FuncInstId].FuncDeclId].NameId == run);
+        int r = names.Intern("r"u8);
+        int local = Assert.Single(Enumerable.Range(0, body.LocalCount), i => mir.Locals[body.LocalStart + i].NameId == r);
+        // Only Run allocates: 0 is `padding`, and `view`'s allocation must share r's number.
+        Assert.Equal(new[] { 0, local }, mir.Insts.AsReadOnlySpan().ToArray()
+            .Where(i => i.Op == MirOp.StackSpan).Select(i => i.C).Order().ToArray());
         await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync("stack-allocation-id-collision", source, "VIB003");
         SelfRefCycleParity.AssertSelfIds("stack-allocation-id-collision", source, "VIB003");
     }
@@ -157,7 +186,8 @@ public sealed class Round12SelfRefCycleControlTests
     public void SelfControlRow_HasStage0Ids(string shape, string source, string ids) =>
         SelfRefCycleParity.AssertSelfIds(shape, source,
             shape == Round12RefCycleTests.OpenGenericIdentityRow ? "VIB003" : ids,
-            Round12RefCycleTests.ControlVib003Lines(shape));
+            // vib-self's own rejection of that row is at `r2.V = 5;`.
+            shape == Round12RefCycleTests.OpenGenericIdentityRow ? [9] : Round12RefCycleTests.ControlVib003Lines(shape));
 
     [Fact]
     public async Task UnwrapMutSiblingFields_PinKnownIntrinsicPathDifference()
