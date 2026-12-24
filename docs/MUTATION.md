@@ -330,7 +330,7 @@ last third found two new families.
   the shape that holds a `Vec<int>`, LSan reports no leak.
 * **Earlier families.** None of the S1–S6 or O1–O5 families reappeared.
 
-These shapes await a separate fix in the self front end (self-fix-x); the oracle does not fix them. Their repros wait
+These shapes await a separate fix in the self front end; the oracle does not fix them. Their repros wait
 in `eng/mutation/corpus/pending/`. That directory is not gated, and its files move into the corpus when the fix lands.
 
 **Stage-0 and Analyzer crash (found by hand, not by the campaign).** On a non-int enum constant that does not fit in
@@ -590,14 +590,14 @@ Outputs per run: `report.md` (summary, growth, defects by first key, warning-onl
 Analyzer accepts, operator families), `defect-table.md`, `findings.jsonl`, `statistics.json` and `settings.json`.
 
 The solution entry (`eng/mutation/Vibranium.Mutation.csproj` in `Vibranium.slnx`) builds the tool with the rest of
-the tree. CI runs, after the conformance fuzzer:
+the tree. In CI the job `mutation` runs the tool's self-test and then the gate:
 
 ```yaml
-      - name: Mutation diagnostic regression gate (empty known-open list, not release sign-off)
+      - name: Mutation diagnostic regression gate (not release sign-off)
         env:
           MUTATION_SKIP_BUILD: "1"
         run: ./eng/mutation/run-mutation.sh ci
 ```
 
-To gate the native compiler as well, run the same step with `--self` pointing at `vib-stage2` from the bootstrap
-job's output directory.
+CI gates only the managed `vib-self`. To gate the native compiler as well, build `vib-stage2` with
+`eng/bootstrap/bootstrap.sh` and pass it with `--self` (§3).
