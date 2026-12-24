@@ -1003,6 +1003,17 @@ public sealed class Round12OutLeakTests
 
     public static IEnumerable<object[]> BoundaryAndControlPositiveRows()
     {
+        yield return ["moved-out-then-move-disjoint", """
+            Box y = new Box(1);
+            Consume(y);
+            Box other = new Box(2);
+            WriteLine(FMove(out y, other));
+            WriteLine(y.V);
+            static void Consume(Box b) { }
+            static int FMove(out Box dst, Box old) { dst = new Box(7); return old.V; }
+            sealed class Box(int v) { public int V = v; }
+            """, "2\n7\n", 0, ""];
+
         yield return ["nl01-init-struct-field-out", """
             var s = new BoxPair(new Box(1), new Box(2));
             long r = H.F(out s.A, 2);
@@ -1261,6 +1272,15 @@ public sealed class Round12OutLeakTests
 
     public static IEnumerable<object[]> RejectRows()
     {
+        yield return ["moved-out-then-move-same-local", """
+            Box y = new Box(1);
+            Consume(y);
+            WriteLine(FMove(out y, y));
+            static void Consume(Box b) { }
+            static int FMove(out Box dst, Box old) { dst = new Box(7); return old.V; }
+            sealed class Box(int v) { public int V = v; }
+            """, "VIB001,VIB003"];
+
         yield return ["neg01-same-type-read", """
             int y = 1;
             WriteLine(H.FInt(out y, y));
@@ -1608,6 +1628,12 @@ public sealed class Round12OutLeakTests
             Vec<int> v = [1, 2];
             WriteLine(TakeVS3(out v, v.AsSpan(), 2));
             static long TakeVS3(out Vec<int> v, Span<int> s, int k) { v = [3]; return v.Count + s.Length + k; }
+            """, "VIB002"];
+
+        yield return ["e09-overlap-out-vec-as-rospan", """
+            Vec<int> v = [1, 2, 3];
+            WriteLine(F(out v, v.AsReadOnlySpan()));
+            static int F(out Vec<int> a, ReadOnlySpan<int> s) { a = [9]; return s[0]; }
             """, "VIB002"];
 
         yield return ["e09b-overlap-out-vec-as-rospan-3arg", """

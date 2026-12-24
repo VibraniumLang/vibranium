@@ -3820,7 +3820,14 @@ public sealed class Round12RefCycleTests
 
     private const string DistinctResultsRow = "fp-call-distinct-results-prefixed";
 
-    internal static int[] ControlVib003Lines(string shape) => shape == DistinctResultsRow ? [4, 5] : [];
+    private const string JoinedDeepSiblingRow = "fp-local-depth4-joined-siblings";
+    internal const string OpenGenericIdentityRow = "fp-call-identity-open-caller-known-self-open-callee-seal";
+
+    internal static int[] ControlVib003Lines(string shape) => shape switch
+    {
+        DistinctResultsRow or JoinedDeepSiblingRow => [4, 5],
+        _ => [],
+    };
 
     private static string DeepLocal(string body, string extra = "") => $$"""
         var value = new L1(new L2(new L3(new L4(1, 2), 3), 4), 5);
@@ -3830,6 +3837,25 @@ public sealed class Round12RefCycleTests
         public struct L3(L4 c, int s3) { public L4 C = c; public int S3 = s3; }
         public struct L2(L3 b, int s2) { public L3 B = b; public int S2 = s2; }
         public struct L1(L2 a, int s1) { public L2 A = a; public int S1 = s1; }
+        """;
+
+    private static string OpenCallerIdentityWitness(string callTypeArgs, string declarationTypeArgs) => $$"""
+        Run<int>();
+        static void Run<T>()
+        {
+            var p0 = new Pair(None, 0);
+            var p = new Pair(Some(new Box(new Pair(None, 2))), 1);
+            ref readonly Pair ro = ref p0;
+            ref Pair r2 = ref ChooseP{{callTypeArgs}}(ref p, in ro);
+            if (r2.X.AsRef() is Some<Box>(var bx)) ro = ref bx.P;
+            r2.V = 5;
+            WriteLine(ro.V);
+            WriteLine(p.V);
+        }
+        [return: LifetimeOf("s", "r")]
+        static ref Pair ChooseP{{declarationTypeArgs}}(ref Pair s, in Pair r) => ref s;
+        public struct Pair(Option<Box> x, int v) { public Option<Box> X = x; public int V = v; }
+        public sealed class Box(Pair p) { public Pair P = p; }
         """;
 
     private const string DeepRefAdd = "static int Add(ref int a, ref int b) { a += 1; return a + b; }";
@@ -3842,6 +3868,13 @@ public sealed class Round12RefCycleTests
             "ref readonly int ro = ref value.A.B.C.X; value.A.B.C = new L4(8, 9); WriteLine(ro);"), "VIB003"];
         yield return ["fp-local-depth4-ref-args-same", DeepLocal(
             "WriteLine(Add(ref value.A.B.C.X, ref value.A.B.C.X));", DeepRefAdd), "VIB002"];
+        yield return [JoinedDeepSiblingRow, DeepLocal("""
+            ref readonly int ro = ref value.A.B.C.X;
+            if (value.S1 > 0) ro = ref value.A.B.C.Y;
+            value.A.B.C.X = 7;
+            value.A.B.C.Y = 8;
+            WriteLine(ro);
+            """), "VIB003"];
         // D4 with a common two-field prefix: refinement of a summary is not an exact chain.
         yield return ["fp-reborrow-depth4-sibling", DeepLocal(
             "ref L1 r = ref value; ref int a = ref r.A.B.C.X; r.A.B.C.Y = 7; WriteLine(a);"), "VIB003"];
@@ -3867,24 +3900,8 @@ public sealed class Round12RefCycleTests
             static ref Pair GetB(ref Middle m) => ref m.B;
             {{CallPairTypes}}
             """, "VIB003"];
-        yield return ["fp-call-identity-open-caller", """
-            Run<int>();
-            static void Run<T>()
-            {
-                var p0 = new Pair(None, 0);
-                var p = new Pair(Some(new Box(new Pair(None, 2))), 1);
-                ref readonly Pair ro = ref p0;
-                ref Pair r2 = ref ChooseP(ref p, in ro);
-                if (r2.X.AsRef() is Some<Box>(var bx)) ro = ref bx.P;
-                r2.V = 5;
-                WriteLine(ro.V);
-                WriteLine(p.V);
-            }
-            [return: LifetimeOf("s", "r")]
-            static ref Pair ChooseP(ref Pair s, in Pair r) => ref s;
-            public struct Pair(Option<Box> x, int v) { public Option<Box> X = x; public int V = v; }
-            public sealed class Box(Pair p) { public Pair P = p; }
-            """, ""];
+        yield return ["fp-call-identity-open-caller", OpenCallerIdentityWitness("", ""), ""];
+        yield return [OpenGenericIdentityRow, OpenCallerIdentityWitness("<T>", "<U>"), ""];
         yield return ["c08-no-repoint-parent-read-child-live", """
             Option<Node> a = Some(new Node(1, Some(new Node(2, None))));
             ref Option<Node> rx = ref a;

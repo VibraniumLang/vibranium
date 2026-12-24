@@ -111,7 +111,7 @@ internal static class Round12RuleWitness
             var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round12Witness", includeStd: includeStd);
             var floor = requireNoWarnings ? DiagnosticSeverity.Warning : DiagnosticSeverity.Error;
             var csharp = compilation.GetDiagnostics().Where(d => d.Severity >= floor).ToArray();
-            Assert.True(csharp.Length == 0, (requireNoWarnings ? "an accept witness must compile without C# warnings:\n" : "a witness must be C#-valid:\n") + string.Join("\n", csharp.Select(d => d.ToString())));
+            Assert.True(csharp.Length == 0, (requireNoWarnings ? "a witness must compile without C# warnings:\n" : "a witness must be C#-valid:\n") + string.Join("\n", csharp.Select(d => d.ToString())));
             var stage0 = VibraniumFrontend.CompileAndCheck(compilation);
             var analyzer = await compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer())).GetAnalyzerDiagnosticsAsync();
             var args = new List<string> { Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src };
@@ -135,9 +135,9 @@ internal static class Round12RuleWitness
     // REJECT witness for a VIB rule. Every frontend reports `id`; the Analyzer and Stage-0 report the same ID set
     // (AGENTS.md rule 3). Unless the program contains a banned or cut construct, vib-self reports the same set too
     // (SPEC §4 diagnostic parity). With `message`, every frontend reports exactly that message.
-    internal static async Task RejectAsync(string source, string id, string? message = null, bool banned = false, string fileName = "Program.cs", bool exact = false)
+    internal static async Task RejectAsync(string source, string id, string? message = null, bool banned = false, string fileName = "Program.cs", bool exact = false, bool requireNoWarnings = false)
     {
-        var result = await CheckAllAsync(source, fileName);
+        var result = await CheckAllAsync(source, fileName, requireNoWarnings: requireNoWarnings);
         if (exact)
         {
             Assert.Equal(new[] { id }, result.Stage0);

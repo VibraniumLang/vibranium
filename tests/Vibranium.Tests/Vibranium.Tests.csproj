@@ -18,5 +18,6 @@
     <ProjectReference Include="..\..\src\Vibranium.Analyzer\Vibranium.Analyzer.csproj" />
     <ProjectReference Include="..\..\src\Vibranium.Backend.Llvm\Vibranium.Backend.Llvm.csproj" />
     <ProjectReference Include="..\..\src\vib\vib.csproj" />
+    <ProjectReference Include="..\..\src\vib-self\VibraniumSelfCompiler.csproj" />
   </ItemGroup>
 </Project>

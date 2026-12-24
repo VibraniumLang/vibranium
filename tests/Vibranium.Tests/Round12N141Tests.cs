@@ -28,26 +28,24 @@ namespace Vibranium.Tests;
 // Fix: a carrier that takes new loans overlapping a live reservation's reserved loans records ReservedOverlap(reservation),
 // and LoansInForce keeps such a carrier's loans in force at that reservation's activation.
 //
-// Exact referent (Seat 2 Opus review, P0-1 and P1-1): narrowing a reserved or stored place by the fields taken through its
+// Exact referent: narrowing a reserved or stored place by the fields taken through its
 // carrier is sound only on a loan whose path IS the carrier's referent (Loan.IsExactReferent: a borrow's own place loan, and a
 // loan passed through a bare `*r`). A loan inherited through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent
 // `o.F`) or returned by a call or an intrinsic (`GetF(ref o)`) is only a prefix: `o` + `.B` named `o.B`, disjoint from the real
 // `o.F.B`, so the store freed a buffer a live holder still pointed into. w1c, w1s, w1t (an ancestor `ro` re-pointed in the
 // window) and w2, w2m, w3 (a plain holder `q`/`rm`, no `in` origin, pre-existing on the base) pin that hole shut.
 //
-// Rows are checked on Stage-0 and on the Analyzer only. They do NOT run vib-self: this branch has no self-fix-refcycle, so
-// vib-self does not yet reject (or accept) all of them. Once PR #4 and this PR have both merged, the rejected rows can move to
-// Round12RuleWitness.RejectAsync(source, "VIB003", exact: true) and the sound rows to Round12RuleWitness.AcceptAsync.
+// The N142 call-result row is checked on all three frontends. The remaining rows pin Stage-0 and the Analyzer only.
 //
 // Guards that this PR must not move live in other suites and run unchanged: u10, u12, y07, y08, y18 and z28 (a shared ancestor
 // re-pointed BEFORE the statement, which a literal exclusivity-tagged port of the self rule would reject) and n05 (a ChooseS
 // re-point back) in Round12RefCycleTests; the 101 pinned conservative rows and the 132 use-after-free rows can only gain VIB003.
 //
-// The rejected witnesses a-e2 are PR #4's texts (Round12SelfRefCycleTests, a7f2fbf) verbatim. d3, e3 and x1-x8 are this PR's
-// own cousins; r1 pins that an exclusive (mutable ref) origin was never a hole. s8, fp1, fp1d, fp2 and fp3 are sound programs
+// The rejected witnesses a-e2 also appear in Round12SelfRefCycleTests. d3, e3 and x1-x8 use related shapes; r1 pins that an
+// exclusive (mutable ref) origin was never a hole. s8, fp1, fp1d, fp2, fp3 and the join-* rows are sound programs
 // that Roslyn rejects (VIB003) because a loan it holds is a prefix of the referent (a call return, or a borrow copied through
-// the receiver) or a flow capture is not narrowed; vib-self accepts fp1-fp3 (ruling Q5). s8d is the direct-ref twin of s8 and
-// stays accepted: every loan on its chain is an exact referent.
+// the receiver) or a flow capture is not narrowed; vib-self accepts fp1-fp3. The join rows check that either arm's prefix
+// survives the join. s8d is the direct-ref twin of s8 and stays accepted: every loan on its chain is an exact referent.
 public sealed class Round12N141Tests
 {
     private const string V3 = """
@@ -349,14 +347,14 @@ public sealed class Round12N141Tests
             ChooseVFn), "VIB003"];
     }
 
-    // Rejected: a store through a ref whose loans are only PREFIXES of its referent (Seat 2 Opus P0-1 / P1-1 / W3). The ref is
+    // Rejected: a store through a ref whose loans are only prefixes of its referent. The ref is
     // derived through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`) or returned by a call
     // (`GetF(ref o)`). Extending `o` by the stored field `.B` named `o.B`, disjoint from the real `o.F.B` that a holder
     // re-pointed in the window borrows, so the store freed a buffer the holder still read (a heap use-after-free natively).
     // Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and the Analyzer: exactly {VIB003}.
     public static IEnumerable<object[]> ExactReferentRows()
     {
-        // w1c: the flow-capture form (a branching right-hand side). Accepted at c96394e through the reserved-side narrowing.
+        // w1c: the flow-capture form (a branching right-hand side). Narrowing the reserved side wrongly accepts this row.
         yield return ["w1c-field-hop-flow-capture", Prog(OBase,
             "ref H r2 = ref r1.F;",
             "bool f = true;",
@@ -392,17 +390,21 @@ public sealed class Round12N141Tests
             "rm = 99;",
             "WriteLine(o.F.B[0]);",
             MkFn, HType, OType)];
-        // w3: a ref returned by a call. GetF's loan is the whole `o` (a modular call is a prefix: its body is not seen), and
-        // `o` + `.B` named o.B again.
-        yield return ["w3-call-returned-subfield", Prog(OPlain,
-            "ref readonly int q = ref z;",
-            "ref H r2 = ref GetF(ref o);",
-            "r2.B = Mk((q = ref o.F.B[0]) + 1);",
-            "WriteLine(q);",
-            GetFFn, MkFn, HType, OType)];
     }
 
-    // Sound programs that Roslyn rejects on purpose (ruling Q5). The holder `ro` is re-pointed to a sibling of the reserved
+    // w3: GetF returns a field of o. Its result loan must keep the whole o as a prefix, not narrow to o.B.
+    private static string CallReturnedSubfieldWitness => Prog(OPlain,
+        "ref readonly int q = ref z;",
+        "ref H r2 = ref GetF(ref o);",
+        "r2.B = Mk((q = ref o.F.B[0]) + 1);",
+        "WriteLine(q);",
+        GetFFn, MkFn, HType, OType);
+
+    [Fact]
+    public Task N142_CallReturnedSubfieldRejectsConflictingWrite() =>
+        Round12RuleWitness.RejectAsync(CallReturnedSubfieldWitness, "VIB003", exact: true, requireNoWarnings: true);
+
+    // Sound programs that Roslyn conservatively rejects. The holder `ro` is re-pointed to a sibling of the reserved
     // field, but a loan involved is only a prefix of its referent, and a prefix is compared whole: it overlaps the reserved
     // field. fp2 and fp3: the loans `ro` copies through the receiver are whole-owner paths (ComputeLoansForPlaceBorrow narrows
     // only an assignment-target snapshot of an exact referent); vib-self narrows them and accepts both rows. s8 and fp1: the
@@ -710,6 +712,90 @@ public sealed class Round12N141Tests
             [return: LifetimeOf("s", "r")]
             static Span<int> ChooseS(Span<int> s, in int r) => s;
             """, "10\n5\n"];
+    }
+
+    [Theory]
+    [InlineData(nameof(MirStatement.Assign), true)]
+    [InlineData(nameof(MirStatement.Assign), false)]
+    [InlineData(nameof(MirStatement.Call), true)]
+    [InlineData(nameof(MirStatement.Call), false)]
+    [InlineData(nameof(MirStatement.Intrinsic), true)]
+    [InlineData(nameof(MirStatement.Intrinsic), false)]
+    public void WholeViewStoreIntoAncestor_ConflictsAtActivationOnlyForReservedOrigin(string store, bool borrowsReserved)
+    {
+        var span = new VibraniumSpan("whole-view-store", 0, 1, 1, 1);
+        var activation = span with { Start = 1, Column = 2 };
+        var vec = new MirType.VecType(MirType.Int32);
+        var view = new MirType.SpanType(MirType.Int32, IsReadOnly: true);
+        var mutableRef = new MirType.RefType(vec, true);
+        var owner = MirPlace.Local(0);
+        var other = MirPlace.Local(1);
+        var holder = MirPlace.Local(2);
+        var receiver = new MirPlace(3, [new MirProjection.Deref(vec)]);
+        var reserved = new MirPlace(4, [new MirProjection.Deref(vec)]);
+        var length = MirPlace.Local(5);
+        var source = borrowsReserved ? owner : other;
+        var module = new MirModule();
+        var signature = new MirFunctionSignature("Store", "Store",
+            [new("owner", vec, MirPassKind.ByValue, false, false), new("other", vec, MirPassKind.ByValue, false, false),
+             new("holder", view, MirPassKind.ByValue, false, false)], MirType.Int32, false, false);
+        module.Signatures["Choose"] = new("Choose", "Choose",
+            [new("owner", vec, MirPassKind.Ref, false, false), new("other", vec, MirPassKind.In, false, false),
+             new("holder", view, MirPassKind.ByValue, false, false)], vec, ReturnsByRef: true, ReturnRefIsMutable: true);
+        var locals = new List<MirLocal>
+        {
+            Local(owner, "owner", vec, isParam: true),
+            Local(other, "other", vec, isParam: true),
+            Local(holder, "holder", view, isParam: true),
+            Local(receiver, "receiver", mutableRef),
+            Local(reserved, "reserved", mutableRef, isTemp: true),
+            Local(length, "length", MirType.Int32),
+        };
+        var statements = new List<MirStatement>
+        {
+            new MirStatement.Call(null, receiver.LocalId, true, "Choose",
+                [new(MirPassKind.Ref, null, owner, span), new(MirPassKind.In, null, other, span),
+                 new(MirPassKind.ByValue, new MirOperand.CopyOrMove(holder, view, span), null, span)], span),
+            new MirStatement.BindRef(reserved.LocalId, true, receiver, span, IsTwoPhaseBorrow: true),
+        };
+        switch (store)
+        {
+            case nameof(MirStatement.Assign):
+                var scratch = new MirType.StructType("Scratch", IsRefStruct: true);
+                module.Structs.Add(scratch.Name, new MirStructDef(scratch.Name, false, true, false, [new("View", view, false)]));
+                var field = new MirPlace(locals.Count, [new MirProjection.Field("View", 0, view, false, false)]);
+                locals.Add(Local(field, "scratch", scratch));
+                statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.VecAsReadOnlySpan, field, null, false, [], [source], view, span));
+                statements.Add(new MirStatement.Assign(holder, new MirRvalue.Use(new MirOperand.CopyOrMove(field, view, span)), span));
+                break;
+            case nameof(MirStatement.Call):
+                module.Signatures["View"] = new("View", "View", [new("v", vec, MirPassKind.In, false, false)], view, false, false);
+                statements.Add(new MirStatement.Call(holder, null, false, "View", [new(MirPassKind.In, null, source, span)], span));
+                break;
+            case nameof(MirStatement.Intrinsic):
+                statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.VecAsReadOnlySpan, holder, null, false, [], [source], view, span));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(store));
+        }
+        statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.VecClear, null, null, false, [], [reserved], MirType.Void, activation));
+        statements.Add(new MirStatement.Intrinsic(MirIntrinsicKind.SpanLength, length, null, false, [], [holder], MirType.Int32, span));
+        var block = new MirBasicBlock(0, statements, new MirTerminator.Return(new MirOperand.CopyOrMove(length, MirType.Int32, span), null, span));
+        var diagnostics = BorrowAndMoveAnalyzer.AnalyzeFunction(module, new MirFunction(signature, false, locals, [block], span));
+
+        if (!borrowsReserved)
+        {
+            Assert.Empty(diagnostics);
+            return;
+        }
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(VibraniumDiagnosticIds.ConflictWithActiveBorrow, diagnostic.Id);
+        Assert.Equal(activation, diagnostic.Span);
+
+        MirLocal Local(MirPlace place, string name, MirType type, bool isParam = false, bool isTemp = false) =>
+            new(place.LocalId, name, type, isParam, MirPassKind.ByValue, IsScoped: false, IsUsingVar: false,
+                IsRefLocal: type is MirType.RefType, IsRefMutable: type is MirType.RefType { IsMutable: true },
+                IsPatternBinding: false, IsCompilerTemp: isTemp, span);
     }
 
     [Fact]
