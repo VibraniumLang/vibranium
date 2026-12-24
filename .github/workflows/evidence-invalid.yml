@@ -1,0 +1,157 @@
+name: Evidence Invalid C#
+
+# Release evidence only: runs on temporary branches and is never merged. See eng/evidence/README.md.
+on:
+  push:
+    branches:
+      - "tmp/evidence-invalid*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: "${{ steps.matrix.outputs.matrix }}"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tree is the release commit
+        run: |
+          set -euo pipefail
+          bash eng/evidence/check-tree.sh
+
+      - name: Make the job matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          matrix="$(python3 eng/evidence/invalid.py matrix)"
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  stage2:
+    name: Bootstrap vib-stage2
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Bootstrap
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/stage2" ./eng/bootstrap/bootstrap.sh --skip-benchmark
+          test -x "$RUNNER_TEMP/stage2/vib-stage2"
+          sha256sum "$RUNNER_TEMP/stage2/vib-stage2" | cut -d ' ' -f 1
+
+      - name: Upload vib-stage2
+        uses: actions/upload-artifact@v7
+        with:
+          name: vib-stage2
+          path: "${{ runner.temp }}/stage2/vib-stage2"
+          if-no-files-found: error
+          overwrite: true
+
+  campaign:
+    name: "Campaign ${{ matrix.slot }}"
+    needs: [plan, stage2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: "${{ fromJSON(needs.plan.outputs.matrix) }}"
+    env:
+      SLOT: "${{ matrix.slot }}"
+      COMPILER: "${{ matrix.compiler }}"
+      SEED: "${{ matrix.seed }}"
+      LIMIT: "${{ matrix.limit }}"
+      BASES: "${{ matrix.bases }}"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Download vib-stage2
+        if: "${{ matrix.compiler == 'native' }}"
+        uses: actions/download-artifact@v8
+        with:
+          name: vib-stage2
+          path: "${{ runner.temp }}/stage2"
+
+      # The campaign exits 1 on a wrong verdict and 2 on a crash; invalid.py reads the reason from the results.
+      - name: Campaign and native evidence
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/invalid"
+          mkdir -p "$work"
+          self=()
+          if [[ "$COMPILER" == native ]]; then
+              chmod +x "$RUNNER_TEMP/stage2/vib-stage2"
+              self=(--self "$RUNNER_TEMP/stage2/vib-stage2")
+          fi
+          status=0
+          ./eng/mutation/run-mutation.sh campaign --output "$work/results" --seed "$SEED" --limit "$LIMIT" \
+              --seeds-per-group "$BASES" --per-operator 3 --reduce-rejected 0 --workers 4 "${self[@]}" \
+              2>&1 | tee "$work/campaign.log" || status=$?
+          asan=0
+          MUTATION_SKIP_BUILD=1 ./eng/mutation/run-mutation.sh asan "$work/results" --per-id 3 "${self[@]}" \
+              2>&1 | tee "$work/asan.log" || asan=$?
+          python3 eng/evidence/invalid.py job --dir "$work" --slot "$SLOT" --compiler "$COMPILER" --seed "$SEED" \
+              --limit "$LIMIT" --status "$status" --asan-status "$asan" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: "invalid-${{ matrix.slot }}"
+          path: "${{ runner.temp }}/invalid"
+          if-no-files-found: error
+          overwrite: true
+
+  total:
+    name: Total
+    needs: [plan, stage2, campaign]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "invalid-*"
+          path: results
+
+      - name: Add up the results
+        env:
+          CAMPAIGN_RESULT: "${{ needs.campaign.result }}"
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          status=0
+          python3 eng/evidence/invalid.py total --dir results > results/total.out || status=$?
+          cat results/total.out | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$status" -eq 0
+          test "$CAMPAIGN_RESULT" = success
+
+      - name: Upload the total
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: total-invalid
+          path: results/total.md
+          if-no-files-found: error
+          overwrite: true

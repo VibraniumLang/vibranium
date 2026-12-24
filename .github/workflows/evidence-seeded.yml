@@ -1,0 +1,114 @@
+name: Evidence Seeded Bugs
+
+# Release evidence only: runs on temporary branches and is never merged. See eng/evidence/README.md.
+on:
+  push:
+    branches:
+      - "tmp/evidence-seeded*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: "${{ steps.matrix.outputs.matrix }}"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the tree and that every bug applies to it
+        run: |
+          set -euo pipefail
+          bash eng/evidence/check-tree.sh
+          python3 eng/evidence/seed-bug.py verify | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Make the job matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          matrix="$(python3 eng/evidence/seed-bug.py matrix)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  bug:
+    name: "${{ matrix.id }}"
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: "${{ fromJSON(needs.plan.outputs.matrix) }}"
+    env:
+      BUG: "${{ matrix.id }}"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Plant the bug
+        run: |
+          set -euo pipefail
+          python3 eng/evidence/seed-bug.py plant "$BUG"
+
+      # Green means that every step ran to its end, not that the bug was caught: the Total job says that.
+      - name: Build and run the conformance steps
+        run: |
+          set -euo pipefail
+          python3 eng/evidence/seed-bug.py run "$BUG" --out "$RUNNER_TEMP/seeded"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: "seeded-${{ matrix.id }}"
+          path: "${{ runner.temp }}/seeded"
+          if-no-files-found: error
+          overwrite: true
+
+  total:
+    name: Total
+    needs: [plan, bug]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "seeded-*"
+          path: results
+
+      - name: Compute the recall
+        env:
+          PLAN_RESULT: "${{ needs.plan.result }}"
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          status=0
+          python3 eng/evidence/seed-bug.py total --dir results > results/total.out || status=$?
+          cat results/total.out | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$status" -eq 0
+          test "$PLAN_RESULT" = success
+
+      - name: Upload the total
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: total-seeded
+          path: |
+            results/total.md
+            results/total.json
+          if-no-files-found: error
+          overwrite: true
