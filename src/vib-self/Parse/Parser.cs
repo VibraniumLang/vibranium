@@ -2214,7 +2214,7 @@ public static class Parser
         {
             ParamDecl pd = ast.Params[ctor.ParamStart + p];
             // A member of the type hides the parameter in every member body.
-            if (DeclBinder.FindOwnerMember(pd.NameId, declId, 0, in ast, in names).Kind != DeclBinder.MemberNone ||
+            if (DeclBinder.FindOwnerMember(pd.NameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone ||
                 !IsPrimaryParamCapturedInInstanceMembers(in pd, in td, in ast, in names, ref shadowed))
             {
                 continue;
@@ -2287,12 +2287,11 @@ public static class Parser
         {
             TypeDecl td = ast.Types[t];
             if (td.NameId != typeNameId || td.TypeParamCount != 0 ||
-                DeclBinder.FindOwnerMember(memberNameId, t, 0, in ast, in names).Kind == DeclBinder.MemberNone)
+                DeclBinder.FindOwnerMember(memberNameId, t, 0, 0, in ast, in names).Kind == DeclBinder.MemberNone)
             {
                 continue;
             }
-            int instance = DeclBinder.FindOwnerMember(memberNameId, t, DeclFlags.Static, in ast, in names).Kind;
-            if (instance == DeclBinder.MemberField || instance == DeclBinder.MemberProperty || instance == DeclBinder.MemberMethod) return false;
+            if (DeclBinder.HasInstanceMember(memberNameId, t, in ast, in names)) return false;
             found = true;
         }
         return found;

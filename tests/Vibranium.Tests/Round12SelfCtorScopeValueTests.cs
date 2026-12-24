@@ -1,0 +1,162 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace Vibranium.Tests;
+
+// A bare name, and the `Name` of `Name.X`, mean in vib-self the declaration C# picks, for reads and folds alike
+// (N67, N85, N149). Expected output and C# errors are .NET's.
+public sealed class Round12SelfCtorScopeValueTests
+{
+    public static IEnumerable<object[]> Accepted()
+    {
+        yield return ["n85-property-over-outer-const", """
+            WriteLine(new Outer.Inner().Read());
+            static class Outer
+            {
+                public const int K = 100;
+                public class Inner
+                {
+                    int K => 2;
+                    public int Read() => K + 1;
+                }
+            }
+            """, "3\n"];
+        yield return ["n85-primary-parameter-over-outer-const", """
+            WriteLine(new Outer.C(2).Read());
+            static class Outer
+            {
+                public const int K = 100;
+                public class C(int K) { public int Read() => K; }
+            }
+            """, "2\n"];
+        yield return ["n67-field-over-outer-const", """
+            WriteLine(new O.C().Read());
+            static class O
+            {
+                public const int n = 9;
+                public class C { public int n = 3; public int Read() => n; }
+            }
+            """, "3\n"];
+        yield return ["n149-member-named-like-unrelated-type", """
+            WriteLine(new C().R());
+            WriteLine(new D().R());
+            public static class Box { public const int N = 9; }
+            public struct Foo { public int N; public Foo(int n) { N = n; } }
+            public class C { public Foo Box => new Foo(3); public int R() => Box.N; }
+            public class D { public Foo Box = new Foo(3); public int R() => Box.N + 1; }
+            """, "3\n4\n"];
+        yield return ["property-named-like-its-type", """
+            WriteLine(new C().R());
+            public struct Point { public const int Zero = 0; public int X; public Point(int x) { X = x; } }
+            public class C { public Point Point => new Point(5); public int R() => Point.X + Point.Zero; }
+            """, "5\n"];
+        yield return ["nearer-static-property-import-over-outer-const", """
+            using static Lib.Far;
+            WriteLine(App.T.F());
+            namespace Lib
+            {
+                static class Far { public const int K = 9; }
+                static class Near { public static int K => 3; }
+            }
+            namespace App
+            {
+                using static Lib.Near;
+                static class T { public static int F() => K + 1; }
+            }
+            """, "4\n"];
+    }
+
+    [Theory]
+    [MemberData(nameof(Accepted))]
+    public async Task ValueNamesMatchCSharp(string name, string source, string expected)
+    {
+        await Round12RuleWitness.AcceptAsync(source, expected);
+        SelfRefCycleParity.AssertSelfIds(name, source, "", expectedStdout: expected);
+    }
+
+    private const string NotConstantField = "Initializer of 'const' field must be a compile-time constant expression (CS0133).";
+    private const string Unresolved = "Unresolved or captured identifier in Vibranium.";
+
+    // vib-self accepted each of these. The diagnostic is reported at the /*at*/ mark.
+    public static IEnumerable<object[]> CSharpInvalid()
+    {
+        yield return ["member-over-type-root-in-const", """
+            WriteLine(1);
+            static class Box { public const int N = 9; }
+            static class C
+            {
+                public static int Box => 1;
+                public const int /*at*/X = Box.N;
+            }
+            """, "CS1061", NotConstantField];
+        yield return ["static-body-primary-parameter-over-outer-const", """
+            WriteLine(Outer.C.F());
+            static class Outer
+            {
+                public const int K = 9;
+                public class C(int K) { public static int F() => /*at*/K; }
+            }
+            """, "CS9105", Unresolved];
+        yield return ["child-namespace-over-imported-const", """
+            using static Lib.Far;
+            WriteLine(App.T.F());
+            namespace App.K { class Z { } }
+            namespace Lib { static class Far { public const int K = 9; } }
+            namespace App { static class T { public static int F() => /*at*/K; } }
+            """, "CS0118", Unresolved];
+        yield return ["alias-over-imported-const", """
+            using static Lib.Far;
+            using K = Lib.Other;
+            WriteLine(T.F());
+            namespace Lib
+            {
+                static class Far { public const int K = 9; }
+                static class Other { }
+            }
+            static class T { public static int F() => /*at*/K; }
+            """, "CS0119", Unresolved];
+        yield return ["top-level-local-over-imported-const", """
+            using static A;
+            int K = 5;
+            WriteLine(K);
+            WriteLine(T.F());
+            static class A { public const int K = 9; }
+            static class T { public static int F() => /*at*/K; }
+            """, "CS8801", Unresolved];
+    }
+
+    [Theory]
+    [MemberData(nameof(CSharpInvalid))]
+    public async Task ValueNamesRejectWhatCSharpRejects(string name, string markedSource, string csharpId, string message)
+    {
+        const string mark = "/*at*/";
+        int start = markedSource.IndexOf(mark, StringComparison.Ordinal);
+        string source = markedSource.Remove(start, mark.Length);
+        int line = 1 + source[..start].Count(c => c == '\n');
+        int column = start - source.LastIndexOf('\n', start);
+        await Round12SelfCSharpValidity.RejectAsync(source, csharpId);
+
+        string temp = Directory.CreateTempSubdirectory("vibranium-value-names-").FullName;
+        try
+        {
+            string path = Path.Combine(temp, "Program.cs");
+            File.WriteAllText(path, source);
+            foreach (var (driver, command, prefix) in LimitBounds.Drivers())
+            {
+                var (exit, output, error) = Round12RuleWitness.Run(command, null, [.. prefix, "check", path, "--sysroot", LimitBounds.Src]);
+                Assert.True(exit == 1, $"{name}: {driver} exit {exit}:\n{output}{error}");
+                Assert.Equal(new[] { $"({line},{column}): error VIB000: {message}" },
+                    Regex.Matches(output + error, @"\(\d+,\d+\): error VIB\d{3}: [^\r\n]*").Select(match => match.Value).ToArray());
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+}
