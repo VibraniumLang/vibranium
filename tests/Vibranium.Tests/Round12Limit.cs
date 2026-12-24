@@ -1,0 +1,218 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Vibranium.Tests;
+
+// Runs the Round12LimitProfiles programs. Every compiler runs in its own child process, so a stack overflow or a hang
+// is a failure of one row that names the profile, the compiler and what happened, and never takes the test host down.
+// VIBRANIUM_TEST_STAGE2 adds the bootstrapped native compiler to the check rows.
+internal static class Round12Limit
+{
+    // Check deadlines: part of what is measured.
+    private static readonly TimeSpan Stage0Deadline = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan SelfDeadline = TimeSpan.FromSeconds(60);
+
+    // Hang guards for the execution rows, which are not timed against a limit.
+    private static readonly TimeSpan BuildDeadline = TimeSpan.FromSeconds(240);
+    private static readonly TimeSpan RunDeadline = TimeSpan.FromSeconds(30);
+
+#if DEBUG
+    private const string Configuration = "Debug";
+#else
+    private const string Configuration = "Release";
+#endif
+
+    private static readonly object SummaryLock = new();
+
+    private static string Root => Round11AuditAssertions.RepoRoot;
+    private static string Src => Path.Combine(Root, "src");
+    private static string Dotnet => Round11AuditAssertions.DotnetExe;
+    private static string Vib => Path.Combine(Src, "vib", "bin", Configuration, "net11.0", "vib.dll");
+    private static string Tool => Path.Combine(Root, "eng", "conformance", "bin", Configuration, "net11.0", "vib-conformance.dll");
+
+    private static string? Stage2 =>
+        Environment.GetEnvironmentVariable("VIBRANIUM_TEST_STAGE2") is { Length: > 0 } stage2 ? stage2 : null;
+
+    private sealed record Step(string Command, int Exit, string Out, string Err, long Milliseconds, TimeSpan Deadline, bool TimedOut)
+    {
+        public bool Succeeded => !TimedOut && Exit == 0;
+
+        public string Outcome => TimedOut
+            ? $"TIMEOUT (killed at the {Deadline.TotalSeconds} s deadline)"
+            : Exit switch
+            {
+                134 => "exit 134 (SIGABRT; an unhandled .NET exception or stack overflow ends this way)",
+                137 => "exit 137 (SIGKILL; possibly out of memory)",
+                139 => "exit 139 (SIGSEGV; a native stack overflow ends this way)",
+                > 128 => $"exit {Exit} (signal {Exit - 128})",
+                _ => $"exit {Exit}",
+            };
+
+        public string Streams => $"--- stdout\n{Clip(Out)}\n--- stderr\n{Clip(Err)}";
+
+        // A .NET stack trace can run to thousands of lines; its head names the failure and its tail the entry point.
+        private static string Clip(string text) =>
+            text.Length <= 6000 ? text : $"{text[..4000]}\n[... {text.Length - 6000} characters cut ...]\n{text[^2000..]}";
+    }
+
+    internal static TheoryData<string, string> CheckRows(params string[] profiles)
+    {
+        var rows = new TheoryData<string, string>();
+        foreach (string profile in profiles)
+        {
+            rows.Add(profile, "vib");
+            rows.Add(profile, "analyzer");
+            rows.Add(profile, "vib-self");
+            if (Stage2 is not null) rows.Add(profile, "vib-stage2");
+        }
+        return rows;
+    }
+
+    // Accept row: exit 0, no diagnostics, within the deadline.
+    internal static void Check(ITestOutputHelper output, string profile, string compiler) =>
+        InTemp(profile, (temp, path, counts, _) =>
+        {
+            var step = CheckStep(compiler, path);
+            string line = Report(output, profile, $"{compiler} check", step, counts);
+            // The Analyzer child prints its phase marks on stdout; the compilers print nothing on success.
+            bool quiet = step.Err.Length == 0 && (compiler == "analyzer" || step.Out.Length == 0);
+            Assert.True(step.Succeeded && quiet, $"{line}\nExpected exit 0 and no diagnostics.\n{step.Command}\n{step.Streams}");
+        });
+
+    // Reject row: a diagnostic within the deadline, not a crash and not a hang.
+    internal static void Reject(ITestOutputHelper output, string profile, string compiler, string message) =>
+        InTemp(profile, (temp, path, counts, _) =>
+        {
+            var step = CheckStep(compiler, path);
+            string line = Report(output, profile, $"{compiler} check (must reject)", step, counts);
+            string text = step.Out + step.Err;
+            Assert.True(!step.TimedOut && step.Exit == 1 && text.Contains("VIB000", StringComparison.Ordinal)
+                && text.Contains(message, StringComparison.Ordinal),
+                $"{line}\nExpected exit 1 and VIB000 with '{message}'.\n{step.Command}\n{step.Streams}");
+        });
+
+    // Execution row: the .NET run and the Stage-0 and vib-self native binaries all print the expected output. All three
+    // run even when an earlier one fails, so that one failure does not hide the others.
+    internal static void Execute(ITestOutputHelper output, string profile) =>
+        InTemp(profile, (temp, path, counts, expected) =>
+        {
+            var lines = new StringBuilder();
+            var failures = new List<string>();
+
+            Step Measure(string name, TimeSpan deadline, string command, params string[] args)
+            {
+                var step = Run(deadline, command, args);
+                lines.AppendLine(Report(output, profile, name, step, counts));
+                return step;
+            }
+
+            string? Produce(string name, Step run)
+            {
+                if (run.Succeeded && run.Out == expected && run.Err.Length == 0) return run.Out;
+                failures.Add($"{name}: {run.Outcome}; expected exit 0, stdout '{expected}' and no stderr.\n{run.Command}\n{run.Streams}");
+                return run.Succeeded ? run.Out : null;
+            }
+
+            bool Built(string name, Step build)
+            {
+                if (build.Succeeded) return true;
+                failures.Add($"{name}: {build.Outcome}\n{build.Command}\n{build.Streams}");
+                return false;
+            }
+
+            string? managed = null;
+            string dll = Path.Combine(temp, "Program.dll");
+            if (Built(".NET compile", Measure(".NET compile", BuildDeadline, Dotnet,
+                Tool, "limits-emit", path, dll, "--repo", Root, "--config", Configuration)))
+            {
+                managed = Produce(".NET run", Measure(".NET run", RunDeadline, Dotnet, dll));
+            }
+
+            foreach (string compiler in new[] { "vib", "vib-self" })
+            {
+                string binary = Path.Combine(temp, compiler + ".bin");
+                if (!Built($"{compiler} build", Measure($"{compiler} build", BuildDeadline, Dotnet,
+                    CompilerDll(compiler), "build", path, "--sysroot", Src, "-o", binary)))
+                {
+                    continue;
+                }
+                string? native = Produce($"{compiler} native run", Measure($"{compiler} native run", RunDeadline, binary));
+                if (native is not null && managed is not null && native != managed)
+                {
+                    failures.Add($"{compiler}: native stdout '{native}' differs from the .NET stdout '{managed}'.");
+                }
+            }
+
+            Assert.True(failures.Count == 0, $"limit profile '{profile}' failed to build and run:\n{lines}\n{string.Join("\n\n", failures)}");
+        });
+
+    private static void InTemp(string profile, Action<string, string, string, string> body)
+    {
+        var (source, counts, expected) = Round12LimitProfiles.Create(profile);
+        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r12-limit-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(temp);
+        try
+        {
+            string path = Path.Combine(temp, "Program.cs");
+            File.WriteAllText(path, source, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            body(temp, path, counts, expected);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    private static string CompilerDll(string name) => name == "vib" ? Vib : Round11AuditAssertions.SelfCompiler;
+
+    private static Step CheckStep(string compiler, string path) => compiler switch
+    {
+        "vib" => Run(Stage0Deadline, Dotnet, Vib, "check", path, "--sysroot", Src),
+        "analyzer" => Run(Stage0Deadline, Dotnet, Tool, "limits-analyzer", path, "--repo", Root, "--config", Configuration),
+        "vib-self" => Run(SelfDeadline, Dotnet, Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src),
+        "vib-stage2" => Run(SelfDeadline, Stage2!, "check", path, "--sysroot", Src),
+        _ => throw new ArgumentOutOfRangeException(nameof(compiler), compiler, null),
+    };
+
+    // Synchronous on purpose: an await could resume late behind other tests and inflate the measured time.
+    private static Step Run(TimeSpan deadline, string command, params string[] args)
+    {
+        var start = new ProcessStartInfo(command)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+        var clock = Stopwatch.StartNew();
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        bool timedOut = !process.WaitForExit((int)deadline.TotalMilliseconds);
+        if (timedOut) process.Kill(entireProcessTree: true);
+        process.WaitForExit();
+        long milliseconds = clock.ElapsedMilliseconds;
+        return new Step($"{command} {string.Join(' ', args)}", process.ExitCode, stdout.GetAwaiter().GetResult(),
+            stderr.GetAwaiter().GetResult(), milliseconds, deadline, timedOut);
+    }
+
+    // One line per step in the test output. The console logger shows that only for failing rows, so under GitHub
+    // Actions the line also goes to the run's step summary, where the times of passing rows can be read.
+    private static string Report(ITestOutputHelper output, string profile, string name, Step step, string counts)
+    {
+        string line = $"limit profile '{profile}', {name}: {step.Outcome} in {step.Milliseconds} ms; counts {counts}";
+        // The child modes of the conformance tool mark how far they got, which separates csc from the Analyzer.
+        if (step.Out.StartsWith("phase:", StringComparison.Ordinal)) line += "; " + step.Out.TrimEnd().ReplaceLineEndings("; ");
+        output.WriteLine(line);
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+        {
+            lock (SummaryLock) File.AppendAllText(summary, $"- {line}\n");
+        }
+        return line;
+    }
+}

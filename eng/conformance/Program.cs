@@ -48,6 +48,8 @@ if (mode is "help" or "--help")
           selfcheck-modes --seed S --count N                compare in-process vs process-mode vib-self (check + emit-ll)
           sdk-crosscheck  --seed S --count N --dir DIR      write N generated programs as real App.props projects (see run-conformance.sh)
           sdk-compare     --dir DIR --log BUILDLOG          compare a real `dotnet build` log with the in-process SDK oracle
+          limits-analyzer FILE.cs                           C# and Analyzer diagnostics of one file (Round12Limit tests)
+          limits-emit     FILE.cs OUT.dll                   C# diagnostics, then the managed program (Round12Limit tests)
           gen-stats       --seed S --count N [--profile P] [--vib] [--dump DIR]  generator quality: C# validity and error/warning IDs
                                                             (SDK oracle; --vib adds Stage-0, --dump writes each program)
         common: --repo ROOT (default: enclosing repo) --config Release
@@ -100,6 +102,9 @@ string work = Path.Combine(Path.GetTempPath(), "vib-conformance-" + Environment.
 
 switch (mode)
 {
+    case "limits-analyzer":
+    case "limits-emit":
+        return LimitChild.Run(tc, mode, positional);
     case "fuzz":
     {
         var co = new CampaignOptions(
