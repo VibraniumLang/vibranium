@@ -1803,12 +1803,16 @@ public static class DeclBinder
         return -1;
     }
 
+    // The parser gives the primary constructor its type's token; the synthesized default one is Partial.
+    public static bool IsPrimaryCtor(in FuncDecl ctor, in TypeDecl owner) =>
+        (ctor.Flags & DeclFlags.IsCtor) != 0 && (ctor.Flags & DeclFlags.Partial) == 0 && ctor.TokIdx == owner.TokIdx;
+
     private static bool HasPrimaryCtorParam(in TypeDecl owner, int nameId, in AstArena ast)
     {
         for (int m = 0; m < owner.FuncCount; m++)
         {
             FuncDecl ctor = ast.Funcs[owner.FuncStart + m];
-            if ((ctor.Flags & DeclFlags.IsCtor) == 0 || (ctor.Flags & DeclFlags.Partial) != 0 || ctor.TokIdx != owner.TokIdx) continue;
+            if (!IsPrimaryCtor(in ctor, in owner)) continue;
             for (int p = 0; p < ctor.ParamCount; p++)
             {
                 if (ast.Params[ctor.ParamStart + p].NameId == nameId) return true;

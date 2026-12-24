@@ -916,7 +916,9 @@ public static class FuncLowerer
         fctx.ScopeDepth = 1;
         SeedEnclosingConstants(ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
 
-        // Bind parameter locals first so local functions in the same body also check parameter collisions
+        // Allocate parameter locals and their drop scopes now, but publish names after the field initializers,
+        // which see a primary constructor's parameters, no other constructor's, and no body-local function.
+        var paramBindings = new Vec<VarBinding>();
         for (int p = 0; p < inst.ParamSigCount; p++)
         {
             MirParamSig psig = mir.ParamSigs[inst.ParamSigStart + p];
@@ -930,8 +932,7 @@ public static class FuncLowerer
             }
             else
             {
-                RegisterScopedName(psig.NameId, 1, fd.TokIdx, ref fctx, in ast, in ta, in names, ref diags);
-                fctx.Vars.Push(new VarBinding(psig.NameId, lid, 1, 0, TypeIds.Void, 0));
+                paramBindings.Push(new VarBinding(psig.NameId, lid, 1, 0, TypeIds.Void, 0));
                 if (psig.Mode == PassMode.ByValue)
                 {
                     fctx.ScopeStack.Push(new ScopeEntry(1, lid, 0, -1, fd.TokIdx));
@@ -943,9 +944,6 @@ public static class FuncLowerer
         for (int i = 0; i < fd.LocalFuncCount; i++)
         {
             int lfId = ast.Extra[fd.LocalFuncExtraStart + i];
-            int lfNameId = ast.Funcs[lfId].NameId;
-            RegisterScopedName(lfNameId, 1, ast.Funcs[lfId].TokIdx, ref fctx, in ast, in ta, in names, ref diags);
-            fctx.VisibleLocalFuncs.Push(lfId);
             if (enqueueUncalledLocalFuncs && ast.Funcs[lfId].TypeParamCount == 0)
             {
                 _ = DeclBinder.EnsureFuncInstance(lfId, -1, emptyLfArgs.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
@@ -962,6 +960,13 @@ public static class FuncLowerer
                 ConcreteField cf = types.Fields[oti.FieldStart + i];
                 int flid = fctx.AddLocal(cf.NameId, cf.TypeId, PassMode.ByValue, MirLocalFlags.IsCtorFieldSlot, fd.TokIdx);
                 fctx.CtorFieldLocals.Push(flid);
+            }
+
+            // Primary parameters are enclosing bindings here, so an initializer's own out or pattern
+            // variable can shadow one.
+            if (DeclBinder.IsPrimaryCtor(in fd, in otd))
+            {
+                for (int p = 0; p < paramBindings.Count; p++) fctx.EnclosingBindings.Push(paramBindings[p]);
             }
 
             // Every constructor (implicit, explicit, primary) runs each instance field
@@ -994,9 +999,28 @@ public static class FuncLowerer
                         int destPl = mir.AddPlaceLocal(flid, fType);
                         fctx.Emit(new MirInst(MirOp.AssignUse, destPl, -1, 0, fType, initOp, 0, 0, 0, fld.TokIdx));
                         PopScope(fld.TokIdx, ref fctx, ref mir);
+                        // PopScope keeps declared names; a later parameter or body function may reuse them.
+                        fctx.ChildDeclNameIds.Clear();
+                        fctx.ChildDeclDepths.Clear();
                     }
                 }
             }
+            // A constructor is not a local function, so it has no other enclosing bindings.
+            fctx.EnclosingBindings.Clear();
+        }
+
+        // Parameters first, so the body's local functions also check parameter collisions.
+        for (int p = 0; p < paramBindings.Count; p++)
+        {
+            VarBinding param = paramBindings[p];
+            RegisterScopedName(param.NameId, 1, fd.TokIdx, ref fctx, in ast, in ta, in names, ref diags);
+            fctx.Vars.Push(param);
+        }
+        for (int i = 0; i < fd.LocalFuncCount; i++)
+        {
+            int lfId = ast.Extra[fd.LocalFuncExtraStart + i];
+            RegisterScopedName(ast.Funcs[lfId].NameId, 1, ast.Funcs[lfId].TokIdx, ref fctx, in ast, in ta, in names, ref diags);
+            fctx.VisibleLocalFuncs.Push(lfId);
         }
 
         if (fd.BodyNode >= 0)
