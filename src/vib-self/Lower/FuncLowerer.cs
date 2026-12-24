@@ -1502,18 +1502,32 @@ public static class FuncLowerer
         }
     }
 
+    // A field by its declared name, as `x.Name` looks it up.
     private static int FindInstanceFieldIndex(int ownerTypeId, int fieldNameId, in TypeTable types)
     {
         TypeInfo ti = types.Items[ownerTypeId];
         for (int i = 0; i < ti.FieldCount; i++)
         {
-            ConcreteField cf = types.Fields[ti.FieldStart + i];
-            if (cf.NameId == fieldNameId || cf.CapturedParamNameId == fieldNameId)
+            if (types.Fields[ti.FieldStart + i].NameId == fieldNameId)
             {
                 return i;
             }
         }
         return -1;
+    }
+
+    // The field a bare name reads or writes: a declared one, or a captured primary parameter's.
+    private static int FindBareFieldIndex(int ownerTypeId, int nameId, in TypeTable types)
+    {
+        TypeInfo ti = types.Items[ownerTypeId];
+        for (int i = 0; i < ti.FieldCount; i++)
+        {
+            if (types.Fields[ti.FieldStart + i].CapturedParamNameId == nameId)
+            {
+                return i;
+            }
+        }
+        return FindInstanceFieldIndex(ownerTypeId, nameId, in types);
     }
 
     private static void CheckNotDirectCapturedPrimaryParamWrite(
@@ -1539,7 +1553,7 @@ public static class FuncLowerer
         {
             return;
         }
-        int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+        int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
         if (fIdx >= 0)
         {
             ConcreteField cf = types.Fields[types.Items[fctx.OwnerTypeId].FieldStart + fIdx];
@@ -7288,7 +7302,7 @@ public static class FuncLowerer
                 int lid = fctx.FindVar(n.A, out bool isConst, out _, out _);
                 if (isConst) return false;
                 if (lid >= 0) return true;
-                if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0 && FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
+                if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0 && FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
                 {
                     return true;
                 }
@@ -7592,7 +7606,7 @@ public static class FuncLowerer
                 }
                 if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0)
                 {
-                    int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+                    int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0) return types.Fields[types.Items[fctx.OwnerTypeId].FieldStart + fIdx].TypeId;
                     int ownerDecl = types.Items[fctx.OwnerTypeId].A;
                     int propGet = FindMethodInType(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
@@ -8648,7 +8662,7 @@ public static class FuncLowerer
             {
                 int fv = fctx.FindVar(n.A, out bool isC, out _, out _);
                 if (fv >= 0 || fv == -2 || isC) return false;
-                if (fctx.OwnerTypeId >= 0 && FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
+                if (fctx.OwnerTypeId >= 0 && FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
                 for (int tp = 0; tp < fctx.TpNames.Count; tp++)
                 {
                     if (fctx.TpNames[tp] == n.A) return false;
@@ -9008,7 +9022,7 @@ public static class FuncLowerer
         // Unqualified identifier: locals, parameters, consts, and instance fields shadow types EXCEPT C# §12.8.7.2 (`Color.Red` when variable `Color` has type `Color`)!
         int foundVar = fctx.FindVar(n.A, out bool isConstVar, out int constVarTid, out _);
         int instFieldIdx = (foundVar < 0 && foundVar != -2 && !isConstVar && fctx.OwnerTypeId >= 0)
-            ? FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types)
+            ? FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types)
             : -1;
         if (foundVar >= 0 || foundVar == -2 || isConstVar || instFieldIdx >= 0)
         {
@@ -9828,7 +9842,7 @@ public static class FuncLowerer
         {
             int fv = fctx.FindVar(n.A, out bool isC, out _, out _);
             if (fv >= 0 || isC) return false;
-            if (fctx.OwnerTypeId >= 0 && FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
+            if (fctx.OwnerTypeId >= 0 && FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
             ReadOnlySpan<byte> txt = names.Text(n.A);
             return Bytes.Eq(txt, "Vibranium"u8) || Bytes.Eq(txt, "System"u8);
         }
@@ -10161,7 +10175,7 @@ public static class FuncLowerer
                 // Implicit `this.Field` or constructor field slot
                 if (fctx.OwnerTypeId >= 0)
                 {
-                    int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+                    int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0)
                     {
                         if (fctx.IsCtor && fIdx < fctx.CtorFieldLocals.Count)
@@ -10652,7 +10666,7 @@ public static class FuncLowerer
             }
             if (!isC && fctx.OwnerTypeId >= 0)
             {
-                if (FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
+                if (FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
                 {
                     return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
@@ -11114,7 +11128,7 @@ public static class FuncLowerer
                 // Check instance field / property on `this`
                 if (fctx.OwnerTypeId >= 0)
                 {
-                    int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+                    int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0)
                     {
                         int pl = LowerPlace(exprId, isMut: false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -17005,7 +17019,7 @@ public static class FuncLowerer
 
             if (fctx.OwnerTypeId >= 0)
             {
-                if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
+                if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
 
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
                 var getBuf = new StringBuf(32);
@@ -18958,7 +18972,7 @@ public static class FuncLowerer
             }
             if (fctx.OwnerTypeId >= 0)
             {
-                if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
+                if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
                 int pGet = FindMethodInType(ownerDecl, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: false, in ast);
                 if (pGet >= 0 && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
