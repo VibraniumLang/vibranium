@@ -526,7 +526,7 @@ public static class OwnershipChecker
                     int plStart = inst.D & 0xFFFFF;
                     for (int p = 0; p < plCount; p++)
                     {
-                        CheckPlaceInitialized(mir.ExtraLists[plStart + p], tok, emitDiags, in fn, in ta, in mir, in slots, in snapshots, in curInit, ref diags);
+                        CheckPlaceInitialized(mir.PlaceLists[plStart + p], tok, emitDiags, in fn, in ta, in mir, in slots, in snapshots, in curInit, ref diags);
                     }
                     bool nonConsuming = IsNonConsumingValueIntrinsic((MirIntrinsic)inst.A);
                     for (int v = 0; v < inst.C; v++)
@@ -1349,7 +1349,7 @@ public static class OwnershipChecker
                 int plStart = inst.D & 0xFFFFF;
                 for (int p = 0; p < plCount; p++)
                 {
-                    MarkPlaceRead(mir.ExtraLists[plStart + p], in mir, ref live);
+                    MarkPlaceRead(mir.PlaceLists[plStart + p], in mir, ref live);
                 }
                 for (int v = 0; v < inst.C; v++)
                 {
@@ -1593,7 +1593,7 @@ public static class OwnershipChecker
                     int plStart = inst.D & 0xFFFFF;
                     if (plCount > 0 && IsMutatingIntrinsic((MirIntrinsic)inst.A, (inst.Flags & 1) != 0))
                     {
-                        isPatternMutated[mir.Places[mir.ExtraLists[plStart]].LocalId] = 1;
+                        isPatternMutated[mir.Places[mir.PlaceLists[plStart]].LocalId] = 1;
                     }
                 }
             }
@@ -2545,7 +2545,7 @@ public static class OwnershipChecker
         var liveDuringIntr = new Vec<byte>(fn.LocalCount);
         liveDuringIntr.Resize(fn.LocalCount, 0);
         for (int i = 0; i < fn.LocalCount; i++) liveDuringIntr[i] = liveAfter[i];
-        for (int p = 0; p < plCount; p++) MarkPlaceRead(mir.ExtraLists[plStart + p], in mir, ref liveDuringIntr);
+        for (int p = 0; p < plCount; p++) MarkPlaceRead(mir.PlaceLists[plStart + p], in mir, ref liveDuringIntr);
         for (int v = 0; v < inst.C; v++) MarkOperandRead(mir.ExtraLists[inst.B + v], in mir, ref liveDuringIntr);
 
         var remLive = new Vec<byte>(fn.LocalCount);
@@ -2553,7 +2553,7 @@ public static class OwnershipChecker
         for (int v = 0; v < inst.C; v++)
         {
             for (int i = 0; i < fn.LocalCount; i++) remLive[i] = liveAfter[i];
-            for (int p = 0; p < plCount; p++) MarkPlaceRead(mir.ExtraLists[plStart + p], in mir, ref remLive);
+            for (int p = 0; p < plCount; p++) MarkPlaceRead(mir.PlaceLists[plStart + p], in mir, ref remLive);
             for (int j = v + 1; j < inst.C; j++) MarkOperandRead(mir.ExtraLists[inst.B + j], in mir, ref remLive);
 
             int vOp = mir.ExtraLists[inst.B + v];
@@ -2599,7 +2599,7 @@ public static class OwnershipChecker
 
         if (plCount > 0)
         {
-            int recvPl = mir.ExtraLists[plStart];
+            int recvPl = mir.PlaceLists[plStart];
             bool mutRecv = IsMutatingIntrinsic(intr, refMut);
             bool reserveVecIdx = intr == MirIntrinsic.VecIndexRef && mutRecv && isTwoPhase;
             bool throughShared = mutRecv && IsMutatingThroughShared(recvPl, isMethodOrRef: true, in fn, in types, in mir, isReceiverCall: true);

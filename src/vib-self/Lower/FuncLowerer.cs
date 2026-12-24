@@ -1133,7 +1133,7 @@ public static class FuncLowerer
                 int placeCount = instruction.D >>> 20;
                 int placeStart = instruction.D & 0xFFFFF;
                 for (int p = 0; p < placeCount; p++)
-                    MarkCallActivationPlace(mir.ExtraLists[placeStart + p], i, -1, ref fctx, in mir);
+                    MarkCallActivationPlace(mir.PlaceLists[placeStart + p], i, -1, ref fctx, in mir);
             }
         }
 
@@ -1165,7 +1165,7 @@ public static class FuncLowerer
                 int placeCount = instruction.D >>> 20;
                 int placeStart = instruction.D & 0xFFFFF;
                 for (int p = 0; p < placeCount; p++)
-                    MarkCallActivationPlace(mir.ExtraLists[placeStart + p], activation, i, ref fctx, in mir);
+                    MarkCallActivationPlace(mir.PlaceLists[placeStart + p], activation, i, ref fctx, in mir);
             }
         }
     }
@@ -1192,7 +1192,7 @@ public static class FuncLowerer
                 if (intr == MirIntrinsic.VecIndexRef && (inst.D >>> 20) > 0)
                 {
                     temp = inst.RefDestLocalId;
-                    reserved = mir.ExtraLists[inst.D & 0xFFFFF];
+                    reserved = mir.PlaceLists[inst.D & 0xFFFFF];
                     element = true;
                 }
                 else if (intr == MirIntrinsic.SpanIndexRef && inst.C > 0)

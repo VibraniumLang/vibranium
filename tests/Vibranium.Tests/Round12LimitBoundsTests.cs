@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Vibranium.Self;
 using Interner = Vibranium.Std.Interner;
@@ -16,7 +17,8 @@ internal static class LimitBounds
 {
     internal const string Program = "Implementation limit: the program is too large for vib-self in Vibranium v0.2; split it into smaller programs.";
     internal const string Method = "Implementation limit: a method is too large for the ownership checker in Vibranium v0.2; split it into smaller methods.";
-    internal const string Symbol = "Implementation limit: two declarations get the same shortened symbol name in vib-self in Vibranium v0.2; rename one of them.";
+    internal const string SymbolHead = "Implementation limit: two functions or types get the same shortened symbol name ";
+    internal const string SymbolTail = " in vib-self in Vibranium v0.2 (each generic instance counts as one); rename a type or method involved.";
 
     internal static string Src => Path.Combine(Round11AuditAssertions.RepoRoot, "src");
 
@@ -150,7 +152,7 @@ public sealed class Round12LimitBoundsTests
         Assert.Equal(new[] { true, true, false, false, false, true }, await walk);
     }
 
-    private static int MakeStruct(ref TypeTable types, int declId, string name, int[] fieldTypes)
+    internal static int MakeStruct(ref TypeTable types, int declId, string name, int[] fieldTypes)
     {
         int typeId = types.MakeUserType(TypeKinds.Struct, declId, Encoding.UTF8.GetBytes(name), []);
         TypeInfo info = types.Items[typeId];
@@ -205,7 +207,7 @@ public sealed class Round12LimitBoundsTests
     public Task NamedArgumentsAndRefForeachStillRoundTrip() => Round12RuleWitness.AcceptAsync("""
         Vec<int> v = [1, 2];
         foreach (ref int x in v.AsSpan()) x *= 10;
-        WriteLine(Sub(b: v[0], a: v[1]));
+        WriteLine(Sub(a: v[1], b: v[0]));
         static int Sub(int a, int b) => a - b;
         """, "10\n");
 
@@ -232,17 +234,22 @@ public sealed class Round12LimitBoundsTests
         }
     }
 
-    // Each of 1,024 returns lists the 1,024 locals still in scope, so the place list of Clear starts past 20 bits.
+    // 1,024 instances of Body each lower 1,025 one-place lists for Clear, so a list starts past 20 bits.
     [Fact]
     public void DriverStopsWhenAPlaceListStartOverflows() =>
-        AssertDriverStops(ManyReturns(1024), LimitBounds.Program, ManyReturns(4));
+        AssertDriverStops(ManyPlaceLists(32, 1025), LimitBounds.Program, ManyPlaceLists(2, 4));
 
-    private static string ManyReturns(int count)
+    private static string ManyPlaceLists(int enums, int clears)
     {
-        var source = new StringBuilder("static class P\n{\n    static void Main()\n    {\n");
-        for (int i = 0; i < count; i++) source.Append($"        int x{i} = 1;\n");
-        for (int i = 0; i < count; i++) source.Append($"        if (x{i} == 0) return;\n");
-        source.Append("        var v = new Vec<int>();\n        v.Clear();\n    }\n}\n");
+        var source = new StringBuilder("var v = new Vec<int>();\n");
+        for (int i = 0; i < enums; i++)
+        {
+            for (int j = 0; j < enums; j++) source.Append($"P.Body<E{i}, E{j}>(ref v);\n");
+        }
+        for (int i = 0; i < enums; i++) source.Append($"enum E{i} {{ A }}\n");
+        source.Append("static class P\n{\n    public static void Body<T, U>(ref Vec<int> v)\n    {\n");
+        for (int i = 0; i < clears; i++) source.Append("        v.Clear();\n");
+        source.Append("    }\n}\n");
         return source.ToString();
     }
 
@@ -322,9 +329,10 @@ public sealed class Round12LimitBoundsTests
         front.Lower();
         var keys = new List<string>();
         for (int i = 0; i < front.Mir.FuncInstances.Count; i++) keys.Add(Encoding.UTF8.GetString(front.Mir.GetFuncKey(i)));
-        AssertEmitStops(Source, keys);
+        AssertEmitStops(Source, keys, "@vib_fn_");
     }
 
+    // A disposable class meets in its free function's name.
     [Fact]
     public void DriverStopsWhenTwoClassSymbolsCollide()
     {
@@ -339,7 +347,59 @@ public sealed class Round12LimitBoundsTests
                 public void Dispose() => WriteLine(7);
             }
             """;
-        var front = LimitBounds.Load(Source("Q0000000", "R0000000"));
+        AssertEmitStops(Source, OwnerKeys(Source("Q0000000", "R0000000"), TypeKinds.Class, drop: false), "@__vib_free_linear_");
+    }
+
+    // A struct with nothing to drop meets only in its LLVM type name.
+    [Fact]
+    public void DriverStopsWhenTwoStructTypeNamesCollide()
+    {
+        static string Source(string first, string second) => $$"""
+            {{LongOwner}}<{{first}}> a = default;
+            {{LongOwner}}<{{second}}> b = default;
+            WriteLine(a.X + b.X);
+            enum {{first}} { One }
+            enum {{second}} { One }
+            public struct {{LongOwner}}<T> where T : unmanaged { public int X; }
+            """;
+        AssertEmitStops(Source, OwnerKeys(Source("Q0000000", "R0000000"), TypeKinds.Struct, drop: false), "%struct.");
+    }
+
+    // A class that owns nothing linear meets first in its LLVM storage type name: its drop hashes another key.
+    [Fact]
+    public void DriverStopsWhenTwoClassTypeNamesCollide()
+    {
+        static string Source(string first, string second) => $$"""
+            var a = new {{LongOwner}}<{{first}}>();
+            var b = new {{LongOwner}}<{{second}}>();
+            WriteLine(a.X + b.X);
+            enum {{first}} { One }
+            enum {{second}} { One }
+            sealed class {{LongOwner}}<T> where T : unmanaged { public int X; }
+            """;
+        AssertEmitStops(Source, OwnerKeys(Source("Q0000000", "R0000000"), TypeKinds.Class, drop: false), "%class.");
+    }
+
+    // A struct that owns a Vec has drop glue, which is emitted before the type names.
+    [Fact]
+    public void DriverStopsWhenTwoDropSymbolsCollide()
+    {
+        static string Source(string first, string second) => $$"""
+            var a = new {{LongOwner}}<{{first}}>(new Vec<int>());
+            var b = new {{LongOwner}}<{{second}}>(new Vec<int>());
+            WriteLine(a.V.Count + b.V.Count);
+            enum {{first}} { One }
+            enum {{second}} { One }
+            public struct {{LongOwner}}<T>(Vec<int> items) where T : unmanaged { public Vec<int> V = items; }
+            """;
+        AssertEmitStops(Source, OwnerKeys(Source("Q0000000", "R0000000"), TypeKinds.Struct, drop: true), "Struct_");
+    }
+
+    // What the emitter hashes for the template's LongOwner instances: a type or free symbol hashes name$decl<args>,
+    // a drop symbol hashes the type's own key.
+    private static List<string> OwnerKeys(string source, int kind, bool drop)
+    {
+        var front = LimitBounds.Load(source);
         front.Bind();
         front.Lower();
         var keys = new List<string>();
@@ -347,22 +407,25 @@ public sealed class Round12LimitBoundsTests
         {
             int typeId = front.Types.ConcreteUserTypes[i];
             TypeInfo info = front.Types.Items[typeId];
-            if (info.Kind != TypeKinds.Class || front.Types.ContainsTypeParam(typeId) ||
+            if (info.Kind != kind || front.Types.ContainsTypeParam(typeId) ||
                 Encoding.UTF8.GetString(front.Names.Text(front.Ast.Types[info.A].NameId)) != LongOwner) continue;
-            string first = Encoding.UTF8.GetString(front.Types.GetKey(front.Types.TypeArgs[info.B]));
-            string second = Encoding.UTF8.GetString(front.Types.GetKey(front.Types.TypeArgs[info.B + 1]));
-            keys.Add($"{LongOwner}${info.A}<{first},{second}>");
+            var args = new string[info.C];
+            for (int a = 0; a < info.C; a++) args[a] = Encoding.UTF8.GetString(front.Types.GetKey(front.Types.TypeArgs[info.B + a]));
+            keys.Add(drop ? Encoding.UTF8.GetString(front.Types.GetKey(typeId)) : $"{LongOwner}${info.A}<{string.Join(',', args)}>");
         }
-        AssertEmitStops(Source, keys);
+        return keys;
     }
 
     // `keys` holds what the emitter hashes for the template's Q0000000 and R0000000 instantiations. Other names of the
     // same length keep every declaration id, so only the two names change in the keys.
-    private static void AssertEmitStops(Func<string, string, string> source, List<string> keys)
+    private static void AssertEmitStops(Func<string, string, string> source, List<string> keys, string symbolStart)
     {
         string firstKey = Assert.Single(keys, key => key.Contains("Q0000000", StringComparison.Ordinal) && !key.EndsWith(".Dispose", StringComparison.Ordinal));
         string secondKey = Assert.Single(keys, key => key.Contains("R0000000", StringComparison.Ordinal) && !key.EndsWith(".Dispose", StringComparison.Ordinal));
         var (first, second) = CollidingNames(firstKey, secondKey);
+        // The one line names the symbol, which ends in the hash both keys share.
+        uint hash = Fnv(2166136261u, firstKey.Replace("Q0000000", first, StringComparison.Ordinal));
+        string line = $@"\A{Regex.Escape($"panic: {LimitBounds.SymbolHead}{symbolStart}")}[A-Za-z0-9_]*_{hash:x8}{Regex.Escape(LimitBounds.SymbolTail)}\n\z";
         string temp = Directory.CreateTempSubdirectory("vibranium-limit-symbol-").FullName;
         try
         {
@@ -374,7 +437,8 @@ public sealed class Round12LimitBoundsTests
             {
                 string ir = Path.Combine(temp, name + ".ll");
                 var run = Round12RuleWitness.Run(command, null, [.. prefix, "emit-ll", colliding, "--sysroot", LimitBounds.Src, "-o", ir]);
-                Assert.Equal((101, "", $"panic: {LimitBounds.Symbol}\n"), run);
+                Assert.Equal((101, ""), (run.Exit, run.Out));
+                Assert.Matches(line, run.Err);
                 Assert.False(File.Exists(ir));
                 var accepted = Round12RuleWitness.Run(command, null, [.. prefix, "emit-ll", distinct, "--sysroot", LimitBounds.Src, "-o", ir]);
                 Assert.True(accepted.Exit == 0, accepted.Out + accepted.Err);
@@ -449,10 +513,10 @@ public sealed class Round12LimitProbeTests
     public void PlaceListStartPastTwentyBitsStopsBeforeAppending()
     {
         var mir = new MirModuleArena(1);
-        mir.ExtraLists.Resize(0xFFFFF, 0);
+        mir.PlaceLists.Resize(0xFFFFF, 0);
         Assert.Equal((1 << 20) | 0xFFFFF, mir.PushPlace(7));
         Assert.Equal(LimitBounds.Program, PanicMessage(() => mir.PushPlace(8)));
-        Assert.Equal(0x100000, mir.ExtraLists.Count);
+        Assert.Equal(0x100000, mir.PlaceLists.Count);
     }
 
     [Fact]
@@ -461,11 +525,13 @@ public sealed class Round12LimitProbeTests
         const string source = "var v = new Vec<int>(); v.Add(1); v.Clear();\n";
         var full = LimitBounds.Load(source);
         full.Bind();
-        full.Mir.ExtraLists.Resize(0x100000, 0);
+        full.Mir.PlaceLists.Resize(0x100000, 0);
         Assert.Equal(LimitBounds.Program, PanicMessage(full.Lower));
 
+        // The other lists share nothing with the 20-bit start, however long they grow.
         var front = LimitBounds.Load(source);
         front.Bind();
+        front.Mir.ExtraLists.Resize(0x100000, 0);
         front.Lower();
         OwnershipChecker.CheckModule(in front.Ast, in front.Tokens, in front.Names, in front.Types, in front.Mir, ref front.Diags);
         Assert.False(front.Diags.HasErrors);
@@ -483,6 +549,36 @@ public sealed class Round12LimitProbeTests
         {
             Assert.Equal(LimitBounds.Method, PanicMessage(() => OwnershipChecker.DenseLength(rows, width, tail)));
         }
+    }
+
+    // CheckFunction's first table is blocks x locals. Two later ones can pass int.MaxValue while it stays small:
+    // blocks x initialization slots (one struct local with 50,000 fields) and one block's instructions plus one x
+    // locals. The move pass's own blocks x locals table repeats the first product, so no input passes the first
+    // check and fails that one.
+    [Theory]
+    [InlineData(50_000, 50_000, 0, 0)]
+    [InlineData(50_000, 1, 0, 50_000)]
+    [InlineData(1, 50_000, 50_000, 0)]
+    public void OversizedCheckerTablesStop(int blocks, int locals, int instructions, int fields)
+    {
+        var ast = new AstArena(1);
+        ast.Funcs.Push(default);
+        ast.Types.Push(default);
+        var types = new TypeTable(32);
+        int local = fields == 0 ? TypeIds.I32 : Round12LimitBoundsTests.MakeStruct(ref types, 0, "Wide", Enumerable.Repeat(TypeIds.I32, fields).ToArray());
+        var mir = new MirModuleArena(8);
+        mir.FuncInstances.Push(new FuncInstance(0, -1, 0, 0, 0, 0, TypeIds.Void, 0, -1));
+        for (int i = 0; i < locals; i++) mir.Locals.Push(new MirLocal(-1, local, PassMode.ByValue, 0, 0));
+        for (int i = 0; i < instructions; i++) mir.Insts.Push(new MirInst(MirOp.KeepBorrowAlive, -1, -1, 0, 0, 0, 0, 0, 0, 0));
+        var end = new MirTerm(MirTermKind.Return, -1, -1, 0, 0, 0, 0, 0);
+        for (int i = 0; i < blocks; i++) mir.Blocks.Push(new MirBlock(0, instructions, end));
+        var function = new MirFunc(0, 0, locals, 0, blocks, 0, 0);
+        // The borrow pass reads a block's terminator token before the initialization table is sized.
+        var tokens = new TokenArena(1);
+        tokens.Tokens.Push(new Token(TokKind.Ident, 0, 0, 1, -1, 0));
+        var names = new Interner(1);
+        var diags = new DiagnosticBag(1);
+        Assert.Equal(LimitBounds.Method, PanicMessage(() => OwnershipChecker.CheckFunction(in function, in ast, in tokens, in names, in types, in mir, ref diags)));
     }
 
     // Past id 134,217,726 the shifted id reached the sign bit: a named argument read as positional.

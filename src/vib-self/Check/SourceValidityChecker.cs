@@ -231,7 +231,7 @@ public static class SourceValidityChecker
                     int placeStart = inst.D & 0xFFFFF;
                     for (int a = 0; a < placeCount; a++)
                     {
-                        CheckPlace(mir.ExtraLists[placeStart + a], true, inst.TokIdx, report, in fn,
+                        CheckPlace(mir.PlaceLists[placeStart + a], true, inst.TokIdx, report, in fn,
                             in ta, in mir, in slots, in snapshots, in state, ref diags);
                     }
                     break;
@@ -766,7 +766,7 @@ public static class SourceValidityChecker
         int placeStart = inst.D & 0xFFFFF;
         for (int a = 0; a < placeCount; a++)
         {
-            int next = PlaceContext(mir.ExtraLists[placeStart + a], receiverReference,
+            int next = PlaceContext(mir.PlaceLists[placeStart + a], receiverReference,
                 in fn, in types, in mir, in references, in values);
             if (next > context) context = next;
         }

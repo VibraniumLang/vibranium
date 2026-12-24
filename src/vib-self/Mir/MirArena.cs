@@ -533,6 +533,8 @@ public struct MirModuleArena
     public Vec<MirOperand> Operands;
     public Vec<MirCallArg> CallArgs;
     public Vec<int> ExtraLists;
+    // Only intrinsic one-place lists, so the 20-bit start in MirInst.D counts nothing else.
+    public Vec<int> PlaceLists;
     public Vec<MirInst> Insts;
     public Vec<MirBlock> Blocks;
     public Vec<MirFunc> Funcs;
@@ -553,6 +555,7 @@ public struct MirModuleArena
         Operands = new Vec<MirOperand>(capacity * 8);
         CallArgs = new Vec<MirCallArg>(capacity * 4);
         ExtraLists = new Vec<int>(capacity * 2);
+        PlaceLists = new Vec<int>(capacity);
         Insts = new Vec<MirInst>(capacity * 8);
         Blocks = new Vec<MirBlock>(capacity * 2);
         Funcs = new Vec<MirFunc>(capacity);
@@ -609,12 +612,12 @@ public struct MirModuleArena
         return s;
     }
 
-    // An intrinsic's one-place list, packed as count << 20 | start.
+    // An intrinsic's one-place list, packed as count << 20 | start into PlaceLists.
     public int PushPlace(int place)
     {
-        int start = ExtraLists.Count;
+        int start = PlaceLists.Count;
         if (start > 0xFFFFF) ImplementationLimits.ProgramTooLarge();
-        ExtraLists.Push(place);
+        PlaceLists.Push(place);
         return (1 << 20) | start;
     }
 }

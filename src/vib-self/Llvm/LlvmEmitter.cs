@@ -52,6 +52,8 @@ public struct EmitCtx
     public bool UsesAnyNativeSymbol;
 
     private StrMap<int> _definedSymbols;
+    // The first symbol that two definitions shortened to; empty while all names differ.
+    public StringBuf Collision;
 
     public EmitCtx(int capacity)
     {
@@ -73,16 +75,18 @@ public struct EmitCtx
 
         UsesAnyNativeSymbol = false;
         _definedSymbols = new StrMap<int>(capacity);
+        Collision = new StringBuf(64);
     }
 
     // Symbol names keep 48 characters and a 32-bit hash of their key, so two
-    // definitions can meet. Stop rather than define one name twice.
+    // definitions can meet. Record the name; the driver then stops without output,
+    // as a panic message cannot be built from it at run time.
     public void ClaimSymbol(ReadOnlySpan<byte> name, int id)
     {
         int entry = _definedSymbols.Find(name);
-        if (entry >= 0 && _definedSymbols.ValueAt(entry) != id)
+        if (entry >= 0 && _definedSymbols.ValueAt(entry) != id && Collision.Length == 0)
         {
-            VibraniumRuntime.Panic("Implementation limit: two declarations get the same shortened symbol name in vib-self in Vibranium v0.2; rename one of them.");
+            Collision.Append(name);
         }
         _ = _definedSymbols.Set(name, id);
     }
@@ -157,7 +161,8 @@ public static class LlvmEmitter
         in TypeTable types,
         in MirModuleArena mir,
         in ManifestBundle bundle,
-        ref StringBuf outIr)
+        ref StringBuf outIr,
+        ref StringBuf collision)
     {
         var ectx = new EmitCtx(128);
 
@@ -230,6 +235,8 @@ public static class LlvmEmitter
         // 6. Attribute groups
         outIr.Append("attributes #0 = { noreturn nounwind }\n"u8);
         outIr.Append("attributes #2 = { nounwind }\n"u8);
+
+        collision.Append(ectx.Collision.AsUtf8());
     }
 
     private static bool RequiresCleanup(int typeId, in AstArena ast, in TypeTable types) =>
@@ -975,8 +982,9 @@ public static class LlvmEmitter
     {
         var raw = new StringBuf(64);
         AppendUserTypeIdent(classTypeId, in ast, in names, in types, ref raw);
+        sb.Append("define internal void "u8);
         int nameStart = sb.Length;
-        sb.Append("define internal void @__vib_free_linear_"u8);
+        sb.Append("@__vib_free_linear_"u8);
         AppendMangled(raw.AsUtf8(), ref sb);
         ectx.ClaimSymbol(sb.AsUtf8().Slice(nameStart, sb.Length - nameStart), classTypeId);
         sb.Append("(ptr %slot) #2 {\nentry:\n"u8);
@@ -2985,14 +2993,14 @@ public static class LlvmEmitter
             case MirIntrinsic.OptionAsRef:
             case MirIntrinsic.OptionAsMut:
             {
-                ByteSlice slotPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                ByteSlice slotPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                 AssignIntrinsicResult(in inst, slotPtr, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
                 break;
             }
 
             case MirIntrinsic.OptionTake:
             {
-                ByteSlice slotPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int slotType);
+                ByteSlice slotPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int slotType);
                 var optLlvm = new StringBuf(64);
                 AppendValueLlvmType(slotType, in ast, in names, in types, ref optLlvm);
                 ByteSlice prev = fs.NextTemp();
@@ -3014,7 +3022,7 @@ public static class LlvmEmitter
             case MirIntrinsic.OptionReplace:
             {
                 ByteSlice replVal = EmitOperand(mir.ExtraLists[valStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
-                ByteSlice slotPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int slotType);
+                ByteSlice slotPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int slotType);
                 var optLlvm = new StringBuf(64);
                 AppendValueLlvmType(slotType, in ast, in names, in types, ref optLlvm);
                 ByteSlice prev = fs.NextTemp();
@@ -3100,7 +3108,7 @@ public static class LlvmEmitter
                 }
                 else
                 {
-                    int plId = mir.ExtraLists[plStart];
+                    int plId = mir.PlaceLists[plStart];
                     optType = mir.Places[plId].TypeId;
                     optVal = EmitOperandFromPlaceByValue(plId, optType, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
                 }
@@ -3141,7 +3149,7 @@ public static class LlvmEmitter
                 }
                 else
                 {
-                    int plId = mir.ExtraLists[plStart];
+                    int plId = mir.PlaceLists[plStart];
                     optType = mir.Places[plId].TypeId;
                     optVal = EmitOperandFromPlaceByValue(plId, optType, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
                     fallbackVal = EmitOperand(mir.ExtraLists[valStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
@@ -3214,7 +3222,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.OptionUnwrapMut:
             {
-                ByteSlice slotPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int slotType);
+                ByteSlice slotPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int slotType);
                 var optLlvm = new StringBuf(64);
                 AppendValueLlvmType(slotType, in ast, in names, in types, ref optLlvm);
                 ByteSlice tagPtr = fs.NextTemp();
@@ -3248,7 +3256,7 @@ public static class LlvmEmitter
                 ByteSlice tagVal;
                 if (plCount > 0)
                 {
-                    ByteSlice pAddr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int pType);
+                    ByteSlice pAddr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int pType);
                     TypeInfo pti = types.Items[pType];
                     if (pti.Kind == TypeKinds.OptionRef || pti.Kind == TypeKinds.OptionMut)
                     {
@@ -3342,7 +3350,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.OptionMutSet:
             {
-                ByteSlice curAddr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int curType);
+                ByteSlice curAddr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int curType);
                 ByteSlice slotPtr = fs.NextTemp();
                 body.Append("  "u8);
                 body.Append(fs.Text(slotPtr));
@@ -3376,7 +3384,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.OptionMutTake:
             {
-                ByteSlice curAddr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                ByteSlice curAddr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                 ByteSlice slotPtr = fs.NextTemp();
                 var optLlvm = new StringBuf(64);
                 AppendValueLlvmType(inst.TypeId, in ast, in names, in types, ref optLlvm);
@@ -3402,7 +3410,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.OptionMutReplace:
             {
-                ByteSlice curAddr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                ByteSlice curAddr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                 ByteSlice slotPtr = fs.NextTemp();
                 body.Append("  "u8);
                 body.Append(fs.Text(slotPtr));
@@ -3433,7 +3441,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.OptionMutAsRef:
             {
-                ByteSlice curAddr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                ByteSlice curAddr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                 ByteSlice slotPtr = fs.NextTemp();
                 body.Append("  "u8);
                 body.Append(fs.Text(slotPtr));
@@ -3473,7 +3481,7 @@ public static class LlvmEmitter
                 ByteSlice okBit;
                 if (plCount > 0)
                 {
-                    ByteSlice resAddr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int resType);
+                    ByteSlice resAddr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int resType);
                     var resLlvm = new StringBuf(64);
                     AppendValueLlvmType(resType, in ast, in names, in types, ref resLlvm);
                     ByteSlice tagPtr = fs.NextTemp();
@@ -3576,7 +3584,7 @@ public static class LlvmEmitter
                 }
                 else
                 {
-                    int plId = mir.ExtraLists[plStart];
+                    int plId = mir.PlaceLists[plStart];
                     resType = mir.Places[plId].TypeId;
                     resVal = EmitOperandFromPlaceByValue(plId, resType, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
                 }
@@ -3617,7 +3625,7 @@ public static class LlvmEmitter
                 }
                 else
                 {
-                    int plId = mir.ExtraLists[plStart];
+                    int plId = mir.PlaceLists[plStart];
                     resType = mir.Places[plId].TypeId;
                     resVal = EmitOperandFromPlaceByValue(plId, resType, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
                     fallbackVal = EmitOperand(mir.ExtraLists[valStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
@@ -3923,7 +3931,7 @@ public static class LlvmEmitter
             case MirIntrinsic.VecPush:
             {
                 ByteSlice itemVal = EmitOperand(mir.ExtraLists[valStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 int elemType = types.Items[vecType].A;
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(elemType, in ast, in names, in types, ref elemLlvm);
@@ -4117,7 +4125,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecPop:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 int elemType = types.Items[vecType].A;
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(elemType, in ast, in names, in types, ref elemLlvm);
@@ -4250,7 +4258,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecClear:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                 ByteSlice cntSlot = fs.NextTemp();
                 body.Append("  "u8);
                 body.Append(fs.Text(cntSlot));
@@ -4264,7 +4272,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecTruncate:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                 int op0 = mir.ExtraLists[valStart];
                 ByteSlice newLen = EnsureI32(EmitOperand(op0, in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body), mir.Operands[op0].TypeId, in ast, in names, in types, ref fs, ref body);
                 ByteSlice cntSlot = fs.NextTemp();
@@ -4296,7 +4304,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecReserve:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(types.Items[vecType].A, in ast, in names, in types, ref elemLlvm);
                 int op0 = mir.ExtraLists[valStart];
@@ -4314,7 +4322,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecExtend:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(types.Items[vecType].A, in ast, in names, in types, ref elemLlvm);
                 ByteSlice spanVal = EmitOperand(mir.ExtraLists[valStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body);
@@ -4343,7 +4351,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecResize:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(types.Items[vecType].A, in ast, in names, in types, ref elemLlvm);
                 int op0 = mir.ExtraLists[valStart];
@@ -4372,7 +4380,7 @@ public static class LlvmEmitter
 
             case MirIntrinsic.VecIndexRef:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(types.Items[vecType].A, in ast, in names, in types, ref elemLlvm);
                 int op0 = mir.ExtraLists[valStart];
@@ -4423,7 +4431,7 @@ public static class LlvmEmitter
             case MirIntrinsic.VecSliceMut:
             case MirIntrinsic.VecReadOnlySlice:
             {
-                ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
+                ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int vecType);
                 var elemLlvm = new StringBuf(64);
                 AppendValueLlvmType(types.Items[vecType].A, in ast, in names, in types, ref elemLlvm);
                 int op0 = mir.ExtraLists[valStart];
@@ -4465,7 +4473,7 @@ public static class LlvmEmitter
                 ByteSlice cnt;
                 if (plCount > 0)
                 {
-                    ByteSlice vecPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                    ByteSlice vecPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                     ByteSlice dpSlot = fs.NextTemp();
                     ByteSlice cntSlot = fs.NextTemp();
                     dataPtr = fs.NextTemp();
@@ -4536,7 +4544,7 @@ public static class LlvmEmitter
                 ByteSlice idxVal;
                 if (plCount > 0)
                 {
-                    ByteSlice spanPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int spanTy);
+                    ByteSlice spanPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int spanTy);
                     elemType = types.Items[spanTy].A;
                     ByteSlice spanVal = fs.NextTemp();
                     dataPtr = fs.NextTemp();
@@ -4608,7 +4616,7 @@ public static class LlvmEmitter
                 int argOffset;
                 if (plCount > 0)
                 {
-                    ByteSlice spanPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int spanTy);
+                    ByteSlice spanPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out int spanTy);
                     elemType = types.Items[spanTy].A;
                     ByteSlice spanVal = fs.NextTemp();
                     dataPtr = fs.NextTemp();
@@ -4719,7 +4727,7 @@ public static class LlvmEmitter
                 ByteSlice spanVal;
                 if (plCount > 0)
                 {
-                    ByteSlice spanPtr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+                    ByteSlice spanPtr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
                     spanVal = fs.NextTemp();
                     body.Append("  "u8);
                     body.Append(fs.Text(spanVal));
@@ -4864,7 +4872,7 @@ public static class LlvmEmitter
         _ = valCount;
         if (plCount > 0)
         {
-            ByteSlice addr = EmitPlaceAddress(mir.ExtraLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
+            ByteSlice addr = EmitPlaceAddress(mir.PlaceLists[plStart], in fn, in ast, in ta, in names, in types, in mir, ref ectx, ref fs, ref body, out _);
             ByteSlice fldPtr = fs.NextTemp();
             ByteSlice res = fs.NextTemp();
             body.Append("  "u8);
