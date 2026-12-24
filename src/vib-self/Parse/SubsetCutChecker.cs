@@ -33,20 +33,45 @@ public struct SubsetCutContext
     }
 }
 
+// What the four constant evaluators already know, so that shared operands and
+// constant chains are evaluated once per pass.
+public struct ConstantMemo
+{
+    public IntMap<byte> States; // by expression and evaluator
+    public IntMap<long> Integers;
+    public IntMap<double> Numbers;
+
+    public ConstantMemo(int capacity)
+    {
+        States = new IntMap<byte>(capacity);
+        Integers = new IntMap<long>(capacity);
+        Numbers = new IntMap<double>(capacity);
+    }
+}
+
 public static class SubsetCutChecker
 {
+    private const int ConstantRule = 0;
+    private const int NumberRule = 1;
+    private const int IntegerRule = 2;
+    private const int StringRule = 3;
+    private const byte Open = 1;
+    private const byte No = 2;
+    private const byte Yes = 3;
+
     public static void Check(in AstArena ast, in TokenArena ta, in Interner names,
         in IntMap<int> expressionStarts, ref DiagnosticBag diags)
     {
         var context = new SubsetCutContext(ta.Tokens.Count, ast.Nodes.Count);
         BuildContext(in ast, in ta, ref context);
         CheckTokens(in ast, in ta, in names, in context, ref diags);
+        var memo = new ConstantMemo(128);
         for (int i = 0; i < ast.Nodes.Count; i++)
         {
             AstNode node = ast.Nodes[i];
             if (node.Kind == AstKind.TypePrim || node.Kind == AstKind.TypeNamed)
             {
-                if (IsNativeType(i, in ast, in ta, in names, 0))
+                if (IsNativeType(i, in ast, in names))
                     SubsetCuts.Report(17, ta.Tokens[node.TokIdx], ref diags);
             }
             else if (node.Kind == AstKind.ExprMember)
@@ -101,7 +126,7 @@ public static class SubsetCutChecker
             int firstToken = FirstToken(condition, in ast, in expressionStarts);
             if (allowTrue && ast.Nodes[condition].Kind == AstKind.ExprBoolLit &&
                 ast.Nodes[condition].A == 1 && ta.Tokens[firstToken].Kind == TokKind.KwTrue) continue;
-            if (IsConstant(condition, in ast, in ta, in names, in context, 0))
+            if (IsConstant(condition, in ast, in ta, in names, in context, ref memo))
                 SubsetCuts.Report(19, ta.Tokens[firstToken], ref diags);
         }
         SubsetCuts.Normalize(ref diags);
@@ -488,9 +513,39 @@ public static class SubsetCutChecker
         return result;
     }
 
-    private static bool IsConstant(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, int depth)
+    // True if this evaluator has met the expression before; `answer` is then its
+    // result, "no" while it is still open. Only a cycle of names reaches an open
+    // expression again: a circular definition, which the binder rejects, or a false
+    // one made by the approximate owner lookup, whose members are not constant either.
+    private static bool Recall(int expression, int rule, ref ConstantMemo memo, out bool answer)
     {
-        if (expression < 0 || depth > 128) return false;
+        answer = false;
+        long key = 4L * expression + rule;
+        if (memo.States.Get(key) is Some<byte> state)
+        {
+            answer = state.Value == Yes;
+            return true;
+        }
+        memo.States.Set(key, Open);
+        return false;
+    }
+
+    private static bool Remember(int expression, int rule, bool answer, ref ConstantMemo memo)
+    {
+        memo.States.Set(4L * expression + rule, answer ? Yes : No);
+        return answer;
+    }
+
+    private static bool IsConstant(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo)
+    {
+        if (expression < 0) return false;
+        if (Recall(expression, ConstantRule, ref memo, out bool known)) return known;
+        bool answer = EvaluateConstant(expression, in ast, in ta, in names, in context, ref memo);
+        return Remember(expression, ConstantRule, answer, ref memo);
+    }
+
+    private static bool EvaluateConstant(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo)
+    {
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprIntLit)
         {
@@ -502,9 +557,9 @@ public static class SubsetCutChecker
         if (node.Kind == AstKind.ExprDefault)
         {
             if (node.A < 0) return true;
-            TokKind primitive = PrimitiveType(node.A, in ast, in names, 0);
+            TokKind primitive = PrimitiveType(node.A, in ast, in names);
             if (primitive != TokKind.Eof) return primitive != TokKind.KwVoid;
-            int declaration = FindType(node.A, in ast, in names, 0);
+            int declaration = FindType(node.A, in ast, in names);
             return declaration >= 0 && ast.Types[declaration].Kind != TypeDeclKinds.Struct;
         }
         if (node.Kind == AstKind.ExprUnary)
@@ -512,11 +567,11 @@ public static class SubsetCutChecker
             TokKind operation = (TokKind)node.A;
             return (operation == TokKind.Plus || operation == TokKind.Minus || operation == TokKind.Bang || operation == TokKind.Tilde ||
                 operation == TokKind.KwChecked || operation == TokKind.KwUnchecked) &&
-                IsConstant(node.B, in ast, in ta, in names, in context, depth + 1);
+                IsConstant(node.B, in ast, in ta, in names, in context, ref memo);
         }
         if (node.Kind == AstKind.ExprCast)
         {
-            TokKind primitive = PrimitiveType(node.A, in ast, in names, 0);
+            TokKind primitive = PrimitiveType(node.A, in ast, in names);
             if (primitive == TokKind.KwObject)
                 return ast.Nodes[node.B].Kind == AstKind.ExprNull;
             if (primitive == TokKind.KwNInt || primitive == TokKind.KwNUInt)
@@ -524,35 +579,35 @@ public static class SubsetCutChecker
                 // Native-sized constant conversions must have the same value on
                 // both 32-bit and 64-bit targets. An unchecked wide conversion is
                 // runtime-dependent, not a C# constant expression.
-                if (!TryNumericValue(node.B, in ast, in ta, in names, in context, depth + 1, out double number)) return false;
+                if (!TryNumericValue(node.B, in ast, in ta, in names, in context, ref memo, out double number)) return false;
                 if (!(number > -2147483649.0 && number < 4294967296.0)) return false;
                 long value = (long)number;
                 return primitive == TokKind.KwNInt ? value >= -2147483648L && value <= 2147483647L : value >= 0L && value <= 4294967295L;
             }
             if (primitive == TokKind.Eof)
             {
-                int declaration = FindType(node.A, in ast, in names, 0);
+                int declaration = FindType(node.A, in ast, in names);
                 if (declaration < 0 || ast.Types[declaration].Kind != TypeDeclKinds.Enum)
                     return ast.Nodes[node.B].Kind == AstKind.ExprNull;
             }
-            return IsConstant(node.B, in ast, in ta, in names, in context, depth + 1);
+            return IsConstant(node.B, in ast, in ta, in names, in context, ref memo);
         }
         if (node.Kind == AstKind.ExprBinary)
         {
             if ((TokKind)node.A == TokKind.QuestionQuestion) return false;
             if ((TokKind)node.A == TokKind.Plus)
             {
-                bool leftString = IsStringConstant(node.B, in ast, in ta, in names, in context, depth + 1);
-                bool rightString = IsStringConstant(node.C, in ast, in ta, in names, in context, depth + 1);
+                bool leftString = IsStringConstant(node.B, in ast, in ta, in names, in context, ref memo);
+                bool rightString = IsStringConstant(node.C, in ast, in ta, in names, in context, ref memo);
                 if (leftString != rightString && ast.Nodes[leftString ? node.C : node.B].Kind != AstKind.ExprNull) return false;
             }
-            return IsConstant(node.B, in ast, in ta, in names, in context, depth + 1) &&
-                IsConstant(node.C, in ast, in ta, in names, in context, depth + 1);
+            return IsConstant(node.B, in ast, in ta, in names, in context, ref memo) &&
+                IsConstant(node.C, in ast, in ta, in names, in context, ref memo);
         }
         if (node.Kind == AstKind.ExprCond)
-            return IsConstant(node.A, in ast, in ta, in names, in context, depth + 1) &&
-                IsConstant(node.B, in ast, in ta, in names, in context, depth + 1) &&
-                IsConstant(node.C, in ast, in ta, in names, in context, depth + 1);
+            return IsConstant(node.A, in ast, in ta, in names, in context, ref memo) &&
+                IsConstant(node.B, in ast, in ta, in names, in context, ref memo) &&
+                IsConstant(node.C, in ast, in ta, in names, in context, ref memo);
         if (node.Kind == AstKind.ExprCall && node.A >= 0)
         {
             AstNode callee = ast.Nodes[node.A];
@@ -571,7 +626,7 @@ public static class SubsetCutChecker
             if (local >= 0)
             {
                 AstNode declaration = ast.Nodes[local];
-                return declaration.Kind == AstKind.StmtVarDecl && (declaration.D & 8) != 0 && IsConstant(declaration.C, in ast, in ta, in names, in context, depth + 1);
+                return declaration.Kind == AstKind.StmtVarDecl && (declaration.D & 8) != 0 && IsConstant(declaration.C, in ast, in ta, in names, in context, ref memo);
             }
             int function = context.Function[node.TokIdx];
             if (function >= 0)
@@ -583,16 +638,16 @@ public static class SubsetCutChecker
             for (int owner = OwnerAt(node.TokIdx, in ast, in ta, in context); owner >= 0; owner = ast.Types[owner].OwnerDeclId)
             {
                 int field = FindField(owner, node.A, in ast);
-                if (field >= 0) return IsConstantField(field, in ast, in ta, in names, in context, depth + 1);
+                if (field >= 0) return IsConstantField(field, in ast, in ta, in names, in context, ref memo);
             }
             int sourceId = ta.Tokens[node.TokIdx].SourceId;
             for (int u = 0; u < ast.Usings.Count; u++)
             {
                 UsingEntry entry = ast.Usings[u];
                 if (entry.Kind != UsingKinds.Static || (entry.ScopeLevel != 0 && entry.SourceId != sourceId)) continue;
-                int owner = FindType(entry.TargetNode, in ast, in names, 0);
+                int owner = FindType(entry.TargetNode, in ast, in names);
                 int field = FindField(owner, node.A, in ast);
-                if (field >= 0) return IsConstantField(field, in ast, in ta, in names, in context, depth + 1);
+                if (field >= 0) return IsConstantField(field, in ast, in ta, in names, in context, ref memo);
             }
             return false;
         }
@@ -600,7 +655,7 @@ public static class SubsetCutChecker
         {
             int owner = FindExpressionType(node.A, in ast, in ta, in names, in context);
             int field = FindField(owner, node.B, in ast);
-            if (field >= 0) return IsConstantField(field, in ast, in ta, in names, in context, depth + 1);
+            if (field >= 0) return IsConstantField(field, in ast, in ta, in names, in context, ref memo);
             AstNode target = ast.Nodes[node.A];
             int name = target.Kind == AstKind.ExprIdent ? target.A : (target.Kind == AstKind.ExprMember ? target.B : -1);
             if (name < 0 || owner >= 0) return false;
@@ -609,11 +664,24 @@ public static class SubsetCutChecker
         return false;
     }
 
-    private static bool TryNumericValue(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, int depth, out double value)
+    private static bool TryNumericValue(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo, out double value)
     {
         value = 0.0;
-        if (expression < 0 || depth > 128) return false;
-        if (TryIntegerValue(expression, in ast, in ta, in names, in context, depth + 1, out long integer)) { value = integer; return true; }
+        if (expression < 0) return false;
+        if (Recall(expression, NumberRule, ref memo, out bool known))
+        {
+            if (known) value = memo.Numbers.Get(expression).UnwrapOr(0.0);
+            return known;
+        }
+        bool answer = EvaluateNumericValue(expression, in ast, in ta, in names, in context, ref memo, out value);
+        if (answer) memo.Numbers.Set(expression, value);
+        return Remember(expression, NumberRule, answer, ref memo);
+    }
+
+    private static bool EvaluateNumericValue(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo, out double value)
+    {
+        value = 0.0;
+        if (TryIntegerValue(expression, in ast, in ta, in names, in context, ref memo, out long integer)) { value = integer; return true; }
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprFloatLit)
         {
@@ -623,7 +691,7 @@ public static class SubsetCutChecker
         }
         if (node.Kind == AstKind.ExprUnary)
         {
-            if (!TryNumericValue(node.B, in ast, in ta, in names, in context, depth + 1, out double operand)) return false;
+            if (!TryNumericValue(node.B, in ast, in ta, in names, in context, ref memo, out double operand)) return false;
             TokKind operation = (TokKind)node.A;
             if (operation == TokKind.Minus) value = -operand;
             else if (operation == TokKind.Plus || operation == TokKind.KwChecked || operation == TokKind.KwUnchecked) value = operand;
@@ -632,8 +700,8 @@ public static class SubsetCutChecker
         }
         if (node.Kind == AstKind.ExprBinary)
         {
-            if (!TryNumericValue(node.B, in ast, in ta, in names, in context, depth + 1, out double left) ||
-                !TryNumericValue(node.C, in ast, in ta, in names, in context, depth + 1, out double right)) return false;
+            if (!TryNumericValue(node.B, in ast, in ta, in names, in context, ref memo, out double left) ||
+                !TryNumericValue(node.C, in ast, in ta, in names, in context, ref memo, out double right)) return false;
             TokKind operation = (TokKind)node.A;
             if (operation == TokKind.Plus) value = left + right;
             else if (operation == TokKind.Minus) value = left - right;
@@ -645,8 +713,8 @@ public static class SubsetCutChecker
         }
         if (node.Kind == AstKind.ExprCast)
         {
-            if (!TryNumericValue(node.B, in ast, in ta, in names, in context, depth + 1, out double operand)) return false;
-            TokKind primitive = PrimitiveType(node.A, in ast, in names, 0);
+            if (!TryNumericValue(node.B, in ast, in ta, in names, in context, ref memo, out double operand)) return false;
+            TokKind primitive = PrimitiveType(node.A, in ast, in names);
             if (primitive == TokKind.KwFloat) value = (float)operand;
             else if (primitive == TokKind.KwDouble) value = operand;
             else if (primitive == TokKind.KwInt && operand > -2147483649.0 && operand < 2147483648.0) value = (int)operand;
@@ -661,13 +729,13 @@ public static class SubsetCutChecker
             {
                 AstNode declaration = ast.Nodes[local];
                 return declaration.Kind == AstKind.StmtVarDecl && (declaration.D & 8) != 0 &&
-                    TryNumericValue(declaration.C, in ast, in ta, in names, in context, depth + 1, out value);
+                    TryNumericValue(declaration.C, in ast, in ta, in names, in context, ref memo, out value);
             }
             for (int owner = OwnerAt(node.TokIdx, in ast, in ta, in context); owner >= 0; owner = ast.Types[owner].OwnerDeclId)
             {
                 int field = FindField(owner, node.A, in ast);
                 if (field >= 0) return (ast.Fields[field].Flags & DeclFlags.IsConst) != 0 &&
-                    TryNumericValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, depth + 1, out value);
+                    TryNumericValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, ref memo, out value);
             }
         }
         if (node.Kind == AstKind.ExprMember)
@@ -675,7 +743,7 @@ public static class SubsetCutChecker
             int owner = FindExpressionType(node.A, in ast, in ta, in names, in context);
             int field = FindField(owner, node.B, in ast);
             if (field >= 0) return (ast.Fields[field].Flags & DeclFlags.IsConst) != 0 &&
-                TryNumericValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, depth + 1, out value);
+                TryNumericValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, ref memo, out value);
             AstNode target = ast.Nodes[node.A];
             int name = target.Kind == AstKind.ExprIdent ? target.A : (target.Kind == AstKind.ExprMember ? target.B : -1);
             if (name < 0 || owner >= 0) return false;
@@ -686,10 +754,23 @@ public static class SubsetCutChecker
         return false;
     }
 
-    private static bool TryIntegerValue(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, int depth, out long value)
+    private static bool TryIntegerValue(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo, out long value)
     {
         value = 0L;
-        if (expression < 0 || depth > 128) return false;
+        if (expression < 0) return false;
+        if (Recall(expression, IntegerRule, ref memo, out bool known))
+        {
+            if (known) value = memo.Integers.Get(expression).UnwrapOr(0L);
+            return known;
+        }
+        bool answer = EvaluateIntegerValue(expression, in ast, in ta, in names, in context, ref memo, out value);
+        if (answer) memo.Integers.Set(expression, value);
+        return Remember(expression, IntegerRule, answer, ref memo);
+    }
+
+    private static bool EvaluateIntegerValue(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo, out long value)
+    {
+        value = 0L;
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprIntLit)
         {
@@ -702,7 +783,7 @@ public static class SubsetCutChecker
         if (node.Kind == AstKind.ExprDefault) return true;
         if (node.Kind == AstKind.ExprUnary)
         {
-            if (!TryIntegerValue(node.B, in ast, in ta, in names, in context, depth + 1, out long operand)) return false;
+            if (!TryIntegerValue(node.B, in ast, in ta, in names, in context, ref memo, out long operand)) return false;
             TokKind operation = (TokKind)node.A;
             if (operation == TokKind.Minus) value = unchecked(-operand);
             else if (operation == TokKind.Tilde) value = ~operand;
@@ -712,8 +793,8 @@ public static class SubsetCutChecker
         }
         if (node.Kind == AstKind.ExprCast)
         {
-            if (!TryIntegerValue(node.B, in ast, in ta, in names, in context, depth + 1, out long operand)) return false;
-            TokKind primitive = PrimitiveType(node.A, in ast, in names, 0);
+            if (!TryIntegerValue(node.B, in ast, in ta, in names, in context, ref memo, out long operand)) return false;
+            TokKind primitive = PrimitiveType(node.A, in ast, in names);
             if (primitive == TokKind.KwByte) value = unchecked((byte)operand);
             else if (primitive == TokKind.KwSByte) value = unchecked((sbyte)operand);
             else if (primitive == TokKind.KwShort) value = unchecked((short)operand);
@@ -722,12 +803,12 @@ public static class SubsetCutChecker
             else if (primitive == TokKind.KwUInt) value = unchecked((uint)operand);
             else if (primitive == TokKind.KwLong || primitive == TokKind.KwULong || primitive == TokKind.KwNInt || primitive == TokKind.KwNUInt) value = operand;
             else return false;
-            return IsConstant(expression, in ast, in ta, in names, in context, depth + 1);
+            return IsConstant(expression, in ast, in ta, in names, in context, ref memo);
         }
         if (node.Kind == AstKind.ExprBinary)
         {
-            if (!TryIntegerValue(node.B, in ast, in ta, in names, in context, depth + 1, out long left) ||
-                !TryIntegerValue(node.C, in ast, in ta, in names, in context, depth + 1, out long right)) return false;
+            if (!TryIntegerValue(node.B, in ast, in ta, in names, in context, ref memo, out long left) ||
+                !TryIntegerValue(node.C, in ast, in ta, in names, in context, ref memo, out long right)) return false;
             TokKind operation = (TokKind)node.A;
             if (operation == TokKind.Plus) value = unchecked(left + right);
             else if (operation == TokKind.Minus) value = unchecked(left - right);
@@ -747,13 +828,13 @@ public static class SubsetCutChecker
             {
                 AstNode declaration = ast.Nodes[local];
                 return declaration.Kind == AstKind.StmtVarDecl && (declaration.D & 8) != 0 &&
-                    TryIntegerValue(declaration.C, in ast, in ta, in names, in context, depth + 1, out value);
+                    TryIntegerValue(declaration.C, in ast, in ta, in names, in context, ref memo, out value);
             }
             for (int owner = OwnerAt(node.TokIdx, in ast, in ta, in context); owner >= 0; owner = ast.Types[owner].OwnerDeclId)
             {
                 int field = FindField(owner, node.A, in ast);
                 if (field >= 0) return (ast.Fields[field].Flags & DeclFlags.IsConst) != 0 &&
-                    TryIntegerValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, depth + 1, out value);
+                    TryIntegerValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, ref memo, out value);
             }
         }
         if (node.Kind == AstKind.ExprMember)
@@ -761,7 +842,7 @@ public static class SubsetCutChecker
             int owner = FindExpressionType(node.A, in ast, in ta, in names, in context);
             int field = FindField(owner, node.B, in ast);
             if (field >= 0) return (ast.Fields[field].Flags & DeclFlags.IsConst) != 0 &&
-                TryIntegerValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, depth + 1, out value);
+                TryIntegerValue(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, ref memo, out value);
             AstNode target = ast.Nodes[node.A];
             int name = target.Kind == AstKind.ExprIdent ? target.A : (target.Kind == AstKind.ExprMember ? target.B : -1);
             if (name < 0 || owner >= 0) return false;
@@ -771,47 +852,54 @@ public static class SubsetCutChecker
         return false;
     }
 
-    private static bool IsStringConstant(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, int depth)
+    private static bool IsStringConstant(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo)
     {
-        if (expression < 0 || depth > 128) return false;
+        if (expression < 0) return false;
+        if (Recall(expression, StringRule, ref memo, out bool known)) return known;
+        bool answer = EvaluateStringConstant(expression, in ast, in ta, in names, in context, ref memo);
+        return Remember(expression, StringRule, answer, ref memo);
+    }
+
+    private static bool EvaluateStringConstant(int expression, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo)
+    {
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprStrLit) return true;
         if (node.Kind == AstKind.ExprIdent)
         {
             int local = FindLocal(node.A, node.TokIdx, in ast, in ta, in context);
             if (local >= 0 && ast.Nodes[local].Kind == AstKind.StmtVarDecl && (ast.Nodes[local].D & 8) != 0)
-                return IsStringConstant(ast.Nodes[local].C, in ast, in ta, in names, in context, depth + 1);
+                return IsStringConstant(ast.Nodes[local].C, in ast, in ta, in names, in context, ref memo);
             for (int owner = OwnerAt(node.TokIdx, in ast, in ta, in context); owner >= 0; owner = ast.Types[owner].OwnerDeclId)
             {
                 int field = FindField(owner, node.A, in ast);
                 if (field >= 0 && (ast.Fields[field].Flags & DeclFlags.IsConst) != 0)
-                    return IsStringConstant(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, depth + 1);
+                    return IsStringConstant(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, ref memo);
             }
         }
         if (node.Kind == AstKind.ExprMember)
         {
             int field = FindField(FindExpressionType(node.A, in ast, in ta, in names, in context), node.B, in ast);
             if (field >= 0 && (ast.Fields[field].Flags & DeclFlags.IsConst) != 0)
-                return IsStringConstant(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, depth + 1);
+                return IsStringConstant(ast.Fields[field].InitExpr, in ast, in ta, in names, in context, ref memo);
         }
         if (node.Kind == AstKind.ExprCall && ast.Nodes[node.A].Kind == AstKind.ExprIdent)
             return Bytes.Eq(names.Text(ast.Nodes[node.A].A), "nameof"u8);
         if (node.Kind == AstKind.ExprBinary && (TokKind)node.A == TokKind.Plus)
-            return IsStringConstant(node.B, in ast, in ta, in names, in context, depth + 1) ||
-                IsStringConstant(node.C, in ast, in ta, in names, in context, depth + 1);
-        if (node.Kind == AstKind.ExprCond) return IsStringConstant(node.B, in ast, in ta, in names, in context, depth + 1);
+            return IsStringConstant(node.B, in ast, in ta, in names, in context, ref memo) ||
+                IsStringConstant(node.C, in ast, in ta, in names, in context, ref memo);
+        if (node.Kind == AstKind.ExprCond) return IsStringConstant(node.B, in ast, in ta, in names, in context, ref memo);
         if (node.Kind == AstKind.ExprCast || node.Kind == AstKind.ExprDefault)
         {
-            return PrimitiveType(node.A, in ast, in names, 0) == TokKind.KwString;
+            return PrimitiveType(node.A, in ast, in names) == TokKind.KwString;
         }
         return false;
     }
 
-    private static bool IsConstantField(int field, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, int depth)
+    private static bool IsConstantField(int field, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo)
     {
         FieldDecl declaration = ast.Fields[field];
         return (declaration.Flags & DeclFlags.IsConst) != 0 && (declaration.HasConstVal != 0 ||
-            IsConstant(declaration.InitExpr, in ast, in ta, in names, in context, depth + 1));
+            IsConstant(declaration.InitExpr, in ast, in ta, in names, in context, ref memo));
     }
 
     private static int FindField(int owner, int name, in AstArena ast)
@@ -823,21 +911,14 @@ public static class SubsetCutChecker
         return -1;
     }
 
-    private static int FindType(int typeNode, in AstArena ast, in Interner names, int depth)
+    private static int FindType(int typeNode, in AstArena ast, in Interner names)
     {
-        if (typeNode < 0 || depth > 32) return -1;
-        AstNode node = ast.Nodes[typeNode];
+        int target = Parser.FollowTypeAliases(typeNode, in ast, in names, out int hiding);
+        if (hiding >= 0) return hiding;
+        if (target < 0) return -1;
+        AstNode node = ast.Nodes[target];
         if (node.Kind != AstKind.TypeNamed) return -1;
         TypeRefContext reference = ast.TypeRefs[node.D];
-        if (reference.PrefixNsId < 0)
-        {
-            for (int u = 0; u < reference.UsingCount; u++)
-            {
-                UsingEntry entry = ast.Usings[ast.Extra[reference.UsingExtraStart + u]];
-                if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == node.A)
-                    return FindType(entry.TargetNode, in ast, in names, depth + 1);
-            }
-        }
         for (int t = 0; t < ast.Types.Count; t++)
         {
             TypeDecl type = ast.Types[t];
@@ -848,22 +929,17 @@ public static class SubsetCutChecker
         return -1;
     }
 
-    private static TokKind PrimitiveType(int typeNode, in AstArena ast, in Interner names, int depth)
+    private static TokKind PrimitiveType(int typeNode, in AstArena ast, in Interner names)
     {
-        if (typeNode < 0 || depth > 32) return TokKind.Eof;
-        AstNode node = ast.Nodes[typeNode];
+        int target = Parser.FollowTypeAliases(typeNode, in ast, in names, out int hiding);
+        if (target < 0 || hiding >= 0) return TokKind.Eof;
+        AstNode node = ast.Nodes[target];
         if (node.Kind == AstKind.TypePrim) return (TokKind)node.A;
         if (node.Kind != AstKind.TypeNamed || node.C != 0) return TokKind.Eof;
         TypeRefContext reference = ast.TypeRefs[node.D];
         if (reference.PrefixNsId < 0)
         {
-            for (int u = 0; u < reference.UsingCount; u++)
-            {
-                UsingEntry entry = ast.Usings[ast.Extra[reference.UsingExtraStart + u]];
-                if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == node.A)
-                    return PrimitiveType(entry.TargetNode, in ast, in names, depth + 1);
-            }
-            if (FindType(typeNode, in ast, in names, 0) >= 0) return TokKind.Eof;
+            if (FindType(target, in ast, in names) >= 0) return TokKind.Eof;
         }
         else if (!Bytes.Eq(names.Text(reference.PrefixNsId), "System"u8) &&
                  !Bytes.Eq(names.Text(reference.PrefixNsId), "global::System"u8)) return TokKind.Eof;
@@ -890,22 +966,17 @@ public static class SubsetCutChecker
     private static bool NativeName(ReadOnlySpan<byte> name) =>
         Bytes.Eq(name, "nint"u8) || Bytes.Eq(name, "nuint"u8) || Bytes.Eq(name, "IntPtr"u8) || Bytes.Eq(name, "UIntPtr"u8);
 
-    private static bool IsNativeType(int typeNode, in AstArena ast, in TokenArena ta, in Interner names, int depth)
+    private static bool IsNativeType(int typeNode, in AstArena ast, in Interner names)
     {
-        if (typeNode < 0 || depth > 32) return false;
-        AstNode node = ast.Nodes[typeNode];
+        int target = Parser.FollowTypeAliases(typeNode, in ast, in names, out int hiding);
+        if (target < 0 || hiding >= 0) return false;
+        AstNode node = ast.Nodes[target];
         if (node.Kind == AstKind.TypePrim) return (TokKind)node.A == TokKind.KwNInt || (TokKind)node.A == TokKind.KwNUInt;
         if (node.Kind != AstKind.TypeNamed || node.C != 0) return false;
         TypeRefContext reference = ast.TypeRefs[node.D];
         if (reference.PrefixNsId < 0)
         {
-            for (int u = 0; u < reference.UsingCount; u++)
-            {
-                UsingEntry entry = ast.Usings[ast.Extra[reference.UsingExtraStart + u]];
-                if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == node.A)
-                    return IsNativeType(entry.TargetNode, in ast, in ta, in names, depth + 1);
-            }
-            if (FindType(typeNode, in ast, in names, 0) >= 0) return false;
+            if (FindType(target, in ast, in names) >= 0) return false;
             return NativeName(names.Text(node.A));
         }
         ReadOnlySpan<byte> prefix = names.Text(reference.PrefixNsId);
@@ -948,7 +1019,7 @@ public static class SubsetCutChecker
             {
                 UsingEntry entry = ast.Usings[u];
                 if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == node.A && (entry.ScopeLevel == 0 || entry.SourceId == source))
-                    return IsNativeType(entry.TargetNode, in ast, in ta, in names, 0);
+                    return IsNativeType(entry.TargetNode, in ast, in names);
             }
             for (int t = 0; t < ast.Types.Count; t++)
                 if (ast.Types[t].NameId == node.A) return false;
@@ -963,7 +1034,7 @@ public static class SubsetCutChecker
     {
         if (expression < 0) return -1;
         AstNode node = ast.Nodes[expression];
-        if (node.Kind == AstKind.ExprNew) return FindType(node.A, in ast, in names, 0);
+        if (node.Kind == AstKind.ExprNew) return FindType(node.A, in ast, in names);
         if (node.Kind == AstKind.ExprThis) return OwnerAt(node.TokIdx, in ast, in ta, in context);
         if (node.Kind == AstKind.ExprIdent)
         {
@@ -971,11 +1042,11 @@ public static class SubsetCutChecker
             if (local >= 0)
             {
                 AstNode declaration = ast.Nodes[local];
-                if (declaration.Kind == AstKind.PatDecl) return FindType(declaration.A, in ast, in names, 0);
+                if (declaration.Kind == AstKind.PatDecl) return FindType(declaration.A, in ast, in names);
                 if (declaration.Kind != AstKind.StmtVarDecl) return -1;
-                if (declaration.B >= 0) return FindType(declaration.B, in ast, in names, 0);
+                if (declaration.B >= 0) return FindType(declaration.B, in ast, in names);
                 if (declaration.C >= 0 && ast.Nodes[declaration.C].Kind == AstKind.ExprNew)
-                    return FindType(ast.Nodes[declaration.C].A, in ast, in names, 0);
+                    return FindType(ast.Nodes[declaration.C].A, in ast, in names);
                 return -1;
             }
             int function = context.Function[node.TokIdx];
@@ -985,7 +1056,7 @@ public static class SubsetCutChecker
                 for (int p = 0; p < declaration.ParamCount; p++)
                 {
                     ParamDecl parameter = ast.Params[declaration.ParamStart + p];
-                    if (parameter.NameId == node.A) return FindType(parameter.TypeNode, in ast, in names, 0);
+                    if (parameter.NameId == node.A) return FindType(parameter.TypeNode, in ast, in names);
                 }
             }
             int source = ta.Tokens[node.TokIdx].SourceId;
@@ -993,7 +1064,7 @@ public static class SubsetCutChecker
             {
                 UsingEntry entry = ast.Usings[u];
                 if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == node.A && (entry.ScopeLevel == 0 || entry.SourceId == source))
-                    return FindType(entry.TargetNode, in ast, in names, 0);
+                    return FindType(entry.TargetNode, in ast, in names);
             }
         }
         int name = node.Kind == AstKind.ExprIdent ? node.A : (node.Kind == AstKind.ExprMember ? node.B : -1);
@@ -1013,7 +1084,7 @@ public static class SubsetCutChecker
         int owner = -1;
         bool constructor = call.Kind == AstKind.ExprNew;
         bool instance = false;
-        if (constructor) owner = FindType(call.A, in ast, in names, 0);
+        if (constructor) owner = FindType(call.A, in ast, in names);
         else if (call.Kind == AstKind.ExprIndex)
         {
             owner = FindExpressionType(call.A, in ast, in ta, in names, in context);
@@ -1034,7 +1105,7 @@ public static class SubsetCutChecker
                 instance = receiver.Kind != AstKind.ExprIdent || IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in context);
             }
         }
-        int bestScore = -1;
+        long bestScore = -1L;
         int firstBad = -1;
         for (int f = 0; f < ast.Funcs.Count; f++)
         {
@@ -1053,7 +1124,8 @@ public static class SubsetCutChecker
                 if ((function.Flags & DeclFlags.IsLocalFunc) != 0)
                 {
                     int scope = context.Scope[function.TokIdx];
-                    if (function.SourceId != ta.Tokens[call.TokIdx].SourceId ||
+                    // Only a call by bare name can select a local function, never `P.F` or `value.F`.
+                    if (ast.Nodes[call.A].Kind != AstKind.ExprIdent || function.SourceId != ta.Tokens[call.TokIdx].SourceId ||
                         !IsScopeAncestor(scope, context.Scope[call.TokIdx], in context) || (scope < 0 && owner >= 0)) continue;
                 }
                 else if (owner >= 0 && function.OwnerDeclId != owner && (function.Flags & DeclFlags.IsExtension) == 0) continue;
@@ -1061,7 +1133,9 @@ public static class SubsetCutChecker
             int offset = instance && (function.Flags & DeclFlags.IsExtension) != 0 ? 1 : 0;
             int count = function.ParamCount - offset;
             if (call.C > count) continue;
-            int score = (function.Flags & DeclFlags.IsLocalFunc) != 0 ? 1000 : 0;
+            // A local function hides the methods of its name: its bonus is larger
+            // than anything the arguments can add.
+            long score = (function.Flags & DeclFlags.IsLocalFunc) != 0 ? 1L << 40 : 0L;
             int bad = -1;
             bool valid = true;
             var supplied = new Vec<int>(count);
