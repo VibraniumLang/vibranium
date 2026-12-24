@@ -176,22 +176,46 @@ try
 
     if (command is "build" or "run")
     {
-        if (emitLlPath is not null)
+        string binPath = outputPath ?? Path.Combine(Path.GetTempPath(), $"vib-bin-{Guid.NewGuid():N}");
+        if (!IsReplaceable(binPath))
         {
-            File.WriteAllText(emitLlPath, outcome.LlvmIr);
+            Console.Error.WriteLine($"vib error: output path '{binPath}' exists and is not a regular file.");
+            return 1;
         }
 
-        string binPath = outputPath ?? Path.Combine(Path.GetTempPath(), $"vib-bin-{Guid.NewGuid():N}");
-        var (clangExit, clangOut) = Llvm18Backend.CompileToExecutable(
-            outcome.LlvmIr,
-            binPath,
-            optLevel,
-            asan,
-            clangPath);
-        if (clangExit != 0)
+        // Nothing public appears until the link has succeeded: link to a fresh path beside the final binary.
+        string staged = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(binPath))!, $".vib-{Guid.NewGuid():N}");
+        try
         {
-            Console.Error.WriteLine(clangOut);
-            return 1;
+            var (clangExit, clangOut) = Llvm18Backend.CompileToExecutable(
+                outcome.LlvmIr,
+                staged,
+                optLevel,
+                asan,
+                clangPath);
+            if (clangExit != 0)
+            {
+                Console.Error.WriteLine(clangOut);
+                return 1;
+            }
+            var linked = new FileInfo(staged);
+            if (!linked.Exists || linked.Length == 0)
+            {
+                Console.Error.WriteLine("vib error: clang exited with code 0 but wrote no binary.");
+                return 1;
+            }
+            if (emitLlPath is not null)
+            {
+                File.WriteAllText(emitLlPath, outcome.LlvmIr);
+            }
+            File.Move(staged, binPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(staged))
+            {
+                File.Delete(staged);
+            }
         }
 
         if (command == "build")
@@ -234,6 +258,12 @@ catch (Exception ex)
     Console.Error.WriteLine($"vib error: {ex.Message}");
     return 1;
 }
+
+// Publishing renames over the binary, so a binary path that exists must be a regular file or a link to one,
+// never a node such as /dev/null. The IR is written in place, so its path is not restricted.
+static bool IsReplaceable(string path) =>
+    (!File.Exists(path) && !Directory.Exists(path)) ||
+    Process.Run("/usr/bin/test", new[] { "-f", Path.GetFullPath(path) }).ExitCode == 0;
 
 static void PrintUsage()
 {
