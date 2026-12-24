@@ -261,6 +261,11 @@ internal static class Round11AuditAssertions
         }
     }
 
+    // The Analyzer reports its own crash as a VIB000; AD0001 is left for a failure before its handler is entered.
+    internal static void AssertNoAnalyzerCrash(IEnumerable<Diagnostic> diagnostics) =>
+        Assert.DoesNotContain(diagnostics, d => d.Id == "AD0001" ||
+            (d.Id == "VIB000" && d.GetMessage().StartsWith(VibraniumDiagnosticAnalyzer.InternalErrorPrefix, StringComparison.Ordinal)));
+
     internal static (int Exit, string Out, string Err) Run(string command, params string[] args)
     {
         var start = new ProcessStartInfo(command)

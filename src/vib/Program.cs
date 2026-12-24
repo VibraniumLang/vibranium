@@ -95,13 +95,14 @@ try
 
     if (command == "check")
     {
-        return VibraniumCompilerDriver.TryRunCompilerPhase(() =>
+        var lines = new List<string>();
+        if (!VibraniumCompilerDriver.TryRunCompilerPhase(() =>
         {
             if (VibraniumFrontend.HasDeclarationCuts(compilation))
             {
                 foreach (var diagnostic in VibraniumFrontend.CompileAndCheck(compilation).Diagnostics)
                 {
-                    Console.Error.WriteLine(diagnostic.ToString());
+                    lines.Add(diagnostic.ToString());
                 }
                 return 1;
             }
@@ -112,7 +113,7 @@ try
                 if (VibraniumFrontend.IsPromotedSemanticWarning(d.Id)) continue;
                 if (d.Severity == DiagnosticSeverity.Error || d.IsWarningAsError)
                 {
-                    Console.Error.WriteLine(d.ToString());
+                    lines.Add(d.ToString());
                     hasCSharpErrors = true;
                 }
             }
@@ -126,12 +127,20 @@ try
             {
                 foreach (var d in res.Diagnostics)
                 {
-                    Console.Error.WriteLine(d.ToString());
+                    lines.Add(d.ToString());
                 }
                 return 1;
             }
             return 0;
-        }, Console.Error, out int checkExit) ? checkExit : 1;
+        }, Console.Error, out int checkExit))
+        {
+            return 1;
+        }
+        foreach (string line in lines)
+        {
+            Console.Error.WriteLine(line);
+        }
+        return checkExit;
     }
 
     var emitOpts = new LlvmEmitOptions(
