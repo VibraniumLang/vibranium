@@ -1844,7 +1844,7 @@ public static class DeclBinder
     public static bool IsPrimaryCtor(in FuncDecl ctor, in TypeDecl owner) =>
         (ctor.Flags & DeclFlags.IsCtor) != 0 && (ctor.Flags & DeclFlags.Partial) == 0 && ctor.TokIdx == owner.TokIdx;
 
-    private static bool HasPrimaryCtorParam(in TypeDecl owner, int nameId, in AstArena ast)
+    public static bool HasPrimaryCtorParam(in TypeDecl owner, int nameId, in AstArena ast)
     {
         for (int m = 0; m < owner.FuncCount; m++)
         {
@@ -6646,13 +6646,14 @@ public static class DeclBinder
     }
 
     // In `Name.X`, a field, property or primary parameter called Name is a value and not the type Name,
-    // unless it is declared with that type (C#'s Color Color rule).
+    // unless it is declared with that type (C#'s Color Color rule). A method called Name is never the type.
     public static bool ValueHidesTypeName(int nameId, int ownerDeclId, in AstArena ast, in Interner names)
     {
         int d = FindDeclaringOwner(nameId, ownerDeclId, in ast, in names);
         if (d < 0) return false;
         TypeDecl owner = ast.Types[d];
         OwnerMember member = FindOwnerMember(nameId, d, 0, 0, in ast, in names);
+        if (member.Kind == MemberMethod) return true;
         int typeNode = -1;
         if (member.Kind == MemberField) typeNode = ast.Fields[member.Index].TypeNode;
         else if (member.Kind == MemberProperty && (ast.Funcs[member.Index].Flags & DeclFlags.IsPropGet) != 0) typeNode = ast.Funcs[member.Index].RetTypeNode;
@@ -6746,7 +6747,7 @@ public static class DeclBinder
         return kind == MemberMethod || kind == MemberProperty || kind == MemberNestedType;
     }
 
-    private static bool TopLevelDeclares(int nameId, in AstArena ast)
+    public static bool TopLevelDeclares(int nameId, in AstArena ast)
     {
         for (int i = 0; i < ast.TopLocalFuncs.Count; i++)
         {

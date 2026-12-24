@@ -2214,47 +2214,6 @@ public static class FuncLowerer
                 {
                     int fv = fctx.FindVar(target.A, out bool isVarC, out _, out _);
                     if (fv >= 0 || fv == -2 || isVarC) return false;
-                    int callerUnit = ownerDeclId >= 0 ? ast.Types[ownerDeclId].UnitKind : UnitKinds.App;
-                    int callerNs = ownerDeclId >= 0 ? ast.Types[ownerDeclId].NsId : -1;
-                    int shadowDecl = -1;
-                    if (target.D == 0 && callerUnit == UnitKinds.App)
-                    {
-                        shadowDecl = DeclBinder.FindAppTypeInLexicalScope(target.A, 0, callerNs, ownerDeclId, in ast, in names, in bctx);
-                        if (shadowDecl < 0)
-                        {
-                            Option<int> gOpt = bctx.AppGlobalTypeByNameArity.Get(DeclBinder.PackNameArity(target.A, 0));
-                            if (gOpt.IsSome) shadowDecl = gOpt.Unwrap();
-                        }
-                    }
-                    else if (target.D == 1 && callerUnit == UnitKinds.App)
-                    {
-                        Option<int> gOpt = bctx.AppGlobalTypeByNameArity.Get(DeclBinder.PackNameArity(target.A, 0));
-                        if (gOpt.IsSome) shadowDecl = gOpt.Unwrap();
-                    }
-
-                    if (shadowDecl >= 0)
-                    {
-                        TypeDecl std = ast.Types[shadowDecl];
-                        for (int f = 0; f < std.FieldCount; f++)
-                        {
-                            FieldDecl fd = ast.Fields[std.FieldStart + f];
-                            if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
-                            {
-                                int ft = std.Kind == TypeDeclKinds.Enum
-                                    ? FindExistingEnumTypeId(shadowDecl, in types)
-                                    : TryResolveConstTargetType(fd.TypeNode, shadowDecl, in fctx, in ast, in ta, in names, in bctx, in types);
-                                if (ft <= 0) ft = TypeIds.I32;
-                                if (!types.IsInteger(ft)) return false;
-                                if (fd.HasConstVal != 0)
-                                {
-                                    constTypeId = ft;
-                                    val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
-                    }
 
                     if (target.D != 1)
                     {
@@ -2265,29 +2224,6 @@ public static class FuncLowerer
                             return true;
                         }
                     }
-                }
-                if (TryResolveConstOwnerDeclFromMemberTarget(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out int mOwnerDecl) && mOwnerDecl >= 0)
-                {
-                    TypeDecl mtd = ast.Types[mOwnerDecl];
-                    for (int f = 0; f < mtd.FieldCount; f++)
-                    {
-                        FieldDecl fd = ast.Fields[mtd.FieldStart + f];
-                        if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
-                        {
-                            int ft = mtd.Kind == TypeDeclKinds.Enum
-                                ? FindExistingEnumTypeId(mOwnerDecl, in types)
-                                : TryResolveConstTargetType(fd.TypeNode, mOwnerDecl, in fctx, in ast, in ta, in names, in bctx, in types);
-                            if (ft <= 0) ft = TypeIds.I32;
-                            if (!types.IsInteger(ft)) return false;
-                            if (fd.HasConstVal != 0)
-                            {
-                                constTypeId = ft;
-                                val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
                 }
                 if (DeclBinder.TryEvalConstExpr(in ast, in ta, in names, in bctx, ownerDeclId, exprId, out long fallbackMv))
                 {
@@ -7885,6 +7821,8 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprIdent)
         {
+            if (BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx)) return TypeIds.Error;
+
             // 1. Visible local functions (method group hides outer scopes)
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
@@ -8459,6 +8397,37 @@ public static class FuncLowerer
         return false;
     }
 
+    // C# binds `F(...)` to the nearest declaration of F that can be invoked. A local, a parameter
+    // or a method type parameter cannot, and hides every method of its name.
+    private static bool BareCallNameIsNotInvocable(int nameId, int explicitTaCount, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
+    {
+        if (explicitTaCount != 0) return false;
+        for (int i = 0; i < fctx.Vars.Count; i++)
+        {
+            if (fctx.Vars[i].NameId == nameId) return true;
+        }
+        for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
+        {
+            if (ast.Funcs[fctx.VisibleLocalFuncs[i]].NameId == nameId) return false;
+        }
+        for (int i = 0; i < fctx.EnclosingBindings.Count; i++)
+        {
+            if (fctx.EnclosingBindings[i].NameId == nameId) return true;
+        }
+        FuncDecl current = ast.Funcs[fctx.FuncDeclId];
+        for (int i = 0; i < current.TypeParamCount; i++)
+        {
+            if (ast.Extra[current.TypeParamStart + i] == nameId) return true;
+        }
+        for (int d = fctx.EnclosingOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+        {
+            if (HasAccessibleMethodNamed(d, nameId, 0, ref fctx, in ast, in bctx)) return false;
+            TypeDecl owner = ast.Types[d];
+            if (DeclBinder.HasPrimaryCtorParam(in owner, nameId, in ast)) return true;
+        }
+        return false;
+    }
+
     private static bool HasAccessibleOpAddAssign(int declId, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
     {
         if (declId < 0) return false;
@@ -8990,6 +8959,7 @@ public static class FuncLowerer
 
         // A member that is not declared with the type of its own name is a value, not that type.
         int selected = n.C == 0 ? SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names) : -1;
+        if (selected == -2) return false;
         if (selected >= 0)
         {
             if (DeclBinder.ValueHidesTypeName(n.A, selected, in ast, in names)) return false;
@@ -9399,6 +9369,9 @@ public static class FuncLowerer
         int step = 0;
         while (DeclBinder.TryStepEnclosingNamespace(curNs, ref step, in ast, in names, out int nsCursor))
         {
+            // A top-level local or function comes before the file's own imports, and no other code may use it.
+            if (nsCursor == -1 && DeclBinder.TopLevelDeclares(calleeNameId, in ast)) break;
+
             var tierCands = new Vec<int>(8);
             var tierOwnerTids = new Vec<int>(8);
             bool tierHasPrelude = false;
@@ -10753,6 +10726,7 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprIdent)
         {
+            if (BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx)) return -1;
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
@@ -12346,6 +12320,12 @@ public static class FuncLowerer
         // 1. Bare identifier calls: C# lexical order (1) visible local functions, (2) enclosing type methods, (3) `using static` (Prelude + ConsoleIo)
         if (callee.Kind == AstKind.ExprIdent)
         {
+            if (BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx))
+            {
+                diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inapplicable method call in Vibranium."u8);
+                return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.Void, tokIdx));
+            }
+
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
