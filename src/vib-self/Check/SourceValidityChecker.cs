@@ -110,8 +110,9 @@ public static class SourceValidityChecker
         int width = slots.Count;
         var reached = new Vec<byte>(fn.BlockCount);
         reached.Resize(fn.BlockCount, 0);
-        var inputs = new Vec<byte>(fn.BlockCount * width);
-        inputs.Resize(fn.BlockCount * width, 1);
+        int inputLength = OwnershipChecker.DenseLength(fn.BlockCount, width, false);
+        var inputs = new Vec<byte>(inputLength);
+        inputs.Resize(inputLength, 1);
         var state = new Vec<byte>(width);
         state.Resize(width, 0);
         for (int i = 0; i < width; i++)

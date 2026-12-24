@@ -608,4 +608,13 @@ public struct MirModuleArena
         ExtraLists.Extend(ids);
         return s;
     }
+
+    // An intrinsic's one-place list, packed as count << 20 | start.
+    public int PushPlace(int place)
+    {
+        int start = ExtraLists.Count;
+        if (start > 0xFFFFF) ImplementationLimits.ProgramTooLarge();
+        ExtraLists.Push(place);
+        return (1 << 20) | start;
+    }
 }

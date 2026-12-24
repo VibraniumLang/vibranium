@@ -450,7 +450,16 @@ public static class DeclBinder
     public const int MaxGenericDepth = 16;
 
     public static long PackNameArity(int nameId, int arity) =>
-        ((long)nameId << 16) | (long)(arity & 0xFFFF);
+        ((long)nameId << 32) | (uint)arity;
+
+    // Dedup key of a builtin using-static target. It shares a list with the
+    // non-negative user owner keys, so bit 63 is set; bId (0 or a negative
+    // BuiltinStaticIds selector) takes bits 62..31 and bTid bits 30..0.
+    public static long StaticUsingKey(int bId, int bTid)
+    {
+        if (bTid < 0) VibraniumRuntime.Panic("Invalid using-static binding state");
+        return long.MinValue | ((long)bId << 31) | (uint)bTid;
+    }
 
     public static void BindDeclarations(
         ref AstArena ast,
@@ -3216,7 +3225,8 @@ public static class DeclBinder
         outBits = 0L;
         var digits = new Vec<byte>(32);
         bool seenDot = false;
-        int decExp = 0;
+        // Wide: a long mantissa and an equally large exponent cancel exactly.
+        long decExp = 0L;
         bool truncatedNonZero = false;
         int i = 0;
 
@@ -3274,7 +3284,11 @@ public static class DeclBinder
             {
                 i += 1;
             }
-            int parsedExp = 0;
+            // At this ceiling the value overflows or underflows whatever the
+            // mantissa (at most int.MaxValue bytes) says, so later digits
+            // cannot change the result.
+            long expCeiling = (long)int.MaxValue + 326L;
+            long parsedExp = 0L;
             while (i < raw.Length)
             {
                 byte b = raw[i];
@@ -3285,9 +3299,9 @@ public static class DeclBinder
                 }
                 if (b >= (byte)'0' && b <= (byte)'9')
                 {
-                    if (parsedExp < 10000000)
+                    if (parsedExp < expCeiling)
                     {
-                        parsedExp = parsedExp * 10 + (b - (byte)'0');
+                        parsedExp = parsedExp * 10L + (long)(b - (byte)'0');
                     }
                     i += 1;
                 }
@@ -3317,7 +3331,7 @@ public static class DeclBinder
             decExp += 1;
         }
 
-        int sciExp = decExp + digits.Count - 1;
+        long sciExp = decExp + (long)digits.Count - 1L;
         int prec;
         int eMax;
         int eMin;
@@ -3369,16 +3383,18 @@ public static class DeclBinder
 
         var den = new Vec<uint>(36);
         den.Push(1U);
-        if (decExp > 0)
+        // In range with at most 801 digits, decExp lies in [-1125, 308].
+        int scale = (int)decExp;
+        if (scale > 0)
         {
-            BigMulPow5(ref num, decExp);
+            BigMulPow5(ref num, scale);
         }
-        else if (decExp < 0)
+        else if (scale < 0)
         {
-            BigMulPow5(ref den, -decExp);
+            BigMulPow5(ref den, -scale);
         }
 
-        int binExp = decExp;
+        int binExp = scale;
         int numBits = BigBitLength(in num);
         int denBits = BigBitLength(in den);
         int shift = numBits - denBits;
@@ -5715,7 +5731,7 @@ public static class DeclBinder
                 {
                     int bId = bctx.UsingBoundId[uIdx];
                     int bTid = bctx.UsingBoundTypeId[uIdx];
-                    long dedupKey = -1000000L + ((long)bId << 16) + bTid;
+                    long dedupKey = StaticUsingKey(bId, bTid);
                     bool dup = false;
                     for (int s = 0; s < seenOwners.Count; s++)
                     {

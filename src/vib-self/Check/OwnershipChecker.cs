@@ -150,6 +150,18 @@ public static class OwnershipChecker
         }
     }
 
+    // Length of a dense rows x width table, with one more row if includeTail.
+    // It is computed in 64 bits; past int.MaxValue the checker stops.
+    public static int DenseLength(int rows, int width, bool includeTail)
+    {
+        long length = ((long)rows + (includeTail ? 1L : 0L)) * (long)width;
+        if (rows < 0 || width < 0 || length > (long)int.MaxValue)
+        {
+            VibraniumRuntime.Panic("Implementation limit: a method is too large for the ownership checker in Vibranium v0.2; split it into smaller methods.");
+        }
+        return (int)length;
+    }
+
     public static void CheckFunction(
         in MirFunc fn,
         in AstArena ast,
@@ -173,10 +185,11 @@ public static class OwnershipChecker
         var rejectedMoves = new MoveRejections(mir.Operands.Count);
 
         int livenessStride = fn.LocalCount;
-        var liveIn = new Vec<byte>(fn.BlockCount * livenessStride);
-        var liveOut = new Vec<byte>(fn.BlockCount * livenessStride);
-        liveIn.Resize(fn.BlockCount * livenessStride, 0);
-        liveOut.Resize(fn.BlockCount * livenessStride, 0);
+        int livenessLength = DenseLength(fn.BlockCount, livenessStride, false);
+        var liveIn = new Vec<byte>(livenessLength);
+        var liveOut = new Vec<byte>(livenessLength);
+        liveIn.Resize(livenessLength, 0);
+        liveOut.Resize(livenessLength, 0);
         ComputeBackwardLiveness(in fn, in mir, ref liveIn, ref liveOut);
 
         RunBorrowAndMutabilityPass(in fn, in ast, in ta, in types, in mir, in liveOut, in names, ref rejectedMoves, ref diags);
@@ -268,10 +281,12 @@ public static class OwnershipChecker
 
         var blockReached = new Vec<byte>(bc);
         blockReached.Resize(bc, 0);
-        var inInit = new Vec<byte>(bc * width);
-        inInit.Resize(bc * width, InitUnreached);
-        var inLin = new Vec<byte>(bc * lc);
-        inLin.Resize(bc * lc, 0);
+        int initLength = DenseLength(bc, width, false);
+        var inInit = new Vec<byte>(initLength);
+        inInit.Resize(initLength, InitUnreached);
+        int linLength = DenseLength(bc, lc, false);
+        var inLin = new Vec<byte>(linLength);
+        inLin.Resize(linLength, 0);
 
         // Parameters start initialized recursively; empty value structs are vacuous.
         blockReached[0] = 1;
@@ -1769,7 +1784,8 @@ public static class OwnershipChecker
 
         // Precompute exact per-instruction liveAfter[k * lc + lid] for k = 0 .. blk.InstCount - 1
         instLiveAfter.Clear();
-        instLiveAfter.Resize((blk.InstCount + 1) * lc, 0);
+        // One row more than the block has instructions, for its end.
+        instLiveAfter.Resize(DenseLength(blk.InstCount, lc, true), 0);
         var stepLive = new Vec<byte>(lc);
         stepLive.Resize(lc, 0);
         for (int i = 0; i < lc; i++)
@@ -2425,7 +2441,7 @@ public static class OwnershipChecker
                     types.Items[callee.OwnerTypeId].Kind == TypeKinds.Struct &&
                     !paramIsUnscopedRecv &&
                     (ast.Funcs[callee.FuncDeclId].Flags & DeclFlags.HasReturnLifetimeAttr) == 0 &&
-                    !StructContainsIndirectOrViewField(callee.OwnerTypeId, in types, 0))
+                    !StructContainsIndirectOrViewField(callee.OwnerTypeId, in types))
                 {
                     // A struct receiver without [UnscopedRef] cannot flow into the
                     // returned borrow unless it reaches storage behind an
@@ -3915,10 +3931,10 @@ public static class OwnershipChecker
 
     // Stage-0's StructContainsIndirectOrViewField: a field, directly or in a
     // nested struct, of a class, Vec or view type.
-    private static bool StructContainsIndirectOrViewField(int structTypeId, in TypeTable types, int depth)
+    private static bool StructContainsIndirectOrViewField(int structTypeId, in TypeTable types)
     {
-        // Recursive struct layouts are rejected (CS0523); the bound only stops the walk.
-        if (structTypeId < 0 || depth > 32) return false;
+        // Recursive struct layouts are rejected and cleared (CS0523), so the walk ends.
+        if (structTypeId < 0) return false;
         TypeInfo owner = types.Items[structTypeId];
         if (owner.Kind != TypeKinds.Struct) return false;
         for (int i = 0; i < owner.FieldCount; i++)
@@ -3927,7 +3943,7 @@ public static class OwnershipChecker
             if (fieldType < 0) continue;
             if (IsIndirectOrViewKind(types.Items[fieldType].Kind)) return true;
             if (types.Items[fieldType].Kind == TypeKinds.Struct &&
-                StructContainsIndirectOrViewField(fieldType, in types, depth + 1)) return true;
+                StructContainsIndirectOrViewField(fieldType, in types)) return true;
         }
         return false;
     }

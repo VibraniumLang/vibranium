@@ -51,6 +51,8 @@ public struct EmitCtx
 
     public bool UsesAnyNativeSymbol;
 
+    private StrMap<int> _definedSymbols;
+
     public EmitCtx(int capacity)
     {
         StrBytes = new BytePool(4096);
@@ -70,6 +72,19 @@ public struct EmitCtx
         _scheduledLinearFreeTypes = new IntMap<int>(16);
 
         UsesAnyNativeSymbol = false;
+        _definedSymbols = new StrMap<int>(capacity);
+    }
+
+    // Symbol names keep 48 characters and a 32-bit hash of their key, so two
+    // definitions can meet. Stop rather than define one name twice.
+    public void ClaimSymbol(ReadOnlySpan<byte> name, int id)
+    {
+        int entry = _definedSymbols.Find(name);
+        if (entry >= 0 && _definedSymbols.ValueAt(entry) != id)
+        {
+            VibraniumRuntime.Panic("Implementation limit: two declarations get the same shortened symbol name in vib-self in Vibranium v0.2; rename one of them.");
+        }
+        _ = _definedSymbols.Set(name, id);
     }
 
     public int InternStr(ReadOnlySpan<byte> utf8)
@@ -196,7 +211,7 @@ public static class LlvmEmitter
         }
 
         // 2. Concrete struct & class type definitions
-        EmitTypeDefinitions(in ast, in names, in types, ref outIr);
+        EmitTypeDefinitions(in ast, in names, in types, ref ectx, ref outIr);
 
         // 3. Pooled string & UTF-8 byte globals
         EmitPooledGlobals(in ectx, ref outIr);
@@ -467,6 +482,7 @@ public static class LlvmEmitter
         in AstArena ast,
         in Interner names,
         in TypeTable types,
+        ref EmitCtx ectx,
         ref StringBuf sb)
     {
         if (types.ConcreteUserTypes.Count == 0)
@@ -483,7 +499,7 @@ public static class LlvmEmitter
             if (types.ContainsTypeParam(tid)) continue;
             if (types.Items[tid].Kind == TypeKinds.Struct)
             {
-                VisitStructTypeDef(tid, in ast, in names, in types, ref state, ref sb);
+                VisitStructTypeDef(tid, in ast, in names, in types, ref state, ref ectx, ref sb);
             }
         }
 
@@ -496,10 +512,12 @@ public static class LlvmEmitter
             {
                 for (int f = 0; f < ti.FieldCount; f++)
                 {
-                    VisitNestedStructTypes(types.Fields[ti.FieldStart + f].TypeId, in ast, in names, in types, ref state, ref sb);
+                    VisitNestedStructTypes(types.Fields[ti.FieldStart + f].TypeId, in ast, in names, in types, ref state, ref ectx, ref sb);
                 }
 
+                int nameStart = sb.Length;
                 AppendClassStorageTypeName(tid, in ast, in names, in types, ref sb);
+                ectx.ClaimSymbol(sb.AsUtf8().Slice(nameStart, sb.Length - nameStart), tid);
                 sb.Append(" = type { "u8);
                 if (ti.FieldCount == 0)
                 {
@@ -526,6 +544,7 @@ public static class LlvmEmitter
         in Interner names,
         in TypeTable types,
         ref IntMap<int> state,
+        ref EmitCtx ectx,
         ref StringBuf sb)
     {
         if (state.Contains(structTypeId))
@@ -537,10 +556,12 @@ public static class LlvmEmitter
         TypeInfo ti = types.Items[structTypeId];
         for (int f = 0; f < ti.FieldCount; f++)
         {
-            VisitNestedStructTypes(types.Fields[ti.FieldStart + f].TypeId, in ast, in names, in types, ref state, ref sb);
+            VisitNestedStructTypes(types.Fields[ti.FieldStart + f].TypeId, in ast, in names, in types, ref state, ref ectx, ref sb);
         }
 
+        int nameStart = sb.Length;
         AppendStructTypeName(structTypeId, in ast, in names, in types, ref sb);
+        ectx.ClaimSymbol(sb.AsUtf8().Slice(nameStart, sb.Length - nameStart), structTypeId);
         sb.Append(" = type { "u8);
         if (ti.FieldCount == 0)
         {
@@ -563,6 +584,7 @@ public static class LlvmEmitter
         in Interner names,
         in TypeTable types,
         ref IntMap<int> state,
+        ref EmitCtx ectx,
         ref StringBuf sb)
     {
         if (typeId < 0) return;
@@ -570,17 +592,17 @@ public static class LlvmEmitter
         switch (ti.Kind)
         {
             case TypeKinds.Struct:
-                VisitStructTypeDef(typeId, in ast, in names, in types, ref state, ref sb);
+                VisitStructTypeDef(typeId, in ast, in names, in types, ref state, ref ectx, ref sb);
                 break;
             case TypeKinds.Option:
             case TypeKinds.SomeWrap:
             case TypeKinds.OkWrap:
             case TypeKinds.ErrWrap:
-                VisitNestedStructTypes(ti.A, in ast, in names, in types, ref state, ref sb);
+                VisitNestedStructTypes(ti.A, in ast, in names, in types, ref state, ref ectx, ref sb);
                 break;
             case TypeKinds.Result:
-                VisitNestedStructTypes(ti.A, in ast, in names, in types, ref state, ref sb);
-                VisitNestedStructTypes(ti.B, in ast, in names, in types, ref state, ref sb);
+                VisitNestedStructTypes(ti.A, in ast, in names, in types, ref state, ref ectx, ref sb);
+                VisitNestedStructTypes(ti.B, in ast, in names, in types, ref state, ref ectx, ref sb);
                 break;
         }
     }
@@ -733,6 +755,8 @@ public static class LlvmEmitter
     {
         var mangled = new StringBuf(64);
         AppendMangled(types.GetKey(typeId), ref mangled);
+        // Stands for this type's drop, step and worklist functions.
+        ectx.ClaimSymbol(mangled.AsUtf8(), typeId);
 
         TypeInfo ti = types.Items[typeId];
 
@@ -951,8 +975,10 @@ public static class LlvmEmitter
     {
         var raw = new StringBuf(64);
         AppendUserTypeIdent(classTypeId, in ast, in names, in types, ref raw);
+        int nameStart = sb.Length;
         sb.Append("define internal void @__vib_free_linear_"u8);
         AppendMangled(raw.AsUtf8(), ref sb);
+        ectx.ClaimSymbol(sb.AsUtf8().Slice(nameStart, sb.Length - nameStart), classTypeId);
         sb.Append("(ptr %slot) #2 {\nentry:\n"u8);
         EmitWorklistRootInit(ref sb);
         sb.Append("  %obj = load ptr, ptr %slot\n"u8);
@@ -1233,7 +1259,9 @@ public static class LlvmEmitter
         }
         AppendReturnLlvmType(in fi, in ast, in names, in types, ref outIr);
         outIr.AppendAscii((byte)' ');
+        int nameStart = outIr.Length;
         AppendFuncSymbol(fn.FuncInstId, in ta, in mir, ref ectx, ref outIr);
+        ectx.ClaimSymbol(outIr.AsUtf8().Slice(nameStart, outIr.Length - nameStart), fn.FuncInstId);
         outIr.AppendAscii((byte)'(');
         AppendAbiParamList(in fi, includeNames: true, in ast, in names, in types, in mir, ref outIr);
         outIr.Append(") #2 {\nentry:\n"u8);

@@ -3715,7 +3715,7 @@ public static class Parser
                 int collExpr = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
                 Expect(ref ctx, in ta, TokKind.RParen, ref diags, "Expected ')' after foreach header."u8);
                 int body = ParseEmbeddedStatement(ref ctx, in ta, ref names, ref ast, ref diags);
-                int packedFe = feFlags | ((itemTypeNode + 1) << 4);
+                int packedFe = TaggedId.Pack(itemTypeNode, feFlags);
                 return ast.AddNode(AstKind.StmtForeach, tokIdx, itemNameId, packedFe, collExpr, body);
             }
 

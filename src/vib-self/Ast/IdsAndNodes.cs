@@ -222,7 +222,7 @@ public enum AstKind
     StmtIf = 12,        // A = CondExpr, B = ThenStmt, C = ElseStmt (-1 if none)
     StmtWhile = 13,     // A = CondExpr, B = BodyStmt
     StmtFor = 14,       // A = InitStmt (-1 if none), B = CondExpr (-1 if none), C = StepExtraStart (count in D), D = (StepCount << 16) | BodyStmtIdx? -> store BodyStmt in Extra[StepStart]
-    StmtForeach = 15,   // A = ItemNameId, B = ItemTypeNode (-1 for var), C = CollectionExpr, D = BodyStmt (low) + RefFlags in Extra -> A=NameId, B=Flags(0=val,2=ref,4=refro), C=CollExpr, D=BodyStmt
+    StmtForeach = 15,   // A = ItemNameId, B = TaggedId(ItemTypeNode (-1 for var), RefFlags 0=val, 2=ref, 4=ref readonly), C = CollectionExpr, D = BodyStmt
     StmtSwitch = 16,    // A = ScrutineeExpr, B = SectionsExtraStart, C = SectionCount
     SwitchSection = 17, // A = LabelsExtraStart, B = LabelCount, C = StmtsExtraStart, D = StmtCount (label = -1 means default, else ExprNode)
     StmtReturn = 18,    // A = ExprNode (-1 if void), B = IsRefReturn (0 or 1)
@@ -568,9 +568,28 @@ public static class TypeDeclKinds
     public const int Enum = 3;
 }
 
+// vib-self stops here rather than pack a value that no longer fits its field.
+public static class ImplementationLimits
+{
+    public static void ProgramTooLarge() =>
+        VibraniumRuntime.Panic("Implementation limit: the program is too large for vib-self in Vibranium v0.2; split it into smaller programs.");
+}
+
+// A node or name id (-1 = none) above a 4-bit tag: ((id + 1) << 4) | tag.
+public static class TaggedId
+{
+    public const int MaxId = 134217726; // (int.MaxValue >> 4) - 1
+
+    public static int Pack(int id, int tag)
+    {
+        if (id < -1 || id > MaxId || tag < 0 || tag > 15) ImplementationLimits.ProgramTooLarge();
+        return ((id + 1) << 4) | tag;
+    }
+}
+
 public static class CallArgBits
 {
-    public static int Pack(PassMode mode, int nameId) => ((nameId + 1) << 4) | (int)mode;
+    public static int Pack(PassMode mode, int nameId) => TaggedId.Pack(nameId, (int)mode);
     public static PassMode Mode(in AstNode cArg) => (PassMode)(cArg.A & 0xF);
     public static int NameId(in AstNode cArg) => (cArg.A >> 4) - 1;
 }
