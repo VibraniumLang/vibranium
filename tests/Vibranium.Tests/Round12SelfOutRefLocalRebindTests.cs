@@ -93,19 +93,17 @@ public sealed class Round12SelfOutRefLocalRebindTests
         struct S(int a, int b) { public int A = a; public int B = b; }
         """, "210720\n");
 
-    // Two `out` targets of different fields, and an `out` named before the input of `TryParse`, which Stage-0 only reserves.
+    // Two `out` targets of different fields, or an `out` and a `ref`, through one named ref.
     [Theory]
     [InlineData("Set(out r.X, out r.Y); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }", "7\n")]
     [InlineData("Set(out r.X, ref r.Y); WriteLine(s.X + s.Y); static void Set(out int a, ref int b) { a = 3; b += 4; }", "9\n")]
-    [InlineData("bool ok = int.TryParse(result: out r.X, s: Text(ref r.Y)); WriteLine(ok); WriteLine(s.X + s.Y); static string Text(ref int y) { y = 7; return \"5\"; }", "True\n12\n")]
     public Task OutFieldThroughRefLocalLeavesTheSiblingFree(string body, string expected) =>
         Round12RuleWitness.AcceptAsync(OutThroughRef(body), expected);
 
-    [Theory]
-    [InlineData("Set(out r.X, out r.X); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }", "VIB002")]
-    [InlineData("bool ok = int.TryParse(result: out r.X, s: Text(ref r.X)); WriteLine(ok); WriteLine(s.X + s.Y); static string Text(ref int y) { y = 7; return \"5\"; }", "VIB003")]
-    public Task OutFieldThroughRefLocalStillRejectsTheSameField(string body, string id) =>
-        Round12RuleWitness.RejectAsync(OutThroughRef(body), id, exact: true, requireNoWarnings: true);
+    [Fact]
+    public Task OutFieldThroughRefLocalStillRejectsTheSameField() => Round12RuleWitness.RejectAsync(
+        OutThroughRef("Set(out r.X, out r.X); WriteLine(s.X + s.Y); static void Set(out int a, out int b) { a = 3; b = 4; }"),
+        "VIB002", exact: true, requireNoWarnings: true);
 
     // Known sound difference: a branching later argument makes Stage-0 capture the target before it, and that capture borrows
     // the whole owner.

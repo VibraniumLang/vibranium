@@ -29,6 +29,8 @@ public sealed class Round12SiblingFieldReborrowTests
     [InlineData("ref int a = ref r.X; r = ref s2; s.Y = 3; r.Y = 4; WriteLine(a); WriteLine(s.Y + s2.Y);", "1\n7\n")]
     // Every checker reads the narrowed loan, so a `ref` argument of the sibling field is free too.
     [InlineData("ref int a = ref r.X; Set(ref r.Y); WriteLine(a); WriteLine(s.Y); static void Set(ref int x) { x = 7; }", "1\n7\n")]
+    // The borrowed ref may come first in a call; the other order is a known difference below.
+    [InlineData("ref int a = ref r.X; WriteLine(Add(ref a, ref r.Y)); static int Add(ref int x, ref int y) { x += 1; return x + y; }", "4\n")]
     public Task SiblingFieldIsFree(string body, string expected) => Round12RuleWitness.AcceptAsync(OverS(body), expected);
 
     // The loan of a struct method's `ref this` narrows to `this.H`, which reaches the class behind it, so the view may be
@@ -49,6 +51,50 @@ public sealed class Round12SiblingFieldReborrowTests
         }
         public sealed class Holder(int v) { public Vec<int> Items = [v, v + 1]; }
         """, "7\n");
+
+    // A field cannot be moved out of its struct (VIB005), so a sibling `Option` is moved with `Take`.
+    [Fact]
+    public Task SiblingOptionCanBeTaken() => Round12RuleWitness.AcceptAsync("""
+        var s = new S(7, Some(new Box(8)));
+        ref S r = ref s;
+        ref int a = ref r.X;
+        Option<Box> t = s.B.Take();
+        WriteLine(a);
+        WriteLine(t.IsSome);
+        WriteLine(s.B.IsSome);
+        public sealed class Box(int v) { public int V = v; }
+        public struct S(int x, Option<Box> b) { public int X = x; public Option<Box> B = b; }
+        """, "7\nTrue\nFalse\n");
+
+    // `c` borrows `In1.P` through `a`, so `a` may be re-pointed to `In2` while the store through `c` is pending.
+    [Fact]
+    public Task RefMayBeRepointedToASiblingInsideAStoreThroughItsBorrow() => Round12RuleWitness.AcceptAsync("""
+        var s = new O(new In(1, 2), new In(3, 4));
+        ref O r = ref s;
+        ref In a = ref r.In1;
+        ref int c = ref a.P;
+        c = Get(a = ref r.In2);
+        WriteLine(a.P + s.In1.P);
+        static int Get(In x) => x.P;
+        public struct In(int p, int q) { public int P = p; public int Q = q; }
+        public struct O(In i1, In i2) { public In In1 = i1; public In In2 = i2; }
+        """, "6\n");
+
+    // A loan that is not exact is never narrowed: `GetF` returns `o.F`, so `r2` holds the prefix `o`, not `o.B`.
+    [Fact]
+    public Task FieldThroughAReturnedRefStillHoldsTheWholeArgument() => Round12RuleWitness.RejectAsync("""
+        Vec<int> a0 = [10, 20];
+        Vec<int> b0 = [30];
+        O o = new O(new H(a0, b0));
+        ref H r2 = ref GetF(ref o);
+        ref Vec<int> b = ref r2.B;
+        o.F.B = Mk(5);
+        WriteLine(b.Count);
+        static ref H GetF(ref O s) => ref s.F;
+        static Vec<int> Mk(int x) { Vec<int> t = [x, x]; return t; }
+        public struct H(Vec<int> a, Vec<int> b) { public Vec<int> A = a; public Vec<int> B = b; }
+        public struct O(H f) { public H F = f; }
+        """, "VIB003", exact: true, requireNoWarnings: true);
 
     [Theory]
     [InlineData("ref int a = ref r.X; r.X = 3; WriteLine(a);")]

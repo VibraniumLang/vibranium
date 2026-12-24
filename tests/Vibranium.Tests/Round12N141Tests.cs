@@ -376,8 +376,8 @@ public sealed class Round12N141Tests
             "SameH(ref r1.F).B = Mk((ro = ref o.F.B[0]) + 1);",
             "WriteLine(ro);",
             ChooseOFn, SameHFn, MkFn, HType, OType)];
-        // w2: the holder `q` has no `in` origin, so it is no ancestor and none of its loans is ever suspended. It was accepted
-        // at the base too: the target paths were {s.*, o.B, r1.*.F.B, r2.*.B} and none overlapped the o.F.B that `q` borrows.
+        // w2: the holder `q` has no `in` origin, so it is no ancestor and none of its loans is ever suspended. `r1` comes from
+        // a call, so `r2` holds the prefix `o`; extended by the stored `.B` it would name o.B and miss the o.F.B that `q` borrows.
         yield return ["w2-non-ancestor-field-hop", Prog(OPlain,
             "ref readonly int q = ref z;",
             "ref O r1 = ref SameO(ref o);",
@@ -394,6 +394,23 @@ public sealed class Round12N141Tests
             "rm = 99;",
             "WriteLine(o.F.B[0]);",
             SameOFn, MkFn, HType, OType)];
+        // w2d, w2md: w2 and w2m with a direct `r1`, the original programs, accepted at the base of N141 (the target paths were
+        // {s.*, o.B, r1.*.F.B, r2.*.B}). `r2` now holds `o.F` (D4 narrows the exact `o`), which the store compares whole.
+        yield return ["w2d-direct-ref-field-hop", Prog(OPlain,
+            "ref readonly int q = ref z;",
+            "ref O r1 = ref o;",
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((q = ref o.F.B[0]) + 1);",
+            "WriteLine(q);",
+            MkFn, HType, OType)];
+        yield return ["w2md-direct-ref-field-hop-mut", Prog(OPlain,
+            "ref int rm = ref z;",
+            "ref O r1 = ref o;",
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((rm = ref o.F.B[0]) + 1);",
+            "rm = 99;",
+            "WriteLine(o.F.B[0]);",
+            MkFn, HType, OType)];
     }
 
     // w3: GetF returns a field of o. Its result loan must keep the whole o as a prefix, not narrow to o.B.
