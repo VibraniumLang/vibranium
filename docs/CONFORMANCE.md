@@ -2326,10 +2326,10 @@ All the questions raised here have been decided. The catalog, the matrix (§5.2)
      reports it when it lowers the call, and it lowers unreachable statements too.
    * C4 (item 9): the Analyzer and Stage-0 check every pattern in the file. Self reports it when it lowers the pattern.
 
-   The tool's tagger drops the C1 and C2 tags of generated code that cannot run, so the tool checks no cut expectation
-   there (probes `c2u_*`, §6.8; constant selectors: probes `k*`, §6.10; both sets test C2 only). For C2 the frontends
-   accept such code. For C1 they still reject it, and only differences between the frontends are reported. The tagger
-   keeps the C5–C9 tags in such code, and the C10–C21 scan reads it too.
+   The tool's tagger drops the C1 and C2 tags of generated code that cannot run (probes `c2u_*`, §6.8; constant
+   selectors: probes `k*`, §6.10; both sets test C2 only). For C2 the tool then expects no rejection there, since the
+   frontends accept such code. A C1 shape is also a C18 shape, which the C10–C21 scan tags wherever it is, so the tool
+   still expects VIB000 for it. The tagger also keeps the C5–C9 tags in such code.
    The vib-reject tags of the activation and soundness profiles follow the flow rule.
 11. **Flow checks follow Roslyn reachability (N13, decided: option A).** Borrow, move and definite-assignment checks do
    not run in code that Roslyn proves unreachable: a `when false` section and the body of `if (false)` (both cut C19

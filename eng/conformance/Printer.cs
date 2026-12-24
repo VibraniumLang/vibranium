@@ -291,8 +291,9 @@ internal static class Tagger
 
     // Only C2 is a flow rule, but the C1 and C2 tags are both dropped for code that Roslyn proves unreachable (after
     // return/break/continue, a `when false` section, a section of a switch on a constant that none of its labels can
-    // match, the body of `if (false)`) or that follows an unconditional Panic (runtime-unreachable, as for VIB007): the
-    // tool has no expectation there. The same holds for vib-reject expectations. The declaration cuts C5–C9 are kept.
+    // match, the body of `if (false)`) or that follows an unconditional Panic (runtime-unreachable, as for VIB007).
+    // vib-reject tags are dropped there too. A C1 shape is still expected to be rejected, through the C18 tag that
+    // CutScan adds. The declaration cuts C5–C9 are kept.
     private static void Walk(Node n, List<Node> stack, SortedSet<string> tags, bool dead = false)
     {
         foreach (var t in n.Tags(new NodeCtx(stack)))
