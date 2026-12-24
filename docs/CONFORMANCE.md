@@ -189,7 +189,7 @@ Every generated program goes through four oracles:
 * Coarse signature: `kind | frontends | ids | normalized first message` (paths, quoted names and numbers are normalized; native link failures are keyed by the undefined symbol).
 * **AST delta reduction** (`Reducer.cs`) greedily deletes list children, drops optional children and simplifies nodes, but only keeps a step when the signature is preserved **and** the C# validity class does not get worse. A valid program must stay warning-free, a warning-only program may only lose warning IDs, and an invalid one must stay invalid. Each signature is minimized at most `--max-min` (default 6) times. A program whose tag set contains an already minimized tag set is skipped. From release-7.1 a `run-timeout` bucket, and every execution bucket of a program with a hanging leg, keeps its original program (`min.cs` is `original.cs`, 0 reduction tests): each reduction test would wait out the 20 s budget of the hanging leg.
 * Bucket key = signature + minimized tag set. Each bucket directory holds `min.cs`, `min.oracles.txt` (the exact outputs of every oracle), `original.cs`, `original.oracles.txt` and `info.json` (seed, index, plan, mutations, reduction statistics).
-* **Categories.** Classification uses only `eng/conformance/known-roots.json`: predicates over kind, frontends, IDs, message and minimized tags. A root may have several predicates, and the first matching predicate wins. A root's `status` gives the category: `new` (vetted by probes, not yet triaged) gives `new:<root>`; `open` (triaged, assigned, not fixed) gives `known:<root>`; `fixed` (kept as a regression detector) gives `regression:<root>`; and `cut` (an approved cut that the tree does not implement yet) gives `known-cut:<root>`. A bucket that no predicate explains is `new`. Lifecycle: `new` → `open` → `fixed`. Every root in the file is now `fixed`, so a bucket is either `new` or a `regression:<root>`, and both fail the CI gate. Programs with a C10–C21 cut get `cut.*` tags from `CutScan.cs` (the same Roslyn scan as the `cut-anchor` check), so the classifier and the expectation oracles treat them like the generator's own cut tags, and the root `R12-CUTS` (first in the file) attributes their `banned-accepted`, `banned-wrong-id` and `cut-anchor` buckets. The other roots are described with the run that found them: O1–O11, A1–A3 and CUT2 in §6.2, N1–N14 in §6.7, O11-1 to O11-13 in §6.11, R12-F3 in §6.14 and §7 item 17, N16 in §6.17 and §7 item 18, N17 and N18 in §6.19 and §7 item 19, N19 and N20 in §6.20 and §7 item 20. N15 has no predicate: it was decided as a SPEC change (§7.14). `report` re-attributes the buckets of a finished run with the current `known-roots.json`, and shows the category recorded during the run next to it when the two differ. A predicate added after vetting therefore applies to earlier runs too.
+* **Categories.** Classification uses only `eng/conformance/known-roots.json`: predicates over kind, frontends, IDs, message and minimized tags. A root may have several predicates, and the first matching predicate wins, so narrower predicates go before broader ones in the file. A root's `status` gives the category: `new` (vetted by probes, not yet triaged) gives `new:<root>`; `open` (triaged, assigned, not fixed) gives `known:<root>`; `fixed` (kept as a regression detector) gives `regression:<root>`; and `cut` (an approved cut that the tree does not implement yet) gives `known-cut:<root>`. A bucket that no predicate explains is `new`. Lifecycle: `new` → `open` → `fixed`. Every root in the file is now `fixed`, so a bucket is either `new` or a `regression:<root>`, and both fail the CI gate. Programs with a C10–C21 cut get `cut.*` tags from `CutScan.cs` (the same Roslyn scan as the `cut-anchor` check), so the classifier and the expectation oracles treat them like the generator's own cut tags, and the root `R12-CUTS` (first in the file) attributes their `banned-accepted`, `banned-wrong-id` and `cut-anchor` buckets. The other roots are described with the run that found them: O1–O11, A1–A3 and CUT2 in §6.2, N1–N14 in §6.7, O11-1 to O11-13 in §6.11, R12-F3 in §6.14 and §7 item 17, N16 in §6.17 and §7 item 18, N17 and N18 in §6.19 and §7 item 19, N19 and N20 in §6.20 and §7 item 20. N15 has no predicate: it was decided as a SPEC change (§7.14). `report` re-attributes the buckets of a finished run with the current `known-roots.json`, and shows the category recorded during the run next to it when the two differ. A predicate added after vetting therefore applies to earlier runs too.
 
 ## 4. How to run
 
@@ -220,7 +220,7 @@ the modes and their main options.
 
 Output layout: `summary.json` holds the options (including the profile), throughput, validity counts, the non-terminating programs skipped (index, plan, reason), warning-only counts by ID, signature hit counts, buckets, the first hit of each known root, tag coverage, catalog tags not yet covered (rows of the extended profile are skipped in a default-profile run), the anchor-pair matrix with the schedule size, and, for `vib-invalid` and `vib-reject` tags, how many programs carried each one and how many of those every frontend accepted. Catalog rows of another profile are not listed as uncovered. `curve.csv` has the columns `seconds,programs,signatures,buckets,new,unattributed`, with one row per new signature and per new bucket (`new` counts categories starting with `new`, `unattributed` counts buckets that no predicate explains). `report` renders it per 5 minutes; this is the convergence metric. Each bucket is a `buckets/NNN-hash/` directory.
 
-**Reproducing a bucket:** `run-conformance.sh replay --seed <seed> --index <index> --exec` regenerates the original program and prints every oracle's output (add `--profile <profile>` from `info.json` for another profile than the default). `run-conformance.sh run buckets/NNN-*/min.cs --exec` re-runs the minimized program.
+**Reproducing a bucket:** `run-conformance.sh replay --seed <seed> --index <index> --exec` regenerates the original program and prints every oracle's output (add `--profile <profile>` from `info.json` for a profile other than the default). `run-conformance.sh run buckets/NNN-*/min.cs --exec` re-runs the minimized program.
 
 **Adding a vetted root:** write standalone probes (`run-conformance.sh run probe.cs --exec`, on the target tree and, if available, on an older one), then add a predicate to `known-roots.json`. A predicate gives `kinds`, a regular expression over `frontends`/`ids`/`msg`, and the minimized tags it needs (`tagsAll`, `tagsAny`). Use status `new` for a vetted root, `open` once it is triaged and assigned, and `fixed` once the fix has landed. Keep the predicate after the fix: it then reports `regression:<root>`, which fails the CI gate. The first matching predicate wins, so put narrow predicates first. `run-conformance.sh report --out DIR` re-renders an old run with the new predicates.
 
@@ -535,7 +535,7 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `cond.temp-arm-arg` | temporaries | a temporary `Vec` viewed in one arm of a conditional passed as an argument | §3.3 temporaries | accept; managed = Stage-0 native = self native | CondTemp (activation) |
 | `cond.temp-both-arms` | temporaries | temporaries viewed in both arms of a conditional argument | §3.3 temporaries | accept; managed = Stage-0 native = self native | CondTemp (activation) |
 | `arith.float-int-const` | arith | `unchecked((long)c)` / `(ulong)`, `(int)`, `(uint)` of an in-range float constant (replaces the `nint`/`nuint` forms cut by C17) | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
-| `arith.float-int-const-oob` | arith | the same conversions of an out-of-range float constant (saturating) | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
+| `arith.float-int-const-oob` | arith | the same conversions of an out-of-range float constant (the value that Roslyn folds, not saturated) | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `arith.float-int-const-special` | arith | the same conversions of an infinity or NaN constant | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `arith.float-int-runtime` | arith | the same conversions of a runtime `double`/`float` local | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `arith.int-bounds` | arith | `long.MinValue`/`MaxValue`, `ulong.MaxValue`, `int.MinValue`/`MaxValue`, `uint.MaxValue` | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
@@ -552,27 +552,27 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 
 | Tag | Area | Feature | SPEC | Expected | Generator |
 |---|---|---|---|---|---|
-| `local.underscore` | locals | a real local named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `local.underscore-read` | locals | reading a variable named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `param.underscore` | locals | a parameter named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `field.underscore` | locals | a field named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.guard-const` | switch | `when` guard that is a constant expression of literals (`when 0.0 >= 0.0`); C# folds it like `when true`/`when false` — retired: cut C19; guards are non-constant | user-approved v0.2 cut C19 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.guard-true` | switch | `when true` guard — retired: cut C19; guards are non-constant | user-approved v0.2 cut C19 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.guard-false` | switch | `when false` guard — retired: cut C19; guards are non-constant | user-approved v0.2 cut C19 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.section-local` | switch | declaration directly in a switch section (switch-block declaration space) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | user-approved v0.2 cut C18 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.cross-section-var` | switch | variable declared directly in one section (local or `out var`), assigned and read in a later section — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | user-approved v0.2 cut C18 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.cross-section-dup` | switch | the same name declared directly in two sections of one switch block (C# CS0128) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | user-approved v0.2 cut C18 | accept; managed = Stage-0 native = self native | none (retired) |
-| `pattern.relational` | patterns | relational pattern — retired: cut C20; case labels use constant, `or` and `not` patterns; relational tests move to `when` guards or `&&` conditions | user-approved v0.2 cut C20 | accept; managed = Stage-0 native = self native | none (retired) |
-| `pattern.and` | patterns | `and` pattern combinator — retired: cut C20; case labels use constant, `or` and `not` patterns | user-approved v0.2 cut C20 | accept; managed = Stage-0 native = self native | none (retired) |
-| `param.ref-readonly` | params | `ref readonly` parameter (CS9193 promoted) — retired: cut C10; `in` parameters instead | user-approved v0.2 cut C10 | accept; managed = Stage-0 native = self native | none (retired) |
-| `coll.conditional` | collections | conditional between collection expressions — retired: cut C16; a conditional chooses between collection locals instead | user-approved v0.2 cut C16 | accept; managed = Stage-0 native = self native | none (retired) |
-| `coll.conditional-unparenthesized` | collections | `c ? [a] : [b]` without parentheses — retired: cut C16; a conditional chooses between collection locals instead | user-approved v0.2 cut C16 | accept; managed = Stage-0 native = self native | none (retired) |
-| `ca.loan-ref-readonly` | call-activation | `ref readonly` parameter (`in` or `ref` argument) — retired: cut C10; `in` parameters, with an explicit `in` or an implicit by-reference argument (`ca.loan-in-implicit`) | user-approved v0.2 cut C10 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-const` | arith | `unchecked((nint)c)` / `(nuint)` of an in-range float constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-const-oob` | arith | `unchecked((nint)c)` / `(nuint)` of an out-of-range float constant (saturating) — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-const-special` | arith | `unchecked((nint)c)` / `(nuint)` of an infinity or NaN constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-runtime` | arith | the same conversions of a runtime `double`/`float` local — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.nint-bounds` | arith | `nint.MinValue`/`MaxValue`, `nuint.MinValue`/`MaxValue` — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
+| `local.underscore` | locals | a real local named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `local.underscore-read` | locals | reading a variable named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `param.underscore` | locals | a parameter named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `field.underscore` | locals | a field named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.guard-const` | switch | `when` guard that is a constant expression of literals (`when 0.0 >= 0.0`); C# folds it like `when true`/`when false` — retired: cut C19; guards are non-constant | §1 closed subset (cut C19) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.guard-true` | switch | `when true` guard — retired: cut C19; guards are non-constant | §1 closed subset (cut C19) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.guard-false` | switch | `when false` guard — retired: cut C19; guards are non-constant | §1 closed subset (cut C19) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.section-local` | switch | declaration directly in a switch section (switch-block declaration space) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | §1 closed subset (cut C18) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.cross-section-var` | switch | variable declared directly in one section (local or `out var`), assigned and read in a later section — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | §1 closed subset (cut C18) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.cross-section-dup` | switch | the same name declared directly in two sections of one switch block (C# CS0128) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | §1 closed subset (cut C18) | accept; managed = Stage-0 native = self native | none (retired) |
+| `pattern.relational` | patterns | relational pattern — retired: cut C20; case labels use constant, `or` and `not` patterns; relational tests move to `when` guards or `&&` conditions | §1 closed subset (cut C20) | accept; managed = Stage-0 native = self native | none (retired) |
+| `pattern.and` | patterns | `and` pattern combinator — retired: cut C20; case labels use constant, `or` and `not` patterns | §1 closed subset (cut C20) | accept; managed = Stage-0 native = self native | none (retired) |
+| `param.ref-readonly` | params | `ref readonly` parameter (CS9193 promoted) — retired: cut C10; `in` parameters instead | §1 closed subset (cut C10) | accept; managed = Stage-0 native = self native | none (retired) |
+| `coll.conditional` | collections | conditional between collection expressions — retired: cut C16; a conditional chooses between collection locals instead | §1 closed subset (cut C16) | accept; managed = Stage-0 native = self native | none (retired) |
+| `coll.conditional-unparenthesized` | collections | `c ? [a] : [b]` without parentheses — retired: cut C16; a conditional chooses between collection locals instead | §1 closed subset (cut C16) | accept; managed = Stage-0 native = self native | none (retired) |
+| `ca.loan-ref-readonly` | call-activation | `ref readonly` parameter (`in` or `ref` argument) — retired: cut C10; `in` parameters, with an explicit `in` or an implicit by-reference argument (`ca.loan-in-implicit`) | §1 closed subset (cut C10) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-const` | arith | `unchecked((nint)c)` / `(nuint)` of an in-range float constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-const-oob` | arith | `unchecked((nint)c)` / `(nuint)` of an out-of-range float constant (saturating) — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-const-special` | arith | `unchecked((nint)c)` / `(nuint)` of an infinity or NaN constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-runtime` | arith | the same conversions of a runtime `double`/`float` local — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.nint-bounds` | arith | `nint.MinValue`/`MaxValue`, `nuint.MinValue`/`MaxValue` — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
 
 #### near-miss
 
@@ -721,18 +721,18 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `cut.partial` | cut | partial types and members (single-part `partial` classes included; the Std Sys catalog is exempt); VIB000 at `partial` | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
 | `cut.nested-in-generic` | cut | a type nested in a generic type (`Outer<T>.Inner`); VIB000 at the nested type's identifier (non-generic nesting stays valid) | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
 | `cut.ctor-chaining` | cut | constructor chaining `: this(...)`; VIB000 at `this` (`: base(...)` is C21) | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
-| `cut.ref-readonly-param` | cut | C10: a `ref readonly` parameter (method, local function, constructor, operator, indexer); anchor `ref` (`in` parameters and `ref readonly` locals/returns stay) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.underscore-decl` | cut | C11: declaring any symbol named `_` (local, parameter, field, property, method, type, type parameter, label, foreach variable, namespace, using alias, query range variable, tuple element name); anchor `_` (discards stay: `_ = e`, `out _`, `out var _`, `_` patterns) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.optional-param` | cut | C12: a parameter with a default value or `[Optional]`/`[DefaultParameterValue]`; anchor the parameter's first token | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.named-arg-order` | cut | C13: a named argument whose position differs from its parameter's index; anchor the argument name (named arguments in position stay) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.this-assign` | cut | C14: assignment to `this` (simple, compound, deconstruction, prefix/postfix `++`/`--`) and `ref this`/`out this` as a writable ref; anchor `this` | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.conditional-ref` | cut | C15: a conditional ref expression `c ? ref a : ref b`; anchor `?` | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.nested-collection` | cut | C16: a collection expression as an element or spread operand of another collection expression, a `?:` branch or a switch-expression arm value; anchor the inner `[` | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.native-int` | cut | C17: `nint`/`nuint` (and `IntPtr`/`UIntPtr`) in any type position, cast, `sizeof`, generic argument or member access; anchor the type token | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.switch-section-decl` | cut | C18: a statement directly in a switch section that declares a switch-block-scoped local (local declaration, or an out/pattern/deconstruction variable in an expression statement or `if` condition); anchor the statement's first token (a local function reports both C1 and C18) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.constant-condition` | cut | C19: a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or a constant switch selector (literal `true` loop conditions and `for (;;)` stay); anchor the condition's first token | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.relational-and-pattern` | cut | C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard and positional patterns stay) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.base-ctor-call` | cut | C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays) | decided v0.2 cut C21 (2026-11-18) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.ref-readonly-param` | cut | C10: a `ref readonly` parameter (method, local function, constructor, operator, indexer); anchor `ref` (`in` parameters and `ref readonly` locals/returns stay) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.underscore-decl` | cut | C11: declaring any symbol named `_` (local, parameter, field, property, method, type, type parameter, label, foreach variable, namespace, using alias, query range variable, tuple element name); anchor `_` (discards stay: `_ = e`, `out _`, `out var _`, `_` patterns) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.optional-param` | cut | C12: a parameter with a default value or `[Optional]`/`[DefaultParameterValue]`; anchor the parameter's first token | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.named-arg-order` | cut | C13: a named argument whose position differs from its parameter's index; anchor the argument name (named arguments in position stay) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.this-assign` | cut | C14: assignment to `this` (simple, compound, deconstruction, prefix/postfix `++`/`--`) and `ref this`/`out this` as a writable ref; anchor `this` | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.conditional-ref` | cut | C15: a conditional ref expression `c ? ref a : ref b`; anchor `?` | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.nested-collection` | cut | C16: a collection expression as an element or spread operand of another collection expression, a `?:` branch or a switch-expression arm value; anchor the inner `[` | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.native-int` | cut | C17: `nint`/`nuint` (and `IntPtr`/`UIntPtr`) in any type position, cast, `sizeof`, generic argument or member access; anchor the type token | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.switch-section-decl` | cut | C18: a statement directly in a switch section that declares a switch-block-scoped local (local declaration, or an out/pattern/deconstruction variable in an expression statement or `if` condition); anchor the statement's first token (a local function reports both C1 and C18) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.constant-condition` | cut | C19: a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or a constant switch selector (literal `true` loop conditions and `for (;;)` stay); anchor the condition's first token | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.relational-and-pattern` | cut | C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard and positional patterns stay) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.base-ctor-call` | cut | C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
 
 ### 5.1 Pairwise interactions
 
@@ -796,8 +796,8 @@ cuts C5–C9 have their own table below.
 | `banned.default-nonzerosafe` | `default` of a non-zero-safe type (Vec<T>) | §2 zero-safety (1) | VIB008 | VIB008 / VIB008 / VIB008 | OK | VIB008 / VIB008 / VIB008 | OK | VIB008 / VIB008 / VIB008 | OK |
 | `banned.collection-return-span` (corpus r6) | `return [];` of an enum-typed `ReadOnlySpan<T>` on a reachable path | §3.7 storage contract | VIB007 | not run | — | VIB007 / VIB007 / VIB007 | OK | VIB007 / VIB007 / VIB007 | OK |
 | `banned.collection-return-span` (corpus r7) | `return [1, 2];` of a `ReadOnlySpan<int>` on a reachable path | §3.7 storage contract | VIB007 | not run | — | VIB007 / VIB007 / VIB007 | OK | VIB007 / VIB007 / VIB007 | OK |
-| `cut.localfunc-in-switch-section` | local function declared directly in a switch section | user-approved v0.2 cut | VIB000 | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
-| `cut.struct-piecewise-owned` | piecewise init of a not-yet-initialized struct with owned fields | user-approved v0.2 cut | VIB000 | accept / accept / VIB001 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
+| `cut.localfunc-in-switch-section` | local function declared directly in a switch section | §1 closed subset (cut C1) | VIB000 | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
+| `cut.struct-piecewise-owned` | piecewise init of a not-yet-initialized struct with owned fields | §1 closed subset (cut C2) | VIB000 | accept / accept / VIB001 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
 | `cut.generic-pattern` | `x is 0` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
 | `cut.generic-pattern` | `x is > 0 or <= 0` (T = long) on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000,VIB001 | violation | VIB000 / VIB000 / VIB000 | OK |
 | `cut.generic-pattern` | `x is int` (T = int and long) on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
@@ -806,12 +806,12 @@ cuts C5–C9 have their own table below.
 | `cut.generic-pattern` | switch arm `> 0 =>` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
 | `cut.generic-pattern` | switch arm `int i =>` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
 | `cut.generic-pattern` | `case 5:` on `T x` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `control.localfunc-in-braced-section-block` | valid control next to a cut | user-approved v0.2 cut | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.struct-plain-fieldwise` | valid control next to a cut | user-approved v0.2 cut | accept | accept / accept / VIB001 | violation | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.struct-owned-overwrite-after-full-init` | valid control next to a cut | user-approved v0.2 cut | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.generic-var-pattern` | `x is var v` on `T x`: valid control next to C4 | decided v0.2 cut C4 | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.generic-discard-arm` | switch arm `_ =>` on `T x`: valid control next to C4 | decided v0.2 cut C4 | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.generic-var-arm` | switch arm `var v =>` on `T x`: valid control next to C4 | decided v0.2 cut C4 | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.localfunc-in-braced-section-block` | valid control next to a cut | §1 closed subset (cut C1) | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.struct-plain-fieldwise` | valid control next to a cut | §1 closed subset (cut C2) | accept | accept / accept / VIB001 | violation | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.struct-owned-overwrite-after-full-init` | valid control next to a cut | §1 closed subset (cut C2) | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.generic-var-pattern` | `x is var v` on `T x`: valid control next to C4 | §1 closed subset (cut C4) | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.generic-discard-arm` | switch arm `_ =>` on `T x`: valid control next to C4 | §1 closed subset (cut C4) | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.generic-var-arm` | switch arm `var v =>` on `T x`: valid control next to C4 | §1 closed subset (cut C4) | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
 
 OK* means every frontend reports the documented ID, but secondary IDs differ. Under the decided rule (§7.1) those are not compared.
 
@@ -1136,7 +1136,7 @@ After the status change (N1–N10 `open`, the Round-10 roots and cuts `fixed`), 
   `for (int i = 0; i < 3; i += 0)`, or a nested anchor that writes the loop counter). The managed reference times out,
   so the run reported `managed-crash timeout` and compared partial outputs.
 
-Fixes made after the run, before delivery:
+Fixes made after the run:
 
 1. A managed timeout now marks the program as non-terminating. Its native legs are skipped, it is counted in
    `summary.json` (`nonTerminatingSkipped`), and it is not a disagreement. Replaying indexes 3001 and 6019 with the
@@ -1592,8 +1592,8 @@ non-terminating). All 205 ordered pairs of the extended schedule were covered, e
 N5 and N9 were not hit. **Tool artefacts, fixed in the tool after the run:**
 
 * *Cut shape in dead code* (bucket 054, `regression:CUT2`). The piecewise owned-struct init sat in a `case … when
-  false:` section. Every frontend accepts it, because they all apply the cut in their flow analysis, and so does a
-  cut shape after `return`, in `if (false)` or after an unconditional Panic (probes `c2u_*`). The same shape in
+  false:` section. Every frontend accepts it, because they all apply this cut (C2) in their flow analysis. They also
+  accept it after `return`, in `if (false)` or after an unconditional Panic (probes `c2u_*`). The same shape in
   reachable code is rejected with VIB000 everywhere (`c2u_reachable_section`). The tagger now emits no `cut.*` tag
   for code that Roslyn proves unreachable or that follows an unconditional Panic (§7.10).
 * *Unbounded recursion* (buckets 073/075 and 091/094: one program each, two signatures). A generated local function
@@ -1909,7 +1909,7 @@ All three shared deviations are caught through `sanitizer` buckets (heap-use-aft
 every frontend accepted), which is the evidence that the soundness oracle sees what the differential oracles cannot.
 The full measurement on candidate 6, with execution, is in §6.16.
 
-### 6.16 Seeded-bug recall on candidate 6 (release-7, Cycle A)
+### 6.16 Seeded-bug recall on candidate 6 (release-7)
 
 This is the recall measurement: the seeded-bug kit (§6.15) run on candidate 6 with the release-7 tool, the way
 it was designed.
@@ -2164,9 +2164,9 @@ out of bounds", exit 101). The generator had never produced such labels: `Switch
   {VIB001, VIB006} as soon as any variant arm has a `when` guard (even `case NoneType when ..`), a variant is tested
   twice or a label is `not`, and self accepted the guarded forms. The decision is that these forms, and `or`, are exactly
   {VIB006}, while `var u` over the whole union and a guarded discard arm stay valid. The decision is checked by 14
-  matrix rows (§5.2) and 59 probes (`probes/linear-switch/`). Both fixes are in
-  candidate 6 pre13, where every row and probe is as decided, and N20 is `fixed` from release-7.2 (§6.22). The
-  generator keeps to the allowed linear forms (one arm per variant, no guard).
+  matrix rows (§5.2) and 59 probes (`probes/linear-switch/`). The Roslyn-side fix (no extra VIB001) and the self fix (reject the
+  guarded and twice-tested forms) are in candidate 6 pre13, where every row and probe is as decided, and N20 is
+  `fixed` from release-7.2 (§6.22). The generator keeps to the allowed linear forms (one arm per variant, no guard).
 * **Seeded bug F4** (`F4-stage0-drop-nonunion-label`, frontend): Stage-0's lowering never takes a switch-statement label
   whose pattern is a `not` or an `or` over the union cases, as self did. The Analyzer shares the lowering, and Stage-0
   native then prints what self prints, so the bucket signature becomes `output-mismatch | stage0+self` (probes on the
@@ -2314,20 +2314,27 @@ All the questions raised here have been decided. The catalog, the matrix (§5.2)
    Vibranium v0.2." `x is var v` and `_` stay valid. Reason: Stage-0 miscompiled `x is > 0 or <= 0` for `T = long`
    (native true, managed false), and the compilers disagreed on `x is Box b`. Catalog row `cut.generic-pattern` (matrix
    probes only: the generator has no generic-method production); matrix rows in §5.2.
-10. **Cut rules apply where code can run** (follows from item 11). All three frontends implement the cuts in their flow
-   analysis, so a cut shape in code that Roslyn proves unreachable (for example after `return`/`break`) or after an
-   unconditional Panic is accepted by every frontend, as the VIB007 rule after a Panic is (§5 `coll.returned`). A `when
-   false` section, the body of `if (false)` and a section of a `switch` on a constant are unreachable in the same way,
-   but their conditions are cut C19 themselves. The tagger follows this: it does not emit `cut.*` tags for such code
-   (probes `c2u_*`, §6.8; constant selectors: probes `k*`, §6.10). The cuts C5–C21 (item 15) are the exception: they
-   are syntactic (one VIB000 per file at the first occurrence), so their tags are kept in unreachable code. The
-   vib-reject tags of the activation profile follow the flow rule.
+10. **Cut rules and code that cannot run** (follows from item 11). Of the cuts, only C2 (field-by-field initialization
+   of a struct with owned fields) is a flow rule. Every frontend checks it in its flow analysis, so every frontend
+   accepts that shape in code that Roslyn proves unreachable or after an unconditional Panic, as it does for VIB007
+   after a Panic (§5 `coll.returned`). Unreachable code is, for example, code after `return`/`break`, a `when false`
+   section, the body of `if (false)` and a section that a constant switch selector cannot reach; the conditions of the
+   last three are themselves cut C19. The other cuts are reported in such code too:
+   * C1 (a local function directly in a switch section) and C5–C21 (item 15) are read from the source, not from the
+     control flow.
+   * C3 (the `ref readonly` argument rule of SPEC §1, CS9192) is a C# diagnostic for the Analyzer and Stage-0. Self
+     reports it when it lowers the call, and it lowers unreachable statements too.
+   * C4 (item 9): the Analyzer and Stage-0 check every pattern in the file. Self reports it when it lowers the pattern.
+
+   The tool's tagger drops the C1 and C2 tags of generated code that cannot run, so it expects no rejection there
+   (probes `c2u_*`, §6.8; constant selectors: probes `k*`, §6.10; both sets test C2 only), and keeps the tags of C5–C21.
+   The vib-reject tags of the activation and soundness profiles follow the flow rule.
 11. **Flow checks follow Roslyn reachability (N13, decided: option A).** Borrow, move and definite-assignment checks do
    not run in code that Roslyn proves unreachable: a `when false` section and the body of `if (false)` (both cut C19
    now), code after `return`/`break`/`continue`, and a `default:` section after value cases that already cover the
    input (CS0162). As decided earlier for VIB007, they also do not run in code after an unconditional Panic. A use
-   after move or an overlapping exclusive borrow there is accepted. SPEC §3.7 states the rule. Stage-0 and the Analyzer
-   still checking an unreachable `default:` section was N13 (§6.7, fixed). Catalog row `flow.unreachable-section`;
+   after move or an overlapping exclusive borrow there is accepted. SPEC §3.7 states the rule. N13 was that Stage-0 and
+   the Analyzer still checked an unreachable `default:` section (§6.7; fixed). Catalog row `flow.unreachable-section`;
    matrix rows `decided.unreachable-default-use-after-move`, `…-bool-default-…`, `…-default-overlap` (accept) and the
    control `decided.reachable-default-use-after-move` (VIB001).
 12. **Call activation (Round-11 model, decided).** Within one call, receiver call or assignment, an earlier argument,
@@ -2347,6 +2354,8 @@ All the questions raised here have been decided. The catalog, the matrix (§5.2)
     span returned from a call on a `Span<T>` is a reborrow of that span (`view.reborrow-parent-after` is valid, O11-5).
     A conditional whose arm views a call temporary may be passed as an argument but not stored in a local (VIB007). The
     audit's rules for `nint`/`nuint` conversions and bounds (O11-4, O11-7) no longer apply: C17 cuts those types.
+    The `FloatNint` anchor converts to `long`/`ulong`/`int`/`uint` instead. There a constant keeps the value that Roslyn
+    folds (0 when it is out of range, infinite or NaN), and only a run-time value saturates (SPEC §5.3).
 14. **No instance call on `this` in a constructor (N15, decided: SPEC aligned to the implementations).** In v0.2 a
     constructor may not call an instance method on `this`, read an instance property through `this` or let `this`
     escape, whatever is assigned: VIB008 (SPEC §2, initialization rule 2). SPEC used to say this only
@@ -2454,7 +2463,7 @@ All the questions raised here have been decided. The catalog, the matrix (§5.2)
 
 ## 8. Honest limits
 
-* **Scope of the grammar.** The generator covers the catalog in §5 and nothing else. The default profile does not generate Std APIs, `[Mut]` receivers beyond the class-instance anchor, `OptionRef`/`OptionMut`, `Span` slicing and ranges or `foreach` over UTF-8 views. The extended profile adds those, as statement templates with their own tags, but only in the shapes listed in §2. The activation profile adds `[LifetimeOf]` and appending to a file, also only in the shapes of §2. Other file access, processes, sockets, `Interner`, generic code (C4 is covered only by the matrix), user `ref struct`s and multi-file programs are generated by no profile, and the cuts decided after C21 (for example C22, list patterns; see [RULES.md](RULES.md)) have no row in §5. Clean results say nothing about them.
+* **Scope of the grammar.** The generator covers the catalog in §5 and nothing else. The default profile does not generate Std APIs, `[Mut]` receivers beyond the class-instance anchor, `OptionRef`/`OptionMut`, `Span` slicing and ranges or `foreach` over UTF-8 views. The extended profile adds those, as statement templates with their own tags, but only in the shapes listed in §2. The activation profile adds `[LifetimeOf]` and appending to a file, also only in the shapes of §2. Other file access, processes, sockets, `Interner`, accepted user generic declarations (the one generated generic class is the C8 rejection shape; C4 is covered only by the matrix), user `ref struct`s and multi-file programs are generated by no profile, and the cuts decided after C21 (for example C22, list patterns; see [RULES.md](RULES.md)) have no row in §5. Clean results say nothing about them.
 * **Known differences elsewhere.** `known-roots.json` covers only this tool's programs and probes. Other known Stage-0/self differences are pinned in the test suite, for example in `Round12SelfRbWrapTests`, `Round12SelfOutLeakTests` and `Round12SelfRefCycleTests`.
 * **Program size.** Programs have at most 30 printed lines (45 in the extended profile, 60 in the activation and soundness profiles; deterministic re-draws), so deep nesting and long-range interactions are only sampled through the optional third anchor.
 * **Extended templates are coarser than the AST anchors.** The extended anchors print whole statements as raw lines. The reducer can delete those lines but cannot simplify inside them, so extended buckets are less minimal. Their tags come from the template rather than from the parse.

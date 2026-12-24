@@ -330,7 +330,7 @@ last third found two new families.
   the shape that holds a `Vec<int>`, LSan reports no leak.
 * **Earlier families.** None of the S1–S6 or O1–O5 families reappeared.
 
-These shapes await a separate fix in the self front end (self-fix-x); the oracle does not fix them. Their repros wait
+These shapes await a separate fix in the self front end; the oracle does not fix them. Their repros wait
 in `eng/mutation/corpus/pending/`. That directory is not gated, and its files move into the corpus when the fix lands.
 
 **Stage-0 and Analyzer crash (found by hand, not by the campaign).** On a non-int enum constant that does not fit in

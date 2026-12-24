@@ -8,7 +8,7 @@ namespace Vibranium.Conformance;
 /// Activation-profile anchors (<c>--profile activation</c>), from the Round-11 audit and the call-activation model:
 /// a borrow and a move of related places in one call or assignment (loan kinds × move forms × place relations × call
 /// forms), views returned through parameters under <c>[return: LifetimeOf]</c> and elision, conditional temporaries in
-/// argument position, constant float → <c>nint</c>/<c>nuint</c> conversions, Std append to a pipe, the declaration cuts
+/// argument position, float → integer conversions, Std append to a pipe, the declaration cuts
 /// C5–C9, and the generated-code marker. The scheduler pairs them only within the activation profile, so default and
 /// extended (seed, index) programs are unchanged.
 /// Every borrow-plus-move scenario lives in its own helper function and starts at the top of its body, so the conflict is

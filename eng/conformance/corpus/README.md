@@ -102,7 +102,7 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
     `var w` (`us11`, `us13`, `us14`, `us41`) and whole-union arms of switch expressions (`us16`, `us18`, `us23`,
     `us34`, `us37`) that Stage-0 accepts. Agreeing controls: `us12`, `us17`, `us25`, `us35`, `us38`, `us39`,
     `us50` and the linear `us43`, `us45`, `us47`, `us48`, `us49` (one arm per case, no guard); `us40` (a case type
-    with a designation on an owner place) is VIB005 everywhere. N20 (open): a linear payload matched from a call by
+    with a designation on an owner place) is VIB005 everywhere. N20 (not yet fixed on pre8): a linear payload matched from a call by
     a switch with any `when` guard, a case tested twice or a `not` label (`us06`, `us07`, `us10`, `us22`, `us26`,
     `us27`, `us28`, `us44`, `us46`, `us51`) is {VIB001, VIB006} in the Analyzer and Stage-0 and accepted by self;
     `us19` is {VIB001, VIB006} everywhere. The `*.pre9.txt` outputs are from candidate 6 pre9 (first N19 fix in): every
@@ -189,8 +189,8 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
   bucket is attributed: default 8 `new:N19`; activation 10 `new:N17`, 1 `new:N18` and 7 `new:N19`; soundness 11
   `new:N19` (output mismatches, two self loops kept unminimized as `run-timeout`, one ASan report). The release-7.1
   streams differ from release-7's in every profile (`UnionSwitch`). Their `report.md` was rendered with the statuses
-  of that run; re-rendered with the final `known-roots.json`, the N17 and N18 buckets show as `regression:` and the
-  N19 buckets as `known:N19`.
+  of that run; re-rendered with the final `known-roots.json`, the N17, N18 and N19 buckets show as
+  `regression:`.
 * `c6p9-ci-default-seed1/`, `c6p9-ci-activation-seed1/` and `c6p9-ci-soundness-seed1/` are the same gates on
   candidate 6 pre9 (with those fixes; CONFORMANCE.md §6.21): default 1 and
   activation 2 `known:N19` buckets, all the residual (self VIB001 on a later use of the place after
@@ -214,4 +214,4 @@ the default, extended and soundness streams are unchanged.
 
 To re-run a bucket: `eng/conformance/run-conformance.sh run eng/conformance/corpus/<run>/buckets/<id>/min.cs --exec`
 (for activation buckets add `--tags` with the `minTags` of `info.json`, so the expectation oracle runs).
-To regenerate the original program: `eng/conformance/run-conformance.sh replay --seed <seed> --index <index> --exec`, with the seed and index from `info.json` (add `--profile <profile>` from `info.json` for extended and activation runs).
+To regenerate the original program: `eng/conformance/run-conformance.sh replay --seed <seed> --index <index> --exec`, with the seed and index from `info.json` (add `--profile <profile>` from `info.json` for runs of a profile other than the default).

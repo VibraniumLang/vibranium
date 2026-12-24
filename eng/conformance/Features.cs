@@ -31,10 +31,10 @@ internal static class Features
     private static Feature A(string tag, string area, string desc, string spec, string anchor) => new(tag, "supported", area, desc, spec, [], anchor + " (activation)");
     private static Feature R(string tag, string area, string desc, string spec, string expect, string anchor) => new(tag, "vib-reject", area, desc, spec, [expect], anchor + " (activation)");
     /// <summary>A shape the generator produced before the C10–C20 cuts; kept so old corpus tags stay catalogued.</summary>
-    private static Feature Retired(string tag, string area, string desc, string cut, string note) => new(tag, "retired", area, desc + " — retired: cut " + cut + "; " + note, "user-approved v0.2 cut " + cut, [], "none (retired)");
+    private static Feature Retired(string tag, string area, string desc, string cut, string note) => new(tag, "retired", area, desc + " — retired: cut " + cut + "; " + note, "§1 closed subset (cut " + cut + ")", [], "none (retired)");
     /// <summary>Soundness-profile scenario coordinate: no expectation (any accepted program must run sanitizer-clean).</summary>
     private static Feature SN(string tag, string desc) => new(tag, "scenario", "soundness", desc, "§3 ownership and borrows (expectation-free)", [], "Snd* (soundness)");
-    private static Feature R12(string tag, string desc) => new(tag, "cut", "cut", desc, "user-approved v0.2 cut (2026-11-17)", ["VIB000"], MatrixOnly + "; tagged by the C10–C21 scan");
+    private static Feature R12(string tag, string desc) => new(tag, "cut", "cut", desc, "§1 closed subset", ["VIB000"], MatrixOnly + "; tagged by the C10–C21 scan");
     private static Feature CA(string tag, string desc, string anchor) => new(tag, "cut", "cut", desc, "§1 closed subset", ["VIB000"], anchor + " (activation)");
 
     /// <summary>Anchor text of rows that only the matrix probes cover (the generator has no production for them).</summary>
@@ -422,7 +422,7 @@ internal static class Features
         Retired("arith.float-nint-runtime", "arith", "the same conversions of a runtime `double`/`float` local", "C17", "the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`)"),
         Retired("arith.nint-bounds", "arith", "`nint.MinValue`/`MaxValue`, `nuint.MinValue`/`MaxValue`", "C17", "the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`)"),
         A("arith.float-int-const", "arith", "`unchecked((long)c)` / `(ulong)`, `(int)`, `(uint)` of an in-range float constant (replaces the `nint`/`nuint` forms cut by C17)", "§5 numeric lowering", "FloatNint"),
-        A("arith.float-int-const-oob", "arith", "the same conversions of an out-of-range float constant (saturating)", "§5 numeric lowering", "FloatNint"),
+        A("arith.float-int-const-oob", "arith", "the same conversions of an out-of-range float constant (the value that Roslyn folds, not saturated)", "§5 numeric lowering", "FloatNint"),
         A("arith.float-int-const-special", "arith", "the same conversions of an infinity or NaN constant", "§5 numeric lowering", "FloatNint"),
         A("arith.float-int-runtime", "arith", "the same conversions of a runtime `double`/`float` local", "§5 numeric lowering", "FloatNint"),
         A("arith.int-bounds", "arith", "`long.MinValue`/`MaxValue`, `ulong.MaxValue`, `int.MinValue`/`MaxValue`, `uint.MaxValue`", "§5 numeric lowering", "FloatNint"),
@@ -529,7 +529,7 @@ internal static class Features
         R12("cut.switch-section-decl", "C18: a statement directly in a switch section that declares a switch-block-scoped local (local declaration, or an out/pattern/deconstruction variable in an expression statement or `if` condition); anchor the statement's first token (a local function reports both C1 and C18)"),
         R12("cut.constant-condition", "C19: a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or a constant switch selector (literal `true` loop conditions and `for (;;)` stay); anchor the condition's first token"),
         R12("cut.relational-and-pattern", "C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard and positional patterns stay)"),
-        new("cut.base-ctor-call", "cut", "cut", "C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays)", "decided v0.2 cut C21 (2026-11-18)", ["VIB000"], MatrixOnly + "; tagged by the C10–C21 scan"),
+        new("cut.base-ctor-call", "cut", "cut", "C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays)", "§1 closed subset", ["VIB000"], MatrixOnly + "; tagged by the C10–C21 scan"),
     ];
 
     /// <summary>Banned and cut rows only: a program with one of these tags must be rejected with a documented ID.</summary>
