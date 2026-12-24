@@ -1157,7 +1157,7 @@ public static class FuncLowerer
                 int placeCount = instruction.D >>> 20;
                 int placeStart = instruction.D & 0xFFFFF;
                 for (int p = 0; p < placeCount; p++)
-                    MarkCallActivationPlace(mir.ExtraLists[placeStart + p], i, -1, ref fctx, in mir);
+                    MarkCallActivationPlace(mir.PlaceLists[placeStart + p], i, -1, ref fctx, in mir);
             }
         }
 
@@ -1189,7 +1189,7 @@ public static class FuncLowerer
                 int placeCount = instruction.D >>> 20;
                 int placeStart = instruction.D & 0xFFFFF;
                 for (int p = 0; p < placeCount; p++)
-                    MarkCallActivationPlace(mir.ExtraLists[placeStart + p], activation, i, ref fctx, in mir);
+                    MarkCallActivationPlace(mir.PlaceLists[placeStart + p], activation, i, ref fctx, in mir);
             }
         }
     }
@@ -1216,7 +1216,7 @@ public static class FuncLowerer
                 if (intr == MirIntrinsic.VecIndexRef && (inst.D >>> 20) > 0)
                 {
                     temp = inst.RefDestLocalId;
-                    reserved = mir.ExtraLists[inst.D & 0xFFFFF];
+                    reserved = mir.PlaceLists[inst.D & 0xFFFFF];
                     element = true;
                 }
                 else if (intr == MirIntrinsic.SpanIndexRef && inst.C > 0)
@@ -3087,92 +3087,6 @@ public static class FuncLowerer
         return unchecked((int)(sign | (biased << 23) | frac));
     }
 
-    private static bool TryParseDecFloat(ReadOnlySpan<byte> s, out double result)
-    {
-        result = 0.0;
-        if (s.Length == 0) return false;
-        int i = 0;
-        bool neg = false;
-        if (s[i] == (byte)'-' || s[i] == (byte)'+')
-        {
-            neg = s[i] == (byte)'-';
-            i += 1;
-        }
-        ulong mant = 0;
-        int sigDigits = 0;
-        int decExp = 0;
-        bool seenDot = false;
-        bool anyDigit = false;
-        while (i < s.Length)
-        {
-            byte b = s[i];
-            if (b == (byte)'_') { i += 1; continue; }
-            if (b == (byte)'.')
-            {
-                if (seenDot) return false;
-                seenDot = true;
-                i += 1;
-                continue;
-            }
-            if (b == (byte)'e' || b == (byte)'E') break;
-            if (b < (byte)'0' || b > (byte)'9') return false;
-            anyDigit = true;
-            int d = b - (byte)'0';
-            if (mant == 0 && d == 0)
-            {
-                if (seenDot) decExp -= 1;
-            }
-            else if (sigDigits < 19)
-            {
-                mant = mant * 10UL + (ulong)d;
-                sigDigits += 1;
-                if (seenDot) decExp -= 1;
-            }
-            else
-            {
-                if (!seenDot) decExp += 1;
-            }
-            i += 1;
-        }
-        if (!anyDigit) return false;
-        if (i < s.Length && (s[i] == (byte)'e' || s[i] == (byte)'E'))
-        {
-            i += 1;
-            bool expNeg = false;
-            if (i < s.Length && (s[i] == (byte)'+' || s[i] == (byte)'-'))
-            {
-                expNeg = s[i] == (byte)'-';
-                i += 1;
-            }
-            int eVal = 0;
-            bool anyExp = false;
-            while (i < s.Length)
-            {
-                byte b = s[i];
-                if (b == (byte)'_') { i += 1; continue; }
-                if (b < (byte)'0' || b > (byte)'9') return false;
-                anyExp = true;
-                if (eVal < 10000) eVal = eVal * 10 + (b - (byte)'0');
-                i += 1;
-            }
-            if (!anyExp) return false;
-            decExp += expNeg ? -eVal : eVal;
-        }
-        if (mant == 0)
-        {
-            double z = 0.0;
-            result = neg ? -z : z;
-            return true;
-        }
-        double v = (double)mant;
-        while (decExp >= 10) { v *= 10000000000.0; decExp -= 10; }
-        while (decExp > 0) { v *= 10.0; decExp -= 1; }
-        while (decExp <= -10) { v /= 10000000000.0; decExp += 10; }
-        while (decExp < 0) { v /= 10.0; decExp += 1; }
-        result = neg ? -v : v;
-        return true;
-    }
-
     private static bool TryTruncateFloatConstToIntTarget(double d, int effDstTid, out long truncated)
     {
         truncated = 0;
@@ -4347,10 +4261,8 @@ public static class FuncLowerer
             int vecPlace = LowerPlaceOrTemp(collExpr, collType, !ro, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             spanLocal = fctx.NewLexicalLoan(spanType, tokIdx);
             int spanDest = mir.AddPlaceLocal(spanLocal, spanType);
-            var plOne = new Vec<int>(1);
-            plOne.Push(vecPlace);
             MirIntrinsic intr = ro ? MirIntrinsic.VecAsReadOnlySpan : MirIntrinsic.VecAsSpan;
-            fctx.Emit(new MirInst(MirOp.Intrinsic, spanDest, -1, 0, spanType, (int)intr, 0, 0, mir.PushIdList(plOne.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, spanDest, -1, 0, spanType, (int)intr, 0, 0, mir.PushPlace(vecPlace), tokIdx));
         }
         else if (cti.Kind == TypeKinds.Span || cti.Kind == TypeKinds.ReadOnlySpan)
         {
@@ -4630,9 +4542,7 @@ public static class FuncLowerer
         // Hidden `__src : ReadOnlySpan<byte>` holds ONLY the source owner's shared loan across the whole loop (including back-edges)
         int srcLocal = fctx.NewTemp(roSpanU8, tokIdx, ref mir);
         int srcPlace = mir.AddPlaceLocal(srcLocal, roSpanU8);
-        var plOne = new Vec<int>(1);
-        plOne.Push(viewPl);
-        fctx.Emit(new MirInst(MirOp.Intrinsic, srcPlace, -1, 0, roSpanU8, (int)MirIntrinsic.Utf8ViewBytes, 0, 0, mir.PushIdList(plOne.AsReadOnlySpan()) | (1 << 20), tokIdx));
+        fctx.Emit(new MirInst(MirOp.Intrinsic, srcPlace, -1, 0, roSpanU8, (int)MirIntrinsic.Utf8ViewBytes, 0, 0, mir.PushPlace(viewPl), tokIdx));
 
         int posLocal = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
         int posPlace = mir.AddPlaceLocal(posLocal, TypeIds.I32);
@@ -9384,7 +9294,7 @@ public static class FuncLowerer
                 {
                     int bId = bctx.UsingBoundId[uIdx];
                     int bTid = bctx.UsingBoundTypeId[uIdx];
-                    long key = -1000000L + ((long)bId << 16) + bTid;
+                    long key = DeclBinder.StaticUsingKey(bId, bTid);
                     bool dup = false;
                     for (int s = 0; s < seenKeys.Count; s++)
                     {
@@ -10129,9 +10039,7 @@ public static class FuncLowerer
         int lenPl = mir.AddPlaceLocal(lenTmp, TypeIds.I32);
         if (isVecPlace)
         {
-            var pls = new Vec<int>(1);
-            pls.Push(collPlaceOrOp);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, lenPl, -1, 0, TypeIds.I32, (int)MirIntrinsic.VecCount, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, lenPl, -1, 0, TypeIds.I32, (int)MirIntrinsic.VecCount, 0, 0, mir.PushPlace(collPlaceOrOp), tokIdx));
         }
         else
         {
@@ -10457,10 +10365,8 @@ public static class FuncLowerer
                     int refTmp = fctx.NewTempRef(elemT, isMut, tokIdx);
                     var valOps = new Vec<int>(1);
                     valOps.Push(idxOp);
-                    var plOps = new Vec<int>(1);
-                    plOps.Push(vecPl);
                     int iFlags = (isMut ? 1 : 0) | (isTwoPhase ? 2 : 0);
-                    fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, iFlags, elemT, (int)MirIntrinsic.VecIndexRef, mir.PushIdList(valOps.AsReadOnlySpan()), 1, mir.PushIdList(plOps.AsReadOnlySpan()) | (1 << 20), tokIdx));
+                    fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, iFlags, elemT, (int)MirIntrinsic.VecIndexRef, mir.PushIdList(valOps.AsReadOnlySpan()), 1, mir.PushPlace(vecPl), tokIdx));
                     var deref = new Vec<MirProj>(1);
                     deref.Push(new MirProj(MirProjKinds.Deref, 0, elemT, -1, 0));
                     return mir.AddPlace(refTmp, deref.AsReadOnlySpan(), elemT);
@@ -10994,9 +10900,7 @@ public static class FuncLowerer
         int optPl = LowerPlaceOrTemp(recvExprId, recvT, isMut: true, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
         targetTypeId = elem;
         int refTmp = fctx.NewTempRef(targetTypeId, isMut: true, tokIdx);
-        var plOne = new Vec<int>(1);
-        plOne.Push(optPl);
-        fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1 | (isTwoPhase ? 2 : 0), targetTypeId, (int)MirIntrinsic.OptionUnwrapMut, 0, 0, mir.PushIdList(plOne.AsReadOnlySpan()) | (1 << 20), tokIdx));
+        fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1 | (isTwoPhase ? 2 : 0), targetTypeId, (int)MirIntrinsic.OptionUnwrapMut, 0, 0, mir.PushPlace(optPl), tokIdx));
         return refTmp;
     }
 
@@ -11873,9 +11777,7 @@ public static class FuncLowerer
             var ops = new Vec<int>(2);
             ops.Push(startOp);
             ops.Push(lenOp);
-            var pls = new Vec<int>(1);
-            pls.Push(collPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 2, outSpanType, (int)MirIntrinsic.VecSliceMut, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 2, outSpanType, (int)MirIntrinsic.VecSliceMut, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushPlace(collPl), tokIdx));
         }
         else
         {
@@ -12313,9 +12215,7 @@ public static class FuncLowerer
                 if (rti.Kind == TypeKinds.Option)
                 {
                     int oPl = LowerPlaceOrTemp(n.A, recvType, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-                    var pls = new Vec<int>(1);
-                    pls.Push(oPl);
-                    fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Bool, (int)MirIntrinsic.OptionIsSome, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+                    fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Bool, (int)MirIntrinsic.OptionIsSome, 0, 0, mir.PushPlace(oPl), tokIdx));
                 }
                 else
                 {
@@ -12340,11 +12240,9 @@ public static class FuncLowerer
         if (rti.Kind == TypeKinds.Result && Bytes.Eq(names.Text(n.B), "IsOk"u8))
         {
             int rPl = LowerPlaceOrTemp(n.A, recvType, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(rPl);
             int dstTmp = fctx.NewTemp(TypeIds.Bool, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, TypeIds.Bool);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Bool, (int)MirIntrinsic.ResultIsOk, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Bool, (int)MirIntrinsic.ResultIsOk, 0, 0, mir.PushPlace(rPl), tokIdx));
             return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, TypeIds.Bool, tokIdx));
         }
 
@@ -12352,12 +12250,10 @@ public static class FuncLowerer
         if (rti.Kind == TypeKinds.Vec && (Bytes.Eq(names.Text(n.B), "Count"u8) || Bytes.Eq(names.Text(n.B), "Capacity"u8)))
         {
             int vPl = LowerPlaceOrTemp(n.A, recvType, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
             int dstTmp = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, TypeIds.I32);
             MirIntrinsic intr = Bytes.Eq(names.Text(n.B), "Count"u8) ? MirIntrinsic.VecCount : MirIntrinsic.VecCapacity;
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.I32, (int)intr, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.I32, (int)intr, 0, 0, mir.PushPlace(vPl), tokIdx));
             return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, TypeIds.I32, tokIdx));
         }
 
@@ -13183,11 +13079,9 @@ public static class FuncLowerer
     {
         int spOp = EmitStringAsUtf8Intrinsic(strExprId, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
         int spPl = mir.Operands[spOp].PlaceOrLitIdx;
-        var pls = new Vec<int>(1);
-        pls.Push(spPl);
         int dstTmp = fctx.NewTemp(TypeIds.Utf8Lines, tokIdx, ref mir);
         int dstPl = mir.AddPlaceLocal(dstTmp, TypeIds.Utf8Lines);
-        fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Utf8Lines, (int)MirIntrinsic.Utf8ViewFromSpan, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+        fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Utf8Lines, (int)MirIntrinsic.Utf8ViewFromSpan, 0, 0, mir.PushPlace(spPl), tokIdx));
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, TypeIds.Utf8Lines, tokIdx));
     }
 
@@ -13205,11 +13099,9 @@ public static class FuncLowerer
     {
         int roSpanU8 = types.MakeSpan(TypeIds.U8, isReadOnly: true);
         int spPl = LowerPlaceOrTemp(spanExprId, roSpanU8, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        var pls = new Vec<int>(1);
-        pls.Push(spPl);
         int dstTmp = fctx.NewTemp(TypeIds.Utf8Lines, tokIdx, ref mir);
         int dstPl = mir.AddPlaceLocal(dstTmp, TypeIds.Utf8Lines);
-        fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Utf8Lines, (int)MirIntrinsic.Utf8ViewFromSpan, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+        fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Utf8Lines, (int)MirIntrinsic.Utf8ViewFromSpan, 0, 0, mir.PushPlace(spPl), tokIdx));
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, TypeIds.Utf8Lines, tokIdx));
     }
 
@@ -15981,12 +15873,10 @@ public static class FuncLowerer
     {
         if (types.IsLinear(optTypeId, in ast)) diags.ReportTok(VibCodes.LinearViolation, ta.Tokens[tokIdx], "Option.AsRef is banned on linear resources."u8);
         int oPl = LowerPlaceOrTemp(recvExprId, optTypeId, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, requireVariable: true);
-        var pls = new Vec<int>(1);
-        pls.Push(oPl);
         int refT = types.MakeOptionRef(innerTypeId);
         int dstTmp = fctx.NewTemp(refT, tokIdx, ref mir);
         int dstPl = mir.AddPlaceLocal(dstTmp, refT);
-        fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, refT, (int)MirIntrinsic.OptionAsRef, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+        fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, refT, (int)MirIntrinsic.OptionAsRef, 0, 0, mir.PushPlace(oPl), tokIdx));
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, refT, tokIdx));
     }
 
@@ -16236,12 +16126,10 @@ public static class FuncLowerer
             }
             if (isLin) diags.ReportTok(VibCodes.LinearViolation, tok, "Option.AsMut is banned on linear resources."u8);
             int oPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(oPl);
             int mutT = types.MakeOptionMut(innerTypeId);
             int dstTmp = fctx.NewTemp(mutT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, mutT);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, mutT, (int)MirIntrinsic.OptionAsMut, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, mutT, (int)MirIntrinsic.OptionAsMut, 0, 0, mir.PushPlace(oPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, mutT, tokIdx));
             return true;
         }
@@ -16249,11 +16137,9 @@ public static class FuncLowerer
         {
             if (isLin) diags.ReportTok(VibCodes.LinearViolation, tok, "Option.Take is banned on linear resources."u8);
             int oPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(oPl);
             int dstTmp = fctx.NewTemp(optTypeId, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optTypeId);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optTypeId, (int)MirIntrinsic.OptionTake, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optTypeId, (int)MirIntrinsic.OptionTake, 0, 0, mir.PushPlace(oPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, optTypeId, tokIdx));
             return true;
         }
@@ -16267,11 +16153,9 @@ public static class FuncLowerer
             int repOp = LowerExprAsOperand(cArg0.B, optTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
             ops.Push(repOp);
-            var pls = new Vec<int>(1);
-            pls.Push(oPl);
             int dstTmp = fctx.NewTemp(optTypeId, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optTypeId);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 2, optTypeId, (int)MirIntrinsic.OptionReplace, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 2, optTypeId, (int)MirIntrinsic.OptionReplace, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(oPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, optTypeId, tokIdx));
             return true;
         }
@@ -16280,9 +16164,7 @@ public static class FuncLowerer
             if (isLin) diags.ReportTok(VibCodes.LinearViolation, tok, "Option.UnwrapMut is banned on linear resources."u8);
             int oPl = LowerPlaceOrTemp(recvExprId, optTypeId, isMut: true, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int refTmp = fctx.NewTempRef(innerTypeId, isMut: true, tokIdx);
-            var pls = new Vec<int>(1);
-            pls.Push(oPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1, innerTypeId, (int)MirIntrinsic.OptionUnwrapMut, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1, innerTypeId, (int)MirIntrinsic.OptionUnwrapMut, 0, 0, mir.PushPlace(oPl), tokIdx));
             var deref = new Vec<MirProj>(1);
             deref.Push(new MirProj(MirProjKinds.Deref, 0, innerTypeId, -1, 0));
             int derefPl = mir.AddPlace(refTmp, deref.AsReadOnlySpan(), innerTypeId);
@@ -16326,20 +16208,16 @@ public static class FuncLowerer
             int valOp = LowerExprAsOperand(cArg0.B, optT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
             ops.Push(valOp);
-            var pls = new Vec<int>(1);
-            pls.Push(curPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.OptionMutSet, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.OptionMutSet, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(curPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
         }
         if (Bytes.Eq(names.Text(mNameId), "Take"u8) && argCount == 0)
         {
             int curPl = LowerPlaceOrTemp(recvExprId, optMutTypeId, isMut: true, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(curPl);
             int dstTmp = fctx.NewTemp(optT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optT);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optT, (int)MirIntrinsic.OptionMutTake, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optT, (int)MirIntrinsic.OptionMutTake, 0, 0, mir.PushPlace(curPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, optT, tokIdx));
             return true;
         }
@@ -16351,23 +16229,19 @@ public static class FuncLowerer
             int valOp = LowerExprAsOperand(cArg0.B, optT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
             ops.Push(valOp);
-            var pls = new Vec<int>(1);
-            pls.Push(curPl);
             int dstTmp = fctx.NewTemp(optT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optT);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optT, (int)MirIntrinsic.OptionMutReplace, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optT, (int)MirIntrinsic.OptionMutReplace, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(curPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, optT, tokIdx));
             return true;
         }
         if (Bytes.Eq(names.Text(mNameId), "AsRef"u8) && argCount == 0)
         {
             int curPl = LowerPlaceOrTemp(recvExprId, optMutTypeId, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(curPl);
             int refT = types.MakeOptionRef(innerTypeId);
             int dstTmp = fctx.NewTemp(refT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, refT);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, refT, (int)MirIntrinsic.OptionMutAsRef, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, refT, (int)MirIntrinsic.OptionMutAsRef, 0, 0, mir.PushPlace(curPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, refT, tokIdx));
             return true;
         }
@@ -16504,30 +16378,24 @@ public static class FuncLowerer
             int itemOp = LowerExprAsOperand(cArg0.B, elemTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
             ops.Push(itemOp);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecPush, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecPush, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
         }
         if (Bytes.Eq(names.Text(mNameId), "Pop"u8) && argCount == 0)
         {
             int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
             int optT = types.MakeOption(elemTypeId);
             int dstTmp = fctx.NewTemp(optT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optT);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optT, (int)MirIntrinsic.VecPop, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, optT, (int)MirIntrinsic.VecPop, 0, 0, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, optT, tokIdx));
             return true;
         }
         if (Bytes.Eq(names.Text(mNameId), "Clear"u8) && argCount == 0)
         {
             int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.VecClear, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.VecClear, 0, 0, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
         }
@@ -16545,10 +16413,8 @@ public static class FuncLowerer
             int nOp = LowerExprAsOperand(cArg0.B, TypeIds.I32, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
             ops.Push(nOp);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
             MirIntrinsic intr = isTrunc ? MirIntrinsic.VecTruncate : MirIntrinsic.VecReserve;
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)intr, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)intr, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
         }
@@ -16562,9 +16428,7 @@ public static class FuncLowerer
             int spOp = LowerExprAsOperand(cArg0.B, roSpanT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
             ops.Push(spOp);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecExtend, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecExtend, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
         }
@@ -16593,9 +16457,7 @@ public static class FuncLowerer
             var ops = new Vec<int>(2);
             ops.Push(lenOp);
             ops.Push(fillOp);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecResize, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecResize, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
         }
@@ -16628,14 +16490,12 @@ public static class FuncLowerer
             var ops = new Vec<int>(2);
             ops.Push(stOp);
             ops.Push(lnOp);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
             int spT = types.MakeSpan(elemTypeId, isReadOnly: ro);
             int dstTmp = fctx.NewTemp(spT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, spT);
             MirIntrinsic intr = ro ? MirIntrinsic.VecReadOnlySlice : MirIntrinsic.VecSliceMut;
             EndBorrowWindow(hold, tokIdx, ref fctx);
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, ro ? 0 : 2, spT, (int)intr, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, ro ? 0 : 2, spT, (int)intr, mir.PushIdList(ops.AsReadOnlySpan()), 2, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, spT, tokIdx));
             return true;
         }
@@ -16643,13 +16503,11 @@ public static class FuncLowerer
         {
             bool ro = Bytes.Eq(names.Text(mNameId), "AsReadOnlySpan"u8);
             int vPl = LowerPlaceOrTemp(recvExprId, vecTypeId, isMut: !ro, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-            var pls = new Vec<int>(1);
-            pls.Push(vPl);
             int spT = types.MakeSpan(elemTypeId, isReadOnly: ro);
             int dstTmp = fctx.NewTemp(spT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, spT);
             MirIntrinsic intr = ro ? MirIntrinsic.VecAsReadOnlySpan : MirIntrinsic.VecAsSpan;
-            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, spT, (int)intr, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, spT, (int)intr, 0, 0, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, spT, tokIdx));
             return true;
         }
@@ -16836,11 +16694,9 @@ public static class FuncLowerer
                     ClassifyImplicitExpressionConversion(a0.B, a0T, roSpanU8, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) >= 0)
                 {
                     int spPl = LowerPlaceOrTemp(a0.B, roSpanU8, isMut: false, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-                    var pls = new Vec<int>(1);
-                    pls.Push(spPl);
                     int dstTmp = fctx.NewTemp(TypeIds.Utf8ArgEnum, tokIdx, ref mir);
                     int dstPl = mir.AddPlaceLocal(dstTmp, TypeIds.Utf8ArgEnum);
-                    fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Utf8ArgEnum, (int)MirIntrinsic.Utf8ViewFromSpan, 0, 0, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+                    fctx.Emit(new MirInst(MirOp.Intrinsic, dstPl, -1, 0, TypeIds.Utf8ArgEnum, (int)MirIntrinsic.Utf8ViewFromSpan, 0, 0, mir.PushPlace(spPl), tokIdx));
                     return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, dstPl, 0, TypeIds.Utf8ArgEnum, tokIdx));
                 }
             }
@@ -18384,9 +18240,7 @@ public static class FuncLowerer
                 int itemOp = LowerExprAsOperand(n.C, lti.A, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 var ops = new Vec<int>(1);
                 ops.Push(itemOp);
-                var pls = new Vec<int>(1);
-                pls.Push(vPl);
-                fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecPush, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushIdList(pls.AsReadOnlySpan()) | (1 << 20), tokIdx));
+                fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 2, TypeIds.Void, (int)MirIntrinsic.VecPush, mir.PushIdList(ops.AsReadOnlySpan()), 1, mir.PushPlace(vPl), tokIdx));
                 return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             }
             if (lti.Kind == TypeKinds.Struct || lti.Kind == TypeKinds.Class)
@@ -18600,9 +18454,7 @@ public static class FuncLowerer
                 int refTmp = fctx.NewTempRef(elemT, isMut: true, idxNode.TokIdx);
                 var valOps = new Vec<int>(1);
                 valOps.Push(idxOp);
-                var plOps = new Vec<int>(1);
-                plOps.Push(vecPl);
-                fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1 | 2, elemT, (int)MirIntrinsic.VecIndexRef, mir.PushIdList(valOps.AsReadOnlySpan()), 1, mir.PushIdList(plOps.AsReadOnlySpan()) | (1 << 20), idxNode.TokIdx));
+                fctx.Emit(new MirInst(MirOp.Intrinsic, -1, refTmp, 1 | 2, elemT, (int)MirIntrinsic.VecIndexRef, mir.PushIdList(valOps.AsReadOnlySpan()), 1, mir.PushPlace(vecPl), idxNode.TokIdx));
                 int rhsOp = LowerExprAsOperand(n.C, elemT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 var deref = new Vec<MirProj>(1);
                 deref.Push(new MirProj(MirProjKinds.Deref, 0, elemT, -1, 0));
@@ -20551,11 +20403,9 @@ public static class FuncLowerer
     {
         int testLid = fctx.NewTemp(TypeIds.Bool, tokIdx, ref mir);
         int testPlace = mir.AddPlaceLocal(testLid, TypeIds.Bool);
-        var places = new Vec<int>(1);
-        places.Push(scrutPlace);
         MirIntrinsic intrinsic = sti.Kind == TypeKinds.Result ? MirIntrinsic.ResultIsOk : MirIntrinsic.OptionIsSome;
         fctx.Emit(new MirInst(MirOp.Intrinsic, testPlace, -1, 0, TypeIds.Bool, (int)intrinsic, 0, 0,
-            mir.PushIdList(places.AsReadOnlySpan()) | (1 << 20), tokIdx));
+            mir.PushPlace(scrutPlace), tokIdx));
         return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, testPlace, 0, TypeIds.Bool, tokIdx));
     }
 

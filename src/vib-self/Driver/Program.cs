@@ -229,7 +229,16 @@ if (mode == 0)
 
 // Phase 6: Emit textual LLVM 18 IR
 var rawIr = new StringBuf(131072);
-LlvmEmitter.EmitModule(in ast, in tokens, in names, in types, in mir, in bundle, ref rawIr);
+var collision = new StringBuf(64);
+LlvmEmitter.EmitModule(in ast, in tokens, in names, in types, in mir, in bundle, ref rawIr, ref collision);
+if (collision.Length > 0)
+{
+    // Written and exited as a panic would be, before any output.
+    Stdio.WriteErr("panic: Implementation limit: two functions or types get the same shortened symbol name "u8);
+    Stdio.WriteErr(collision.AsUtf8());
+    Stdio.WriteErr(" in vib-self in Vibranium v0.2 (each generic instance counts as one); rename a type or method involved.\n"u8);
+    return 101;
+}
 
 var finalIr = new StringBuf(asan ? rawIr.Length + 256 : 0);
 if (asan)

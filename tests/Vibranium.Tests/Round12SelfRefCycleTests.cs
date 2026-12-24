@@ -231,13 +231,13 @@ public sealed class Round12SelfRefCycleControlTests
         int move = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, source, 0, span, 2));
         int replacement = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, vec, 0));
         int condition = mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 1, TypeIds.Bool, 0));
-        int receiver = mir.PushIdList([owner]);
+        int receiver = mir.PushPlace(owner);
         var moveSpan = new MirInst(MirOp.AssignUse, dest, -1, 0, span, move, 0, 0, 0, 2);
         var ret = new MirTerm(MirTermKind.Return, -1, -1, 0, 0, 0, 0, 0);
 
         // B0 branches to B2 or B4. Sweep 1 reaches B1 and B3 after their turns.
         AddBlock(new MirTerm(MirTermKind.Branch, condition, 2, 4, 0, 0, 0, 0),
-            new MirInst(MirOp.Intrinsic, source, -1, 0, span, (int)MirIntrinsic.VecAsSpan, 0, 0, (1 << 20) | receiver, 0));
+            new MirInst(MirOp.Intrinsic, source, -1, 0, span, (int)MirIntrinsic.VecAsSpan, 0, 0, receiver, 0));
         // B1 sees the owner loan only after B2 is revisited with the shared move rejected.
         AddBlock(ret, new MirInst(MirOp.AssignUse, owner, -1, 0, vec, replacement, 0, 0, 0, 1), KeepAlive(s));
         AddBlock(new MirTerm(MirTermKind.Goto, 1, 0, 0, 0, 0, 0, 0), moveSpan);
