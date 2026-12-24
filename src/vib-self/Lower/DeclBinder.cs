@@ -5732,7 +5732,6 @@ public static class DeclBinder
         int step = 0;
         while (TryStepEnclosingNamespace(currentNsId, ref step, in ast, in names, out int nsCursor))
         {
-            if (NamespaceHidesValue(memberNameId, nsCursor, usingStart, usingCount, in ast, in names, in bctx)) return false;
             seenOwners.Clear();
             int matchCount = 0;
             int matchedOwnerDecl = -1;
@@ -5814,6 +5813,7 @@ public static class DeclBinder
                 }
             }
 
+            if (matchCount > 0 && ImportIsHidden(memberNameId, currentNsId, nsCursor, usingStart, usingCount, in ast, in names, in bctx)) return false;
             if (matchCount > 1)
             {
                 if (emitDiags)
@@ -6623,12 +6623,7 @@ public static class DeclBinder
             if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text))
                 return new OwnerMember(kind, owner.FuncStart + m);
         }
-        for (int t = 0; t < ast.Types.Count; t++)
-        {
-            TypeDecl nested = ast.Types[t];
-            if (nested.OwnerDeclId == ownerDeclId && nested.NameId == nameId && nested.TypeParamCount == 0)
-                return new OwnerMember(MemberNestedType, t);
-        }
+        if (ast.NestedTypes.Get(AstArena.NestedTypeKey(ownerDeclId, nameId)) is Some<int> nested) return new OwnerMember(MemberNestedType, nested.Value);
         return new OwnerMember(MemberNone, -1);
     }
 
@@ -6678,9 +6673,30 @@ public static class DeclBinder
         return type.Kind != AstKind.TypeNamed || type.A != nameId || type.C != 0;
     }
 
+    // Whether a declaration of some namespace level, from the caller's out to `hitNs`, comes before the
+    // `using static` member found there. Asked only after a hit, so a miss never scans the types.
+    public static bool ImportIsHidden(
+        int nameId,
+        int currentNsId,
+        int hitNs,
+        int usingStart,
+        int usingCount,
+        in AstArena ast,
+        in Interner names,
+        in BinderCtx bctx)
+    {
+        int step = 0;
+        while (TryStepEnclosingNamespace(currentNsId, ref step, in ast, in names, out int nsCursor))
+        {
+            if (NamespaceHidesValue(nameId, nsCursor, usingStart, usingCount, in ast, in names, in bctx)) return true;
+            if (nsCursor == hitNs) break;
+        }
+        return false;
+    }
+
     // At one namespace level, `nameId` names a top-level statement's local, a type, a child namespace,
     // an alias or an imported type. All come before `using static` members, and none is a value.
-    public static bool NamespaceHidesValue(
+    private static bool NamespaceHidesValue(
         int nameId,
         int nsCursor,
         int usingStart,

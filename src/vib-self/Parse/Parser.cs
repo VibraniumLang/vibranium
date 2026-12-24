@@ -136,6 +136,13 @@ public static class Parser
             ast.SourceUsingCounts.Push(ctx.UsingCount);
             ParseCompilationUnit(ref ctx, in ta, ref names, ref ast, ref diags);
         }
+        for (int i = 0; i < ast.Types.Count; i++)
+        {
+            TypeDecl td = ast.Types[i];
+            if (td.OwnerDeclId < 0 || td.TypeParamCount != 0) continue;
+            long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
+            if (ast.NestedTypes.Get(key).IsNone) ast.NestedTypes.Set(key, i);
+        }
         CapturePrimaryParams(in ta, ref names, ref ast, ref diags);
         ValidateFrameworkAttributeUses(ref ast, in ta, in names, ref diags);
         SubsetCutChecker.Check(in ast, in ta, in names, in ctx.ExpressionStarts, ref diags);

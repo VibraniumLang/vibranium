@@ -837,6 +837,7 @@ public struct AstArena
     public Vec<int> AttributeLocations;
     public Vec<int> DeclaredNamespaces;
     public Vec<int> TopStmts;
+    public IntMap<int> NestedTypes; // arity-0 nested types by NestedTypeKey, filled by the parser
     public Vec<int> TopLocalFuncs;
     public Vec<int> SourceUnitKinds;
     public Vec<int> SourceUsingStarts;
@@ -861,6 +862,7 @@ public struct AstArena
         DeclaredNamespaces = new Vec<int>(32);
         TopStmts = new Vec<int>();
         TopLocalFuncs = new Vec<int>();
+        NestedTypes = new IntMap<int>(0);
         SourceUnitKinds = new Vec<int>(32);
         SourceUsingStarts = new Vec<int>(32);
         SourceUsingCounts = new Vec<int>(32);
@@ -881,6 +883,8 @@ public struct AstArena
         TypeRefs.Push(ctx);
         return id;
     }
+
+    public static long NestedTypeKey(int ownerDeclId, int nameId) => ((long)ownerDeclId << 32) | (uint)nameId;
 
     public int PushExtraSpan(ReadOnlySpan<int> items)
     {

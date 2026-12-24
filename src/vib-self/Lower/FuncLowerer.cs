@@ -9178,7 +9178,6 @@ public static class FuncLowerer
         int step = 0;
         while (DeclBinder.TryStepEnclosingNamespace(curNs, ref step, in ast, in names, out int nsCursor))
         {
-            if (DeclBinder.NamespaceHidesValue(memberNameId, nsCursor, uStart, uCount, in ast, in names, in bctx)) return false;
             var seenKeys = new Vec<long>(4);
             int matchCount = 0;
             bool seenExplicitPrelude = false;
@@ -9311,6 +9310,7 @@ public static class FuncLowerer
                 matchCount += 1;
             }
 
+            if (matchCount > 0 && DeclBinder.ImportIsHidden(memberNameId, curNs, nsCursor, uStart, uCount, in ast, in names, in bctx)) return false;
             if (matchCount > 1)
             {
                 wasAmbiguous = true;
