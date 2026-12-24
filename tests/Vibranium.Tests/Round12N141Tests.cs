@@ -30,10 +30,11 @@ namespace Vibranium.Tests;
 //
 // Exact referent: narrowing a reserved or stored place by the fields taken through its
 // carrier is sound only on a loan whose path IS the carrier's referent (Loan.IsExactReferent: a borrow's own place loan, and a
-// loan passed through a bare `*r`). A loan inherited through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent
-// `o.F`) or returned by a call or an intrinsic (`GetF(ref o)`) is only a prefix: `o` + `.B` named `o.B`, disjoint from the real
-// `o.F.B`, so the store freed a buffer a live holder still pointed into. w1c, w1s, w1t (an ancestor `ro` re-pointed in the
-// window) and w2, w2m, w3 (a plain holder `q`/`rm`, no `in` origin, pre-existing on the base) pin that hole shut.
+// loan passed through a bare `*r`). A loan inherited through a field projection (`ref H r2 = ref r1.F`, `r1` returned by a
+// call, holds `o` for the referent `o.F`) or returned by a call or an intrinsic (`GetF(ref o)`) is only a prefix: `o` + `.B`
+// named `o.B`, disjoint from the real `o.F.B`, so the store freed a buffer a live holder still pointed into. w1c, w1s, w1t
+// (an ancestor `ro` re-pointed in the window) and w2, w2m, w3 (a plain holder `q`/`rm`, no `in` origin, pre-existing on the
+// base) pin that hole shut.
 //
 // The N142 call-result row is checked on all three frontends. The remaining rows pin Stage-0 and the Analyzer only.
 //
@@ -348,9 +349,9 @@ public sealed class Round12N141Tests
     }
 
     // Rejected: a store through a ref whose loans are only prefixes of its referent. The ref is
-    // derived through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`); the call-returned form is
-    // N142_CallReturnedSubfieldRejectsConflictingWrite. Extending `o` by the stored field `.B` named `o.B`, disjoint from
-    // the real `o.F.B` that a holder re-pointed in the window borrows, so the store freed a buffer the holder still read
+    // derived through a field projection (`ref H r2 = ref r1.F`, `r1` from ChooseO, holds `o` for `o.F`); the call-returned
+    // form is N142_CallReturnedSubfieldRejectsConflictingWrite. Extending `o` by the stored field `.B` named `o.B`, disjoint
+    // from the real `o.F.B` that a holder re-pointed in the window borrows, so the store freed a buffer the holder still read
     // (a heap use-after-free natively). Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and
     // the Analyzer: exactly {VIB003}.
     public static IEnumerable<object[]> ExactReferentRows()
@@ -408,7 +409,8 @@ public sealed class Round12N141Tests
     // Sound programs that Roslyn conservatively rejects. The holder `ro` is re-pointed to a sibling of the reserved
     // field, but a loan involved is only a prefix of its referent, and a prefix is compared whole: it overlaps the reserved
     // field. fp2 and fp3: the loans `ro` copies through the receiver are whole-owner paths (ComputeLoansForPlaceBorrow narrows
-    // only an assignment-target snapshot of an exact referent); vib-self narrows them and accepts both rows. s8 and fp1: the
+    // only an exact referent, for an assignment-target snapshot or a named ref or `out` target one struct field into a whole
+    // local); vib-self narrows them and accepts both rows. s8 and fp1: the
     // ref comes from a call (ChooseH), and a call return is a prefix by design (IsExactReferent is false across a modular
     // call or an intrinsic): that is what keeps `GetF(ref o).B` (w3) from naming o.B. fp1d: even a direct-ref chain is
     // rejected under a conditional right-hand side, because the flow capture of (*r2).B copies `h` unnarrowed (it is no
