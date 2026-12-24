@@ -30,10 +30,11 @@ namespace Vibranium.Tests;
 //
 // Exact referent: narrowing a reserved or stored place by the fields taken through its
 // carrier is sound only on a loan whose path IS the carrier's referent (Loan.IsExactReferent: a borrow's own place loan, and a
-// loan passed through a bare `*r`). A loan inherited through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent
-// `o.F`) or returned by a call or an intrinsic (`GetF(ref o)`) is only a prefix: `o` + `.B` named `o.B`, disjoint from the real
-// `o.F.B`, so the store freed a buffer a live holder still pointed into. w1c, w1s, w1t (an ancestor `ro` re-pointed in the
-// window) and w2, w2m, w3 (a plain holder `q`/`rm`, no `in` origin, pre-existing on the base) pin that hole shut.
+// loan passed through a bare `*r`). A loan inherited through a field projection (`ref H r2 = ref r1.F`, `r1` returned by a
+// call, holds `o` for the referent `o.F`) or returned by a call or an intrinsic (`GetF(ref o)`) is only a prefix: `o` + `.B`
+// named `o.B`, disjoint from the real `o.F.B`, so the store freed a buffer a live holder still pointed into. w1c, w1s, w1t
+// (an ancestor `ro` re-pointed in the window) and w2, w2m, w3 (a plain holder `q`/`rm`, no `in` origin, pre-existing on the
+// base) pin that hole shut.
 //
 // The N142 call-result row is checked on all three frontends. The remaining rows pin Stage-0 and the Analyzer only.
 //
@@ -79,6 +80,8 @@ public sealed class Round12N141Tests
         """;
 
     private const string SameHFn = "static ref H SameH(ref H s) => ref s;";
+
+    private const string SameOFn = "static ref O SameO(ref O s) => ref s;";
 
     private const string HType = "public struct H(Vec<int> a, Vec<int> b) { public Vec<int> A = a; public Vec<int> B = b; }";
 
@@ -348,9 +351,9 @@ public sealed class Round12N141Tests
     }
 
     // Rejected: a store through a ref whose loans are only prefixes of its referent. The ref is
-    // derived through a field projection (`ref H r2 = ref r1.F` holds `o` for the referent `o.F`); the call-returned form is
-    // N142_CallReturnedSubfieldRejectsConflictingWrite. Extending `o` by the stored field `.B` named `o.B`, disjoint from
-    // the real `o.F.B` that a holder re-pointed in the window borrows, so the store freed a buffer the holder still read
+    // derived through a field projection (`ref H r2 = ref r1.F`, `r1` returned by a call, holds `o` for `o.F`); the call-returned
+    // form is N142_CallReturnedSubfieldRejectsConflictingWrite. Extending `o` by the stored field `.B` named `o.B`, disjoint
+    // from the real `o.F.B` that a holder re-pointed in the window borrows, so the store freed a buffer the holder still read
     // (a heap use-after-free natively). Loan.IsExactReferent keeps such a loan whole, and it then overlaps o.F.B. Stage-0 and
     // the Analyzer: exactly {VIB003}.
     public static IEnumerable<object[]> ExactReferentRows()
@@ -373,17 +376,34 @@ public sealed class Round12N141Tests
             "SameH(ref r1.F).B = Mk((ro = ref o.F.B[0]) + 1);",
             "WriteLine(ro);",
             ChooseOFn, SameHFn, MkFn, HType, OType)];
-        // w2: the holder `q` has no `in` origin, so it is no ancestor and none of its loans is ever suspended. It was accepted
-        // at the base too: the target paths were {s.*, o.B, r1.*.F.B, r2.*.B} and none overlapped the o.F.B that `q` borrows.
+        // w2: the holder `q` has no `in` origin, so it is no ancestor and none of its loans is ever suspended. `r1` comes from
+        // a call, so `r2` holds the prefix `o`; extended by the stored `.B` it would name o.B and miss the o.F.B that `q` borrows.
         yield return ["w2-non-ancestor-field-hop", Prog(OPlain,
+            "ref readonly int q = ref z;",
+            "ref O r1 = ref SameO(ref o);",
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((q = ref o.F.B[0]) + 1);",
+            "WriteLine(q);",
+            SameOFn, MkFn, HType, OType)];
+        // w2m: the mutable twin of w2. `rm` writes into the freed buffer after the store (a write-after-free).
+        yield return ["w2m-non-ancestor-field-hop-mut", Prog(OPlain,
+            "ref int rm = ref z;",
+            "ref O r1 = ref SameO(ref o);",
+            "ref H r2 = ref r1.F;",
+            "r2.B = Mk((rm = ref o.F.B[0]) + 1);",
+            "rm = 99;",
+            "WriteLine(o.F.B[0]);",
+            SameOFn, MkFn, HType, OType)];
+        // w2d, w2md: w2 and w2m with a direct `r1`, the original programs, accepted at the base of N141 (the target paths were
+        // {s.*, o.B, r1.*.F.B, r2.*.B}). `r2` now holds `o.F` (D4 narrows the exact `o`), which the store compares whole.
+        yield return ["w2d-direct-ref-field-hop", Prog(OPlain,
             "ref readonly int q = ref z;",
             "ref O r1 = ref o;",
             "ref H r2 = ref r1.F;",
             "r2.B = Mk((q = ref o.F.B[0]) + 1);",
             "WriteLine(q);",
             MkFn, HType, OType)];
-        // w2m: the mutable twin of w2. `rm` writes into the freed buffer after the store (a write-after-free).
-        yield return ["w2m-non-ancestor-field-hop-mut", Prog(OPlain,
+        yield return ["w2md-direct-ref-field-hop-mut", Prog(OPlain,
             "ref int rm = ref z;",
             "ref O r1 = ref o;",
             "ref H r2 = ref r1.F;",
@@ -408,7 +428,8 @@ public sealed class Round12N141Tests
     // Sound programs that Roslyn conservatively rejects. The holder `ro` is re-pointed to a sibling of the reserved
     // field, but a loan involved is only a prefix of its referent, and a prefix is compared whole: it overlaps the reserved
     // field. fp2 and fp3: the loans `ro` copies through the receiver are whole-owner paths (ComputeLoansForPlaceBorrow narrows
-    // only an assignment-target snapshot of an exact referent); vib-self narrows them and accepts both rows. s8 and fp1: the
+    // only an exact referent, for an assignment-target snapshot or a named ref or `out` target one struct field into a whole
+    // local); vib-self narrows them and accepts both rows. s8 and fp1: the
     // ref comes from a call (ChooseH), and a call return is a prefix by design (IsExactReferent is false across a modular
     // call or an intrinsic): that is what keeps `GetF(ref o).B` (w3) from naming o.B. fp1d: even a direct-ref chain is
     // rejected under a conditional right-hand side, because the flow capture of (*r2).B copies `h` unnarrowed (it is no

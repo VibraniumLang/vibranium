@@ -141,7 +141,7 @@ public static class Parser
             TypeDecl td = ast.Types[i];
             if (td.OwnerDeclId < 0 || td.TypeParamCount != 0) continue;
             long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
-            if (ast.NestedTypes.Get(key).IsNone) ast.NestedTypes.Set(key, i);
+            if (!ast.NestedTypes.Get(key).IsSome) ast.NestedTypes.Set(key, i);
         }
         CapturePrimaryParams(in ta, ref names, ref ast, ref diags);
         ValidateFrameworkAttributeUses(ref ast, in ta, in names, ref diags);
