@@ -430,6 +430,19 @@ public struct BinderCtx
     }
 }
 
+// What one type declares under a name (DeclBinder.FindOwnerMember).
+public readonly struct OwnerMember
+{
+    public readonly int Kind;  // a DeclBinder.Member* value
+    public readonly int Index; // into ast.Fields, ast.Funcs or ast.Types, or the type parameter's position
+
+    public OwnerMember(int kind, int index)
+    {
+        Kind = kind;
+        Index = index;
+    }
+}
+
 public static class BuiltinStaticIds
 {
     public const int IDisposable = -10;
@@ -521,6 +534,13 @@ public static class DeclBinder
 
         EvaluateConstFields(ref ast, in ta, in names, ref bctx, ref types, ref diags);
         BindReturnLifetimeArguments(ref ast, in ta, ref names, in bctx, ref diags);
+        for (int i = 0; i < ast.EnumBaseTypes.Count; i++)
+        {
+            int baseNode = ast.EnumBaseTypes[i];
+            int baseType = ResolveTypeNode(baseNode, emptyTpNames.AsReadOnlySpan(), emptyTpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags);
+            if (baseType != TypeIds.I32 && baseType != TypeIds.Error)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[baseNode].TokIdx], "Enum must use default 'int' underlying type in Vibranium."u8);
+        }
 
         DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
 
@@ -815,13 +835,14 @@ public static class DeclBinder
                 if (expr.Kind == AstKind.ExprDefault && expr.A >= 0 &&
                     (ast.Nodes[expr.A].Kind == AstKind.TypeArray ||
                      (TryResolveConstTypeSyntaxInBinder(expr.A, fd.LifetimeLexicalOwner, in ast, in names, in bctx,
-                         out int target, out _, out _, out _) && target == TypeIds.Str)))
+                         out int target, out _, out _, out _, out _) && target == TypeIds.Str)))
                 {
                     // Typed string or array default is a null name; the parser handles bare default.
                     diags.ReportTok(VibCodes.NullOrZeroUnsafe, ta.Tokens[expr.TokIdx], "LifetimeOf cannot use a null name or array."u8);
                     hadDiag = true;
                 }
-                else if (expr.Kind == AstKind.ExprStrLit || expr.Kind == AstKind.ExprIdent || expr.Kind == AstKind.ExprMember)
+                else if (expr.Kind == AstKind.ExprStrLit || expr.Kind == AstKind.ExprMember ||
+                         (expr.Kind == AstKind.ExprIdent && !IsEnclosingTypeParam(expr.A, outerBindings.AsReadOnlySpan(), in ast)))
                 {
                     var bindingValues = new IntMap<ConstEvalVal>(0);
                     value = EvalConstNode(arg.A, fd.LifetimeLexicalOwner, 0, emitDiags: true,
@@ -852,6 +873,19 @@ public static class DeclBinder
             }
             ast.Funcs[f] = fd;
         }
+    }
+
+    // A local function's attribute sees the type parameters of the functions around it, never its own.
+    private static bool IsEnclosingTypeParam(int nameId, ReadOnlySpan<SourceLexicalBinding> enclosing, in AstArena ast)
+    {
+        for (int i = enclosing.Length - 1; i >= 0; i--)
+        {
+            if (enclosing[i].NameId == nameId) return false;
+            FuncDecl fn = ast.Funcs[enclosing[i].FunctionId];
+            for (int k = 0; k < fn.TypeParamCount; k++)
+                if (ast.Extra[fn.TypeParamStart + k] == nameId) return true;
+        }
+        return false;
     }
 
     private static void EvaluateConstFields(
@@ -1071,6 +1105,23 @@ public static class DeclBinder
                 }
             }
         }
+    }
+
+    // C# accessibility of a member of `ownerDeclId`, with these modifiers, from code in `callerOwnerDeclId`.
+    public static bool IsMemberAccessibleFrom(int callerOwnerDeclId, int ownerDeclId, int flags, in AstArena ast, in BinderCtx bctx) =>
+        IsMemberAccessibleFrom(callerOwnerDeclId, ownerDeclId, flags, in ast, bctx.CompilingStdItself);
+
+    public static bool IsMemberAccessibleFrom(int callerOwnerDeclId, int ownerDeclId, int flags, in AstArena ast, bool compilingStdItself)
+    {
+        for (int d = callerOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+        {
+            if (d == ownerDeclId) return true;
+        }
+        if ((flags & DeclFlags.Private) != 0 || (flags & (DeclFlags.Public | DeclFlags.Internal)) == 0) return false;
+        TypeDecl owner = ast.Types[ownerDeclId];
+        int callerUnit = callerOwnerDeclId >= 0 ? ast.Types[callerOwnerDeclId].UnitKind : UnitKinds.App;
+        return compilingStdItself || owner.UnitKind == callerUnit ||
+            ((flags & DeclFlags.Public) != 0 && (owner.Flags & DeclFlags.Public) != 0);
     }
 
     private static bool IsConstFieldAccessibleFromOwner(
@@ -1293,12 +1344,14 @@ public static class DeclBinder
         out int primTypeId,
         out int enumDeclId,
         out bool isAmbiguous,
-        out bool isRefClassOrObject)
+        out bool isRefClassOrObject,
+        out int declId)
     {
         primTypeId = TypeIds.Error;
         enumDeclId = -1;
         isAmbiguous = false;
         isRefClassOrObject = false;
+        declId = -1;
         if (typeNode < 0) return false;
         AstNode n = ast.Nodes[typeNode];
         if (n.Kind == AstKind.TypePrim)
@@ -1326,7 +1379,6 @@ public static class DeclBinder
             ? ast.TypeRefs[n.D]
             : new TypeRefContext(-1, ownerDeclId >= 0 ? ast.Types[ownerDeclId].UnitKind : UnitKinds.App, ownerDeclId >= 0 ? ast.Types[ownerDeclId].NsId : -1, ownerDeclId, ownerDeclId >= 0 ? ast.Types[ownerDeclId].UsingExtraStart : 0, ownerDeclId >= 0 ? ast.Types[ownerDeclId].UsingCount : 0);
 
-        int declId = -1;
         if (trc.PrefixNsId >= 0)
         {
             if (trc.PrefixNsId == bctx.IdGlobalPrefix)
@@ -1766,7 +1818,7 @@ public static class DeclBinder
         {
             return ConstEvalVal.MakeEnum(ownerDeclId, fd.ConstVal);
         }
-        if (TryResolveConstTypeSyntaxInBinder(fd.TypeNode, ownerDeclId, in ast, in names, in bctx, out int primT, out int enumDecl, out _, out _))
+        if (TryResolveConstTypeSyntaxInBinder(fd.TypeNode, ownerDeclId, in ast, in names, in bctx, out int primT, out int enumDecl, out _, out _, out _))
         {
             if (enumDecl >= 0) return ConstEvalVal.MakeEnum(enumDecl, fd.ConstVal);
             if (primT == TypeIds.Bool) return ConstEvalVal.MakeBool(fd.ConstVal != 0);
@@ -1817,7 +1869,7 @@ public static class DeclBinder
     public static bool IsPrimaryCtor(in FuncDecl ctor, in TypeDecl owner) =>
         (ctor.Flags & DeclFlags.IsCtor) != 0 && (ctor.Flags & DeclFlags.Partial) == 0 && ctor.TokIdx == owner.TokIdx;
 
-    private static bool HasPrimaryCtorParam(in TypeDecl owner, int nameId, in AstArena ast)
+    public static bool HasPrimaryCtorParam(in TypeDecl owner, int nameId, in AstArena ast)
     {
         for (int m = 0; m < owner.FuncCount; m++)
         {
@@ -1924,7 +1976,7 @@ public static class DeclBinder
                 {
                     return ConstEvalVal.MakeDefaultLiteral();
                 }
-                if (TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int defPrim, out int defEnum, out bool defAmb, out bool defIsRefClass))
+                if (TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int defPrim, out int defEnum, out bool defAmb, out bool defIsRefClass, out _))
                 {
                     if (defPrim == TypeIds.Str)
                     {
@@ -1985,30 +2037,18 @@ public static class DeclBinder
                     bindingValues.Set(key, bound);
                     return bound;
                 }
-                ReadOnlySpan<byte> identText = names.Text(n.A);
-                for (int d = currentOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+                int declaring = FindDeclaringOwner(n.A, currentOwnerDeclId, in ast, in names);
+                if (declaring >= 0)
                 {
-                    TypeDecl owner = ast.Types[d];
-                    bool primaryFirst = primaryParamsFirstInOwner && d == currentOwnerDeclId;
-                    if (primaryFirst && HasPrimaryCtorParam(in owner, n.A, in ast))
+                    // A primary parameter comes before the members in its own type's field initializers.
+                    TypeDecl owner = ast.Types[declaring];
+                    if (primaryParamsFirstInOwner && declaring == currentOwnerDeclId && HasPrimaryCtorParam(in owner, n.A, in ast))
                         return ConstEvalVal.Invalid();
-                    for (int f = 0; f < owner.FieldCount; f++)
-                    {
-                        FieldDecl fd = ast.Fields[owner.FieldStart + f];
-                        if ((fd.Flags & DeclFlags.IsCapturedPrimaryParam) != 0 || fd.NameId != n.A) continue;
-                        if ((fd.Flags & DeclFlags.IsConst) == 0 || fd.HasConstVal == 0) return ConstEvalVal.Invalid();
-                        return AsEnumInitializerOperand(ReconstructConstFieldVal(d, in fd, in ast, in names, in bctx), currentOwnerDeclId, in ast);
-                    }
-                    for (int m = 0; m < owner.FuncCount; m++)
-                    {
-                        FuncDecl mf = ast.Funcs[owner.FuncStart + m];
-                        if ((mf.Flags & (DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign)) != 0) continue;
-                        int kind = (mf.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
-                        if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), identText))
-                            return ConstEvalVal.Invalid();
-                    }
-                    if (!primaryFirst && HasPrimaryCtorParam(in owner, n.A, in ast))
-                        return ConstEvalVal.Invalid();
+                    OwnerMember member = FindOwnerMember(n.A, declaring, 0, 0, in ast, in names);
+                    if (member.Kind != MemberField) return ConstEvalVal.Invalid();
+                    FieldDecl fd = ast.Fields[member.Index];
+                    if ((fd.Flags & DeclFlags.IsConst) == 0 || fd.HasConstVal == 0) return ConstEvalVal.Invalid();
+                    return AsEnumInitializerOperand(ReconstructConstFieldVal(declaring, in fd, in ast, in names, in bctx), currentOwnerDeclId, in ast);
                 }
                 int identNs = currentOwnerDeclId >= 0 ? ast.Types[currentOwnerDeclId].NsId : -1;
                 int identSrcId = tok.SourceId;
@@ -2041,6 +2081,7 @@ public static class DeclBinder
                 AstNode target = ast.Nodes[n.A];
                 if (target.Kind == AstKind.ExprIdent && target.C == 0)
                 {
+                    if (target.D == 0 && ValueHidesTypeName(target.A, currentOwnerDeclId, in ast, in names, in bctx)) return ConstEvalVal.Invalid();
                     if (target.D == 2)
                     {
                         ReadOnlySpan<byte> primTxt = names.Text(target.A);
@@ -2328,7 +2369,7 @@ public static class DeclBinder
 
             case AstKind.ExprCast:
             {
-                if (!TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int dstPrim, out int dstEnum, out bool castAmb, out _))
+                if (!TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int dstPrim, out int dstEnum, out bool castAmb, out _, out _))
                 {
                     if (castAmb && emitDiags)
                     {
@@ -2340,6 +2381,15 @@ public static class DeclBinder
 
                 ConstEvalVal src = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
                 if (src.Kind == 0) return ConstEvalVal.Invalid();
+                if (src.Kind == 6)
+                {
+                    if (dstEnum >= 0) return ConstEvalVal.MakeEnum(dstEnum, 0L);
+                    if (dstPrim >= TypeIds.I8 && dstPrim <= TypeIds.NUInt) return ConstEvalVal.MakeInt(dstPrim, 0L);
+                    if (dstPrim == TypeIds.F32) return ConstEvalVal.MakeF32(0.0f);
+                    if (dstPrim == TypeIds.F64) return ConstEvalVal.MakeF64(0.0);
+                    if (dstPrim == TypeIds.Bool) return ConstEvalVal.MakeBool(false);
+                    return ConstEvalVal.Invalid();
+                }
 
                 if (dstEnum >= 0 || (dstPrim >= TypeIds.I8 && dstPrim <= TypeIds.NUInt))
                 {
@@ -2409,7 +2459,6 @@ public static class DeclBinder
                             : LongToSingleBits(src.IntVal);
                         return ConstEvalVal.MakeF32Bits(bits);
                     }
-                    if (src.Kind == 6) return ConstEvalVal.MakeF32(0.0f);
                     return ConstEvalVal.Invalid();
                 }
 
@@ -4113,7 +4162,7 @@ public static class DeclBinder
                 if (declId < 0)
                 {
                     // Span<T>.Enumerator from GetEnumerator()
-                    if (Bytes.Eq(names.Text(nameId), "Enumerator"u8))
+                    if (trc.UnitKind != UnitKinds.App && Bytes.Eq(names.Text(nameId), "Enumerator"u8))
                     {
                         return TypeIds.I32;
                     }
@@ -5745,6 +5794,7 @@ public static class DeclBinder
                     seenOwners.Push(ownerKey);
 
                     TypeDecl stTd = ast.Types[stDecl];
+                    int constantsBefore = matchCount;
                     for (int f = 0; f < stTd.FieldCount; f++)
                     {
                         FieldDecl fd = ast.Fields[stTd.FieldStart + f];
@@ -5757,6 +5807,8 @@ public static class DeclBinder
                             break;
                         }
                     }
+                    // A static method, property or nested type found here is no constant, and it still ends the search.
+                    if (matchCount == constantsBefore && ImportsNonConstant(memberNameId, stDecl, currentOwnerDeclId, in ast, in names, in bctx)) matchCount += 1;
                 }
                 else if (bk == 3)
                 {
@@ -5794,6 +5846,7 @@ public static class DeclBinder
                 }
             }
 
+            if (matchCount > 0 && ImportIsHidden(memberNameId, currentNsId, nsCursor, usingStart, usingCount, in ast, in names, in bctx)) return false;
             if (matchCount > 1)
             {
                 if (emitDiags)
@@ -6569,12 +6622,224 @@ public static class DeclBinder
     }
 
     // Member kinds of one type's declaration space.
-    private const int MemberField = 0;
-    private const int MemberProperty = 1;
-    private const int MemberMethod = 2;
-    private const int MemberNestedType = 3;
-    private const int MemberTypeParam = 4;
+    public const int MemberNone = -1;
+    public const int MemberField = 0;
+    public const int MemberProperty = 1;
+    public const int MemberMethod = 2;
+    public const int MemberNestedType = 3;
+    public const int MemberTypeParam = 4;
     private const int MemberIndexer = 5;
+
+    // The one of a type's own type parameters, members and nested types of arity 0 that `nameId` names.
+    // Members with a flag in `skipFlags` or without one in `needFlags` are passed over, and the storage
+    // of a captured primary parameter declares nothing.
+    public static OwnerMember FindOwnerMember(int nameId, int ownerDeclId, int skipFlags, int needFlags, in AstArena ast, in Interner names)
+    {
+        TypeDecl owner = ast.Types[ownerDeclId];
+        for (int i = 0; i < owner.TypeParamCount; i++)
+        {
+            if (ast.Extra[owner.TypeParamStart + i] == nameId) return new OwnerMember(MemberTypeParam, i);
+        }
+        for (int f = 0; f < owner.FieldCount; f++)
+        {
+            FieldDecl fld = ast.Fields[owner.FieldStart + f];
+            if ((fld.Flags & (skipFlags | DeclFlags.IsCapturedPrimaryParam)) == 0 && (fld.Flags & needFlags) == needFlags && fld.NameId == nameId)
+                return new OwnerMember(MemberField, owner.FieldStart + f);
+        }
+        int skipFuncs = skipFlags | DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        for (int m = 0; m < owner.FuncCount; m++)
+        {
+            FuncDecl fd = ast.Funcs[owner.FuncStart + m];
+            if ((fd.Flags & skipFuncs) != 0 || (fd.Flags & needFlags) != needFlags) continue;
+            int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
+            if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text))
+                return new OwnerMember(kind, owner.FuncStart + m);
+        }
+        if (ast.NestedTypes.Get(AstArena.NestedTypeKey(ownerDeclId, nameId)) is Some<int> nested) return new OwnerMember(MemberNestedType, nested.Value);
+        return new OwnerMember(MemberNone, -1);
+    }
+
+    // The nearest enclosing type that declares `nameId` as a member, type parameter, nested type or
+    // primary-constructor parameter, or -1. A bare name means that declaration or nothing.
+    public static int FindDeclaringOwner(int nameId, int ownerDeclId, in AstArena ast, in Interner names)
+    {
+        for (int d = ownerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+        {
+            TypeDecl owner = ast.Types[d];
+            if (FindOwnerMember(nameId, d, 0, 0, in ast, in names).Kind != MemberNone || HasPrimaryCtorParam(in owner, nameId, in ast)) return d;
+        }
+        return -1;
+    }
+
+    public static bool HasInstanceMember(int nameId, int declId, int callerOwnerDeclId, in AstArena ast, in Interner names, bool compilingStdItself)
+    {
+        TypeDecl owner = ast.Types[declId];
+        for (int f = 0; f < owner.FieldCount; f++)
+        {
+            FieldDecl fld = ast.Fields[owner.FieldStart + f];
+            if (fld.NameId == nameId && (fld.Flags & (DeclFlags.Static | DeclFlags.IsCapturedPrimaryParam)) == 0 &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fld.Flags, in ast, compilingStdItself)) return true;
+        }
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        int skip = DeclFlags.Static | DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
+        for (int m = 0; m < owner.FuncCount; m++)
+        {
+            FuncDecl fd = ast.Funcs[owner.FuncStart + m];
+            if ((fd.Flags & skip) != 0) continue;
+            int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
+            if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text) &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fd.Flags, in ast, compilingStdItself)) return true;
+        }
+        return false;
+    }
+
+    // In `Name.X`, a field, property or primary parameter called Name is a value and not the type Name,
+    // unless it is declared with that very type (C#'s Color Color rule). A property without a getter
+    // is never the type.
+    public static bool ValueHidesTypeName(int nameId, int ownerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        int d = FindDeclaringOwner(nameId, ownerDeclId, in ast, in names);
+        if (d < 0) return false;
+        TypeDecl owner = ast.Types[d];
+        OwnerMember member = FindOwnerMember(nameId, d, 0, 0, in ast, in names);
+        if (member.Kind == MemberMethod) return true;
+        int typeNode = -1;
+        if (member.Kind == MemberField) typeNode = ast.Fields[member.Index].TypeNode;
+        else if (member.Kind == MemberProperty)
+        {
+            FuncDecl accessor = ast.Funcs[member.Index];
+            // A setter's `value`, its last parameter, has the property's type.
+            typeNode = (accessor.Flags & DeclFlags.IsPropSet) != 0 ? ast.Params[accessor.ParamStart + accessor.ParamCount - 1].TypeNode : accessor.RetTypeNode;
+        }
+        else if (member.Kind == MemberNone)
+        {
+            for (int m = 0; m < owner.FuncCount; m++)
+            {
+                FuncDecl ctor = ast.Funcs[owner.FuncStart + m];
+                if (!IsPrimaryCtor(in ctor, in owner)) continue;
+                for (int p = 0; p < ctor.ParamCount; p++)
+                {
+                    if (ast.Params[ctor.ParamStart + p].NameId == nameId) typeNode = ast.Params[ctor.ParamStart + p].TypeNode;
+                }
+            }
+        }
+        if (typeNode < 0) return false;
+        AstNode type = ast.Nodes[typeNode];
+        if (type.Kind == AstKind.TypeNamed && type.A == nameId && type.C == 0)
+        {
+            TypeRefContext context = ast.TypeRefs[type.D];
+            return context.PrefixNsId >= 0 && !QualifiedNameIsBareType(nameId, in context, in ast, in names, in bctx);
+        }
+        // A keyword or an alias may also stand for the type the bare name finds, as in `int Int32`.
+        TryResolveConstTypeSyntaxInBinder(typeNode, d, in ast, in names, in bctx, out int primitive, out _, out _, out _, out int declared);
+        int named = LookupUnqualifiedTypeDecl(nameId, 0, owner.UnitKind, owner.NsId, d, owner.UsingExtraStart, owner.UsingCount, in ast, in names, in bctx);
+        if (declared >= 0 || named >= 0) return declared != named;
+        return !TryMapSystemPrimTypeName(names.Text(nameId), out int system) || primitive != system;
+    }
+
+    // Whether a member's qualified `Ns.Name` is the type a bare `Name` means there.
+    private static bool QualifiedNameIsBareType(int nameId, in TypeRefContext context, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        int declared = -1;
+        if (context.PrefixNsId == bctx.IdGlobalPrefix)
+        {
+            Option<int> rooted = bctx.AppGlobalTypeByNameArity.Get(PackNameArity(nameId, 0));
+            if (rooted.IsSome) declared = rooted.Unwrap();
+        }
+        else if (names.Text(context.PrefixNsId).StartsWith("global::"u8))
+        {
+            declared = LookupGlobalQualifiedTypeByBytes(nameId, 0, names.Text(context.PrefixNsId).Slice(8), context.UnitKind, in ast, in names, in bctx);
+        }
+        else
+        {
+            declared = LookupQualifiedTypeDecl(nameId, 0, context.PrefixNsId, context.UnitKind, context.CurrentNsId, context.EnclosingOwnerDeclId, context.UsingExtraStart, context.UsingCount, in ast, in names, in bctx);
+        }
+        return declared == LookupUnqualifiedTypeDecl(nameId, 0, context.UnitKind, context.CurrentNsId, context.EnclosingOwnerDeclId, context.UsingExtraStart, context.UsingCount, in ast, in names, in bctx);
+    }
+
+    // Whether a declaration of some namespace level, from the caller's out to `hitNs`, comes before the
+    // `using static` member found there. Asked only after a hit, so a miss never scans the types.
+    public static bool ImportIsHidden(
+        int nameId,
+        int currentNsId,
+        int hitNs,
+        int usingStart,
+        int usingCount,
+        in AstArena ast,
+        in Interner names,
+        in BinderCtx bctx)
+    {
+        int step = 0;
+        while (TryStepEnclosingNamespace(currentNsId, ref step, in ast, in names, out int nsCursor))
+        {
+            if (NamespaceHidesValue(nameId, nsCursor, usingStart, usingCount, in ast, in names, in bctx)) return true;
+            if (nsCursor == hitNs) break;
+        }
+        return false;
+    }
+
+    // At one namespace level, `nameId` names a top-level statement's local, a type, a child namespace,
+    // an alias or an imported type. All come before `using static` members, and none is a value.
+    private static bool NamespaceHidesValue(
+        int nameId,
+        int nsCursor,
+        int usingStart,
+        int usingCount,
+        in AstArena ast,
+        in Interner names,
+        in BinderCtx bctx)
+    {
+        if (nsCursor < 0 && TopLevelDeclares(nameId, in ast)) return true;
+        if (ast.TopTypes.Get(AstArena.NestedTypeKey(nsCursor, nameId)).IsSome) return true;
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        ReadOnlySpan<byte> ns = nsCursor >= 0 ? names.Text(nsCursor) : ""u8;
+        int prefix = nsCursor >= 0 ? ns.Length + 1 : 0;
+        for (int i = 0; i < ast.DeclaredNamespaces.Count; i++)
+        {
+            ReadOnlySpan<byte> full = names.Text(ast.DeclaredNamespaces[i]);
+            if (full.Length < prefix + text.Length || (nsCursor >= 0 && (!full.StartsWith(ns) || full[ns.Length] != (byte)'.'))) continue;
+            ReadOnlySpan<byte> rest = full.Slice(prefix);
+            if (rest.StartsWith(text) && (rest.Length == text.Length || rest[text.Length] == (byte)'.')) return true;
+        }
+        for (int u = 0; u < usingCount; u++)
+        {
+            int uIdx = ast.Extra[usingStart + u];
+            if (uIdx < 0 || uIdx >= ast.Usings.Count) continue;
+            UsingEntry ue = ast.Usings[uIdx];
+            if (ue.EnclosingNsId != nsCursor) continue;
+            if (ue.Kind == UsingKinds.Alias && ue.AliasOrNsId == nameId) return true;
+            if (ue.Kind != UsingKinds.Namespace) continue;
+            int imported = uIdx < bctx.UsingBoundKind.Count && bctx.UsingBoundKind[uIdx] == 1 ? bctx.UsingBoundId[uIdx] : ue.AliasOrNsId;
+            if (imported >= 0 && ast.TopTypes.Get(AstArena.NestedTypeKey(imported, nameId)).IsSome) return true;
+        }
+        return false;
+    }
+
+    // Whether `using static` brings in a static method, property or nested type under this name that
+    // the caller can access.
+    public static bool ImportsNonConstant(int nameId, int staticDeclId, int callerOwnerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        TypeDecl owner = ast.Types[staticDeclId];
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        int skip = DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign | DeclFlags.IsExtension;
+        for (int m = 0; m < owner.FuncCount; m++)
+        {
+            FuncDecl fd = ast.Funcs[owner.FuncStart + m];
+            if ((fd.Flags & skip) != 0 || (fd.Flags & DeclFlags.Static) == 0) continue;
+            int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
+            if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text) &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, staticDeclId, fd.Flags, in ast, in bctx)) return true;
+        }
+        if (ast.NestedTypes.Get(AstArena.NestedTypeKey(staticDeclId, nameId)) is Some<int> nested)
+            return IsMemberAccessibleFrom(callerOwnerDeclId, staticDeclId, ast.Types[nested.Value].Flags, in ast, in bctx);
+        return false;
+    }
+
+    public static bool TopLevelDeclares(int nameId, in AstArena ast)
+    {
+        return ast.TopNames.Get(nameId).IsSome;
+    }
 
     // C#'s member declaration space of one type: one declaration per name,
     // except overloads of methods, constructors and indexers with different
@@ -6608,7 +6873,7 @@ public static class DeclBinder
         {
             FieldDecl fld = ast.Fields[td.FieldStart + f];
             // Captured primary-constructor parameters are synthesized storage, not declarations.
-            if (names.Text(fld.NameId).StartsWith("__pctor_"u8)) continue;
+            if ((fld.Flags & DeclFlags.IsCapturedPrimaryParam) != 0) continue;
             memberNames.Push(fld.NameId); memberKinds.Push(MemberField); memberToks.Push(fld.TokIdx); memberArity.Push(0);
         }
         for (int m = 0; m < td.FuncCount; m++)
