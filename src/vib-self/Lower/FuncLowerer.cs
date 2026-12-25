@@ -102,6 +102,9 @@ public struct FuncLowerCtx
     public Vec<byte> SourceReadonlyLocals;
     // Temps holding a copy of a wrapper payload; a ref into one is left to the escape check (VIB007, as in Stage-0).
     public Vec<int> PayloadCopyTemps;
+    // The expression about to be lowered where Stage-0 reads a wrapper payload into a temporary (a method or getter
+    // receiver, the base of a field), so a mutation there changes the copy and not the readonly wrapper field.
+    public int CopiedPayloadExpr;
     public Vec<VarBinding> Vars;
     public Vec<VarBinding> EnclosingBindings;
     public Vec<int> HoistedConstantTokens;
@@ -175,6 +178,7 @@ public struct FuncLowerCtx
         Locals = new Vec<MirLocal>(16);
         SourceReadonlyLocals = new Vec<byte>(16);
         PayloadCopyTemps = new Vec<int>();
+        CopiedPayloadExpr = -1;
         Vars = new Vec<VarBinding>(16);
         EnclosingBindings = new Vec<VarBinding>();
         HoistedConstantTokens = new Vec<int>();
@@ -4432,6 +4436,7 @@ public static class FuncLowerer
             var emptyM = new Vec<int>();
             int gInst = DeclBinder.EnsureFuncInstance(getEnumFId, collType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
             PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
+            fctx.CopiedPayloadExpr = SkipUncheckedContexts(collExpr, in ast, out _);
             int recvPl = LowerPlaceOrTemp(collExpr, collType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int viewOp = EmitZeroArgInstanceCall(gInst, recvPl, collType, -1, tokIdx, ref fctx, in types, ref mir);
             int viewTmp = fctx.NewTemp(viewTypeId, tokIdx, ref mir);
@@ -4874,11 +4879,14 @@ public static class FuncLowerer
     }
 
     // SPEC 3.1: `Some.Value`, `Ok.Value` and `Err.Error` are readonly fields, so a value payload is never mutated
-    // through them. A class payload is a reference and stays mutable.
+    // through them. A class payload is a reference and stays mutable. As Stage-0 does, this refuses only a change
+    // of the payload itself (see `CopiedPayloadExpr`).
     private static bool IsReadonlyValuePayload(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
         in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
     {
-        AstNode n = ast.Nodes[SkipUncheckedContexts(exprId, in ast, out _)];
+        int target = SkipUncheckedContexts(exprId, in ast, out _);
+        if (target == fctx.CopiedPayloadExpr) return false;
+        AstNode n = ast.Nodes[target];
         if (n.Kind != AstKind.ExprMember || (n.B != bctx.IdValue && n.B != bctx.IdError)) return false;
         int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         TypeInfo wrapper = types.Items[wrapperType];
@@ -6744,9 +6752,13 @@ public static class FuncLowerer
             EvaluateNominalPatternMustMay(patNodeId, scrutType, !nullable, ref fctx, in ast, in ta, in names, ref bctx, ref types, out bool mustNull, out bool mayNull);
             impossible = !mayNonNull && !mayNull;
             full = mustNonNull && mustNull;
-            // A constant string is never null, so a pattern that only null matches never matches it.
-            if (!mayNonNull && scrutType == TypeIds.Str)
+            // A constant string is never null, so the non-null answer alone decides it (CS8793, CS8519). A pattern
+            // that declares a name is left open: it reports nothing and keeps both edges.
+            if (scrutType == TypeIds.Str && (mustNonNull || !mayNonNull) && (pat.Kind != AstKind.PatDecl || (pat.B < 0 && pat.D == 0)))
+            {
                 constantKnown = TryEvalStringConstCode(scrutExprId, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, ref bctx, in types, out _);
+                constantMatches = constantKnown && mustNonNull;
+            }
         }
         if (TryGetSourceSwitchConstant(scrutExprId, scrutType, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out ulong value, out bool isNaN))
             constantKnown = TryMatchSourceSwitchConstant(patNodeId, scrutType, value, isNaN, fctx.EnclosingOwnerDeclId, ref fctx, in ast, in ta, in names, ref bctx, ref types, out constantMatches);
@@ -6772,7 +6784,9 @@ public static class FuncLowerer
                 {
                     if (target != scrutType)
                         diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[scrutExprId].TokIdx], "C# warning CS0184 is not permitted in Vibranium: The given expression is never of the provided type."u8);
-                    else if ((scrutType != TypeIds.Str && types.Items[scrutType].Kind != TypeKinds.Class) || ast.Nodes[scrutExprId].Kind == AstKind.ExprStrLit)
+                    else if (scrutType == TypeIds.Str
+                        ? TryEvalStringConstCode(scrutExprId, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, ref bctx, in types, out _)
+                        : types.Items[scrutType].Kind != TypeKinds.Class)
                         diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[scrutExprId].TokIdx], "C# warning CS0183 is not permitted in Vibranium: The given expression is always of the provided type."u8);
                 }
             }
@@ -10305,6 +10319,7 @@ public static class FuncLowerer
                     int fIdx = FindInstanceFieldIndex(baseType, n.B, in types);
                     if (fIdx >= 0)
                     {
+                        fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                         int basePl = LowerPlaceOrTemp(n.A, baseType, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         MirPlace bp = mir.Places[basePl];
                         ConcreteField cf = types.Fields[bti.FieldStart + fIdx];
@@ -10914,6 +10929,7 @@ public static class FuncLowerer
                 PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], instRecvT, in ast, in types, bctx.IdDispose);
                 bool useTwoPhase = recvMode == PassMode.ThisMut && (argCount > 0 || isTwoPhase);
                 int outerRead = BeginWrapperRead(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                fctx.CopiedPayloadExpr = SkipUncheckedContexts(callee.A, in ast, out _);
                 int recvPl = LowerPlaceOrTemp(callee.A, instRecvT, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int recvWrapper = EndWrapperRead(outerRead, ref fctx);
                 if (argCount > 0)
@@ -10953,6 +10969,7 @@ public static class FuncLowerer
         twoPhase = mut && (count > 0 || requestedTwoPhase);
         bool enclosing = (entry.Flags & GenericBindFlags.IsUserCallOnEnclosing) != 0;
         int outerRead = BeginWrapperRead(enclosing ? -1 : callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        if (!enclosing) fctx.CopiedPayloadExpr = SkipUncheckedContexts(callee.A, in ast, out _);
         int place = enclosing
             ? mir.AddPlaceLocal(fctx.ThisLocalId, owner)
             : LowerPlaceOrTemp(callee.A, owner, mut, twoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -12355,6 +12372,7 @@ public static class FuncLowerer
                 int gInst = DeclBinder.EnsureFuncInstance(propGet, recvType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
                 PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
                 int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                if ((ast.Funcs[propGet].Flags & DeclFlags.ReturnsByRef) == 0) fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                 int recvPl = LowerPlaceOrTemp(n.A, recvType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int wrapper = EndWrapperRead(outerRead, ref fctx);
                 int hold = HoldPayloadReceiver(wrapper, gInst, 0, tokIdx, ref fctx, in ast, in types, in mir);
@@ -12827,6 +12845,7 @@ public static class FuncLowerer
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], recvType, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut && argCount > 0;
                     int outerRead = BeginWrapperRead(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                    fctx.CopiedPayloadExpr = SkipUncheckedContexts(callee.A, in ast, out _);
                     int recvPl = LowerPlaceOrTemp(callee.A, recvType, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     int recvWrapper = EndWrapperRead(outerRead, ref fctx);
                     if (argCount > 0)
@@ -17927,9 +17946,23 @@ public static class FuncLowerer
 
 
 
-        int lOp = LowerExprAsOperand(n.B, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        lOp = MaterializeByValueCallArgIfNeeded(lOp, true, ast.Nodes[n.B].TokIdx, ref fctx, in types, ref mir);
-        int rOp = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        // In `==` and `!=` a `default` literal takes the other operand's type. It has no effects, so on the left it
+        // can be lowered second.
+        bool isEquality = op == TokKind.EqEq || op == TokKind.BangEq;
+        int lOp;
+        int rOp;
+        if (isEquality && IsTargetTypedDefault(n.B, in ast) && !IsTargetTypedDefault(n.C, in ast))
+        {
+            rOp = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            lOp = LowerExprAsOperand(n.B, mir.Operands[rOp].TypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
+        else
+        {
+            lOp = LowerExprAsOperand(n.B, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            lOp = MaterializeByValueCallArgIfNeeded(lOp, true, ast.Nodes[n.B].TokIdx, ref fctx, in types, ref mir);
+            int rExpected = isEquality && IsTargetTypedDefault(n.C, in ast) ? mir.Operands[lOp].TypeId : -1;
+            rOp = LowerExprAsOperand(n.C, rExpected, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
         int lType = mir.Operands[lOp].TypeId;
         int rType = mir.Operands[rOp].TypeId;
 

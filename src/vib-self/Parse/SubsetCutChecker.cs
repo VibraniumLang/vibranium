@@ -1212,6 +1212,10 @@ public static class SubsetCutChecker
             ReadOnlySpan<byte> wanted = path.AsUtf8();
             int owner = OwnerAt(node.TokIdx, in ast, in ta, in context);
             int current = owner >= 0 ? ast.Types[owner].NsId : -1;
+            // `global::N.C` starts at the root, not at the enclosing namespaces.
+            int head = node.A;
+            while (ast.Nodes[head].Kind == AstKind.ExprMember) head = ast.Nodes[head].A;
+            if (ast.Nodes[head].D == 1) current = -1;
             int step = 0;
             while (DeclBinder.TryStepEnclosingNamespace(current, ref step, in ast, in names, out int level))
             {
