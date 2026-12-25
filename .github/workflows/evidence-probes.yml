@@ -1,0 +1,48 @@
+name: Evidence Probes
+
+# Records what each compiler does with the programs of old open findings. Temporary branches only; never merged.
+on:
+  push:
+    branches:
+      - "tmp/probes*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probes:
+    name: Probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Build the compilers and the conformance tool
+        run: |
+          set -euo pipefail
+          ./eng/conformance/run-conformance.sh features > /dev/null
+
+      - name: Run the probes
+        run: |
+          set -euo pipefail
+          python3 eng/evidence/probes.py --out "$RUNNER_TEMP/probes"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: probes
+          path: "${{ runner.temp }}/probes"
+          if-no-files-found: error
+          overwrite: true
+

@@ -1,0 +1,2 @@
+WriteLine(P);
+struct P { }
