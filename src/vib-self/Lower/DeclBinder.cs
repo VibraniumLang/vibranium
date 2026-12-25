@@ -835,7 +835,7 @@ public static class DeclBinder
                 if (expr.Kind == AstKind.ExprDefault && expr.A >= 0 &&
                     (ast.Nodes[expr.A].Kind == AstKind.TypeArray ||
                      (TryResolveConstTypeSyntaxInBinder(expr.A, fd.LifetimeLexicalOwner, in ast, in names, in bctx,
-                         out int target, out _, out _, out _) && target == TypeIds.Str)))
+                         out int target, out _, out _, out _, out _) && target == TypeIds.Str)))
                 {
                     // Typed string or array default is a null name; the parser handles bare default.
                     diags.ReportTok(VibCodes.NullOrZeroUnsafe, ta.Tokens[expr.TokIdx], "LifetimeOf cannot use a null name or array."u8);
@@ -1341,12 +1341,14 @@ public static class DeclBinder
         out int primTypeId,
         out int enumDeclId,
         out bool isAmbiguous,
-        out bool isRefClassOrObject)
+        out bool isRefClassOrObject,
+        out int declId)
     {
         primTypeId = TypeIds.Error;
         enumDeclId = -1;
         isAmbiguous = false;
         isRefClassOrObject = false;
+        declId = -1;
         if (typeNode < 0) return false;
         AstNode n = ast.Nodes[typeNode];
         if (n.Kind == AstKind.TypePrim)
@@ -1374,7 +1376,6 @@ public static class DeclBinder
             ? ast.TypeRefs[n.D]
             : new TypeRefContext(-1, ownerDeclId >= 0 ? ast.Types[ownerDeclId].UnitKind : UnitKinds.App, ownerDeclId >= 0 ? ast.Types[ownerDeclId].NsId : -1, ownerDeclId, ownerDeclId >= 0 ? ast.Types[ownerDeclId].UsingExtraStart : 0, ownerDeclId >= 0 ? ast.Types[ownerDeclId].UsingCount : 0);
 
-        int declId = -1;
         if (trc.PrefixNsId >= 0)
         {
             if (trc.PrefixNsId == bctx.IdGlobalPrefix)
@@ -1814,7 +1815,7 @@ public static class DeclBinder
         {
             return ConstEvalVal.MakeEnum(ownerDeclId, fd.ConstVal);
         }
-        if (TryResolveConstTypeSyntaxInBinder(fd.TypeNode, ownerDeclId, in ast, in names, in bctx, out int primT, out int enumDecl, out _, out _))
+        if (TryResolveConstTypeSyntaxInBinder(fd.TypeNode, ownerDeclId, in ast, in names, in bctx, out int primT, out int enumDecl, out _, out _, out _))
         {
             if (enumDecl >= 0) return ConstEvalVal.MakeEnum(enumDecl, fd.ConstVal);
             if (primT == TypeIds.Bool) return ConstEvalVal.MakeBool(fd.ConstVal != 0);
@@ -1972,7 +1973,7 @@ public static class DeclBinder
                 {
                     return ConstEvalVal.MakeDefaultLiteral();
                 }
-                if (TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int defPrim, out int defEnum, out bool defAmb, out bool defIsRefClass))
+                if (TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int defPrim, out int defEnum, out bool defAmb, out bool defIsRefClass, out _))
                 {
                     if (defPrim == TypeIds.Str)
                     {
@@ -2365,7 +2366,7 @@ public static class DeclBinder
 
             case AstKind.ExprCast:
             {
-                if (!TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int dstPrim, out int dstEnum, out bool castAmb, out _))
+                if (!TryResolveConstTypeSyntaxInBinder(n.A, currentOwnerDeclId, in ast, in names, in bctx, out int dstPrim, out int dstEnum, out bool castAmb, out _, out _))
                 {
                     if (castAmb && emitDiags)
                     {
@@ -6668,10 +6669,26 @@ public static class DeclBinder
         return -1;
     }
 
-    public static bool HasInstanceMember(int nameId, int declId, in AstArena ast, in Interner names)
+    public static bool HasInstanceMember(int nameId, int declId, int callerOwnerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
-        int kind = FindOwnerMember(nameId, declId, DeclFlags.Static, 0, in ast, in names).Kind;
-        return kind == MemberField || kind == MemberProperty || kind == MemberMethod;
+        TypeDecl owner = ast.Types[declId];
+        for (int f = 0; f < owner.FieldCount; f++)
+        {
+            FieldDecl fld = ast.Fields[owner.FieldStart + f];
+            if (fld.NameId == nameId && (fld.Flags & (DeclFlags.Static | DeclFlags.IsCapturedPrimaryParam)) == 0 &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fld.Flags, in ast, in bctx)) return true;
+        }
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        int skip = DeclFlags.Static | DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
+        for (int m = 0; m < owner.FuncCount; m++)
+        {
+            FuncDecl fd = ast.Funcs[owner.FuncStart + m];
+            if ((fd.Flags & skip) != 0) continue;
+            int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
+            if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text) &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fd.Flags, in ast, in bctx)) return true;
+        }
+        return false;
     }
 
     // In `Name.X`, a field, property or primary parameter called Name is a value and not the type Name,
@@ -6688,9 +6705,9 @@ public static class DeclBinder
         if (member.Kind == MemberField) typeNode = ast.Fields[member.Index].TypeNode;
         else if (member.Kind == MemberProperty)
         {
-            OwnerMember getter = FindOwnerMember(nameId, d, DeclFlags.IsPropSet, 0, in ast, in names);
-            if (getter.Kind != MemberProperty) return true;
-            typeNode = ast.Funcs[getter.Index].RetTypeNode;
+            FuncDecl accessor = ast.Funcs[member.Index];
+            // A setter's `value`, its last parameter, has the property's type.
+            typeNode = (accessor.Flags & DeclFlags.IsPropSet) != 0 ? ast.Params[accessor.ParamStart + accessor.ParamCount - 1].TypeNode : accessor.RetTypeNode;
         }
         else if (member.Kind == MemberNone)
         {
@@ -6706,9 +6723,16 @@ public static class DeclBinder
         }
         if (typeNode < 0) return false;
         AstNode type = ast.Nodes[typeNode];
-        if (type.Kind != AstKind.TypeNamed || type.A != nameId || type.C != 0) return true;
-        TypeRefContext context = ast.TypeRefs[type.D];
-        return context.PrefixNsId >= 0 && !QualifiedNameIsBareType(nameId, in context, in ast, in names, in bctx);
+        if (type.Kind == AstKind.TypeNamed && type.A == nameId && type.C == 0)
+        {
+            TypeRefContext context = ast.TypeRefs[type.D];
+            return context.PrefixNsId >= 0 && !QualifiedNameIsBareType(nameId, in context, in ast, in names, in bctx);
+        }
+        // A keyword or an alias may also stand for the type the bare name finds, as in `int Int32`.
+        TryResolveConstTypeSyntaxInBinder(typeNode, d, in ast, in names, in bctx, out int primitive, out _, out _, out _, out int declared);
+        int named = LookupUnqualifiedTypeDecl(nameId, 0, owner.UnitKind, owner.NsId, d, owner.UsingExtraStart, owner.UsingCount, in ast, in names, in bctx);
+        if (declared >= 0 || named >= 0) return declared != named;
+        return !TryMapSystemPrimTypeName(names.Text(nameId), out int system) || primitive != system;
     }
 
     // Whether a member's qualified `Ns.Name` is the type a bare `Name` means there.
@@ -6795,7 +6819,7 @@ public static class DeclBinder
     {
         TypeDecl owner = ast.Types[staticDeclId];
         ReadOnlySpan<byte> text = names.Text(nameId);
-        int skip = DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
+        int skip = DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign | DeclFlags.IsExtension;
         for (int m = 0; m < owner.FuncCount; m++)
         {
             FuncDecl fd = ast.Funcs[owner.FuncStart + m];

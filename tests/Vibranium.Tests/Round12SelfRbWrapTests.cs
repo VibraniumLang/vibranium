@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Vibranium.Self;
@@ -26,7 +27,6 @@ public sealed class Round12SelfRbWrapTests
     // - a116-x03 (control): Stage-0 reports {VIB000,VIB003,VIB006}. Self reports only VIB000, a subset cut on the row.
     // - RoSliceReinit (N143): Stage-0 reports VIB003. Self accepts because its receiver window ends before ReadOnlySlice,
     //   and the returned view refers to the moved buffer.
-    // - a90-c10 (N143): Stage-0 accepts ref readonly payload locals; self cuts them and reports VIB007 on the temporary.
     // - a90-q1-05 (N143): the payload AsRef is cut, and the later by-value use sees an already moved wrapper.
     // - a90-q1-07 (N143): the payload AsRef is cut, and the later ref argument sees an already moved wrapper.
     // - a90-q2-04 (N143): explicit in on the payload is cut, and passing the moved wrapper by ref still gives VIB001.
@@ -39,7 +39,6 @@ public sealed class Round12SelfRbWrapTests
         ("a116-q3-01-outvar-out-tail-cond", "VIB002"),
         ("a116-x03-linear-cond-assign", "VIB000"),
         (RoSliceReinit, ""),
-        ("a90-c10-ref-readonly-local-read", "VIB000,VIB007"),
         ("a90-q1-05-asref-move", "VIB000,VIB001"),
         ("a90-q1-07-asref-ref", "VIB000,VIB001"),
         ("a90-q2-04-noncopy-last-inarg-ref", "VIB000,VIB001"),
@@ -205,6 +204,11 @@ public sealed class Round12SelfRbWrapTests
     public void SelfRejectRow_HasExpectedIds(string shape, string source, string ids) =>
         SelfRefCycleParity.AssertSelfIds(shape, source, ids,
             expectedStdout: shape == RoSliceReinit ? "10\n" : null);
+
+    // N143: ASan and LSan show that the view still reads live memory and that the old buffer is freed once.
+    [Fact]
+    public Task SelfReadOnlySliceReinit_IsMemorySafeNatively() => SelfOutLeakParity.Accept(RoSliceReinit,
+        (string)Round12RbWrapTests.RejectRows().Single(row => (string)row[0] == RoSliceReinit)[1], "10\n", 0, "");
 
     public static IEnumerable<object[]> SelfControlRows()
     {

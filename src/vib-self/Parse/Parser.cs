@@ -139,7 +139,11 @@ public static class Parser
         for (int i = 0; i < ast.Types.Count; i++)
         {
             TypeDecl td = ast.Types[i];
-            if (td.TypeParamCount != 0) continue;
+            if (td.TypeParamCount != 0)
+            {
+                if (td.OwnerDeclId >= 0) ast.GenericNestedTypes.Set(AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId), i);
+                continue;
+            }
             if (td.OwnerDeclId >= 0)
             {
                 long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
@@ -1296,9 +1300,9 @@ public static class Parser
     }
 
     // The nearest using alias of a simple type name, or -1. Namespaces are tried from
-    // the inner one out, a file alias before a global one, and only a declared type
-    // hides the alias. Imported types (`using N;`, `using static`) and type parameters
-    // are not considered, so this is not the binder's full lookup.
+    // the inner one out and a file alias before a global one; a declared type, or one
+    // imported by a nearer `using N;`, hides the alias. `using static` types are not
+    // considered and type parameters are the caller's, so this is not the binder's lookup.
     private static int FindTypeAlias(int name, in TypeRefContext context, in AstArena ast, in Interner names, out int hiding)
     {
         hiding = -1;
@@ -1319,8 +1323,8 @@ public static class Parser
         return -1;
     }
 
-    // A nested type of an enclosing type, or a type of a namespace at least as near
-    // as the alias (given by the length of its name), hides the alias.
+    // A nested type of an enclosing type, a type of a namespace at least as near as the
+    // alias (given by the length of its name) or one imported nearer hides the alias.
     private static int FindHidingType(int name, in TypeRefContext context, int aliasScopeLength, in AstArena ast, in Interner names)
     {
         for (int owner = context.EnclosingOwnerDeclId; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
@@ -1342,6 +1346,13 @@ public static class Parser
                     AttributeScopeEquals(type.NsId, current.Slice(0, prefixLength), in names)) return i;
             }
             if (prefixLength == aliasScopeLength) break;
+            // A namespace import nearer than the alias hides it too.
+            for (int u = 0; u < context.UsingCount; u++)
+            {
+                UsingEntry entry = ast.Usings[ast.Extra[context.UsingExtraStart + u]];
+                if (entry.Kind == UsingKinds.Namespace && AttributeScopeEquals(entry.EnclosingNsId, current.Slice(0, prefixLength), in names) &&
+                    ast.TopTypes.Get(AstArena.NestedTypeKey(entry.AliasOrNsId, name)) is Some<int> imported) return imported.Value;
+            }
             prefixLength -= 1;
             while (prefixLength > 0 && current[prefixLength] != (byte)'.') prefixLength -= 1;
         }
@@ -4889,7 +4900,7 @@ public static class Parser
                 return ast.AddNode(AstKind.PatUnion, tokIdx, noneTypeNode, -1, 0, -1);
             }
             int uVarKind = ClassifyUnionVariantName(w);
-            if (uVarKind != 0)
+            if (uVarKind != 0 && PeekKind(in ctx, in ta, 1) != TokKind.Dot)
             {
                 return ParseUnionVariantPattern(ref ctx, in ta, ref names, ref ast, ref diags, tokIdx, uVarKind, inIsExpr);
             }

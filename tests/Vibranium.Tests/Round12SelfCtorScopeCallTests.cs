@@ -99,7 +99,34 @@ public sealed class Round12SelfCtorScopeCallTests
                 public static int Param(Status Status) => Status.Code();
             }
             """, "2\n2\n12\n"];
+        yield return ["unreachable-instance-overload-leaves-a-static-call", """
+            WriteLine(new H().R());
+            public class Color { public static int Make() => 1; private int Make(int x) => x; }
+            public class H { Color Color = new Color(); public int R() => Color.Make(); }
+            """, "1\n"];
+        yield return ["extension-call-on-a-constant-named-like-its-type", """
+            WriteLine(H.R());
+            public enum Status { Idle, Done }
+            public static class Ext { public static int Code(this Status s) => (int)s + 40; }
+            public static class H
+            {
+                const Status Status = Status.Done;
+                public static int R() => Status.Code();
+            }
+            """, "41\n"];
+        yield return ["generic-nested-type-of-a-value-named-like-its-type", """
+            WriteLine(new H().R());
+            public class Color { public static class Box<T> { public static int N() => 5; } }
+            public class H { Color Color = new Color(); public int R() => Color.Box<int>.N(); }
+            """, "5\n"];
     }
+
+    [Fact]
+    public void TypeTestOfAValueNamedLikeItsTypeIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-type-test", """
+        WriteLine(new P().F());
+        public enum Color { Red }
+        public class P { public Color Color; public int F() { Color c = Color; return c is Color ? 1 : 2; } }
+        """, "VIB000");
 
     [Theory]
     [MemberData(nameof(Accepted))]

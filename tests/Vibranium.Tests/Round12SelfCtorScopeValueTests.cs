@@ -184,6 +184,37 @@ public sealed class Round12SelfCtorScopeValueTests
                 static class T { public static int F() => K + 1; }
             }
             """, "4\n"];
+        yield return ["keyword-typed-members-named-like-their-type", """
+            WriteLine(new H().R());
+            WriteLine(new G().R());
+            WriteLine(new Cell(1).Cap());
+            WriteLine(new P().R());
+            public class H { public byte Byte => 7; public int R() => Byte.MaxValue + Byte; }
+            public class G { public byte Byte = 1; const int Top = Byte.MaxValue; public int R() { const int k = Byte.MaxValue; return k + Byte + Top; } }
+            public readonly struct Cell(long v)
+            {
+                public long Int64 => v;
+                public long Cap() => Int64.MaxValue;
+            }
+            public class P { public int Int32 => 4; public int R() { if (Int32.TryParse("7", out int n)) return n + Int32; return 0; } }
+            """, "262\n511\n9223372036854775807\n11\n"];
+        yield return ["alias-typed-and-set-only-members-named-like-their-type", """
+            using Paint = Lib.Color;
+            using Lib;
+            WriteLine(new H().R());
+            WriteLine(new S().R());
+            namespace Lib { public struct Color { public const int Red = 2; } }
+            public class H { public Paint Color => new Paint(); public int R() => Color.Red; }
+            public class S { public Color Color { set { } } public int R() => Color.Red; }
+            """, "2\n2\n"];
+        yield return ["imported-extension-method-is-not-a-second-name", """
+            using static Limits;
+            using static Ext;
+            WriteLine(T.F());
+            static class Limits { public const int Max = 9; }
+            static class Ext { public static int Max(this int x) => x; }
+            static class T { public static int F() => Max; }
+            """, "9\n"];
     }
 
     [Theory]
@@ -279,6 +310,12 @@ public sealed class Round12SelfCtorScopeValueTests
             static class K { }
             namespace App { static class T { public static int F() => /*at*/K; } }
             """, "CS0119", Unresolved];
+        yield return ["bare-call-of-an-imported-extension-method", """
+            using static Ext;
+            WriteLine(T.F());
+            static class Ext { public static int Max(this int x) => x; }
+            static class T { public static int F() => Max/*at*/(3); }
+            """, "CS0103", "Unsupported, unresolved, or inapplicable method call in Vibranium."];
     }
 
     [Theory]
