@@ -1,4 +1,4 @@
 # mode=trial: 4 jobs of 300 programs, one per profile, no evidence. mode=full: 16 jobs, 110,000 programs.
 # base_seed: any text; every job's seed is derived from it. Use a new one for each full run.
-mode=trial
-base_seed=v0.2-trial-1
+mode=full
+base_seed=v0.2-fuzz-final-3-497675d35bb9
