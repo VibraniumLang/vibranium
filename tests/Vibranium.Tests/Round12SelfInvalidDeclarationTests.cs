@@ -111,6 +111,15 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS0571", "", "var v = new P();\nWriteLine(v.get_X());\nstruct P { public int X => 1; }\n" };
         yield return new object[] { "CS0571", "", "var v = new P();\nv.set_X(2);\nstruct P { int _x; public int X { get => _x; [Mut] set => _x = value; } }\n" };
         yield return new object[] { "CS0571", "", "var v = new P();\nWriteLine(v.get_Item(0));\nstruct P { public int this[int i] => i; }\n" };
+        yield return new object[] { "CS0548", "(CS0548)", "WriteLine(1);\nstruct P { public int X { } }\n" };
+        // a member read or write is never a call of a method or indexer with the accessor's internal name
+        yield return new object[] { "CS1061", "", "var v = new P();\nWriteLine(v.Item);\nstruct P { public int this[int i] => i; }\n" };
+        yield return new object[] { "CS1061", "", "var v = new P();\nv.Item = 3;\nstruct P { int _x; public int this[int i] { get => _x; [Mut] set => _x = value; } }\n" };
+        yield return new object[] { "CS1061", "", "var v = new P();\nWriteLine(v.X);\nstruct P { public int get_X(int a) => a; }\n" };
+        yield return new object[] { "CS1061", "", "var v = new P();\nWriteLine(v.X);\nstruct P { public int get_X() => 2; }\n" };
+        yield return new object[] { "CS1061", "", "var v = new P();\nv.X = 3;\nstruct P { int _x; [Mut] public void set_X(int a) { _x = a; } }\n" };
+        yield return new object[] { "CS0117", "", "WriteLine(P.X);\nstatic class P { public static int get_X() => 2; }\n" };
+        yield return new object[] { "CS0103", "", "WriteLine(new P().F());\nstruct P { public int get_X(int a) => a; public int F() => X; }\n" };
         yield return new object[] { "CS0571", "", "WriteLine(P.get_X());\nstatic class P { public static int X => 1; }\n" };
         yield return new object[] { "CS0571", "", "var v = new P();\nWriteLine(v.F());\nstruct P { public int X => 1; public int F() => get_X(); }\n" };
         yield return new object[] { "CS1007", "(CS1007)", "WriteLine(1);\nstruct P { public int X { get => 1; get => 2; } }\n" };

@@ -3197,6 +3197,8 @@ public static class Parser
             }
         }
         Expect(ref ctx, in ta, TokKind.RBrace, ref diags, "Expected '}' after property accessors."u8);
+        if (accessorCount == 0)
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[memberTokIdx], "A property or indexer must have at least one accessor (CS0548)."u8);
         if (modifiedAccessors > 1)
             diags.ReportTok(VibCodes.Unsupported, modifiedTok, "Cannot specify accessibility modifiers for both accessors (CS0274)."u8);
         else if (modifiedAccessors == 1 && accessorCount == 1)

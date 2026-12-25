@@ -67,6 +67,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | Keeping a view of, or a reference to, a field of the new object in a constructor (`Span<int> s = Items.AsSpan();`, `ref int r = ref Items[0];`, `foreach (ref var e in Items)`). Work on a local and store it last | `VIB007` | accepted |
 | A local `OptionMut` cursor that keeps its head while it steps on and then reads the head (`var cur = list.AsMut(); OptionMut<Node> head = cur; if (head is not Some<Node>(var n)) return; cur = n.Next.AsMut(); WriteLine(n.V);`) | `VIB003` | accepted |
 | `await` as the name of a local, parameter or member outside async code, which C# allows. `vib-stage2` keeps `await` reserved, so choose another name | accepted | `VIB000` |
+| Reading a field of the new struct in its constructor before assigning it (`X = Y;` first). C# gives it its default value | accepted | `VIB001` |
 | A public or internal member whose type is less accessible than the member (C# reports CS0050 to CS0057), when the signature names that type through `global::` or through an alias of a constructed type (`using V = Vec<Hidden>;`) | the C# error | accepted |
 
 When both compilers reject a program, one of them can report an extra ID.

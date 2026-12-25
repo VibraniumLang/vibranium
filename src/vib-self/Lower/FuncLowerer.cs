@@ -2856,7 +2856,7 @@ public static class FuncLowerer
                         (types.Items[vTid].Kind == TypeKinds.Enum || types.Items[vTid].Kind == TypeKinds.Struct || types.Items[vTid].Kind == TypeKinds.Class) &&
                         types.Items[vTid].A == d && types.Items[vTid].C == 0 &&
                         FindInstanceFieldIndex(vTid, memberHintNameId, in types) < 0 &&
-                        FindMethodInType(d, MakePropGetterLookup(memberHintNameId, in ast, in names), 0, isStatic: false, in ast) < 0)
+                        FindPropertyAccessor(d, MakePropGetterLookup(memberHintNameId, in ast, in names), 0, isStatic: false, in ast) < 0)
                     {
                         resolvedDeclId = d;
                         return true;
@@ -7614,7 +7614,7 @@ public static class FuncLowerer
                     int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0) return types.Fields[types.Items[fctx.OwnerTypeId].FieldStart + fIdx].TypeId;
                     int ownerDecl = types.Items[fctx.OwnerTypeId].A;
-                    int propGet = FindMethodInType(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
+                    int propGet = FindPropertyAccessor(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
                     if (propGet >= 0)
                     {
                         return DeclBinder.ResolveTypeNode(ast.Funcs[propGet].RetTypeNode, fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
@@ -7624,7 +7624,7 @@ public static class FuncLowerer
                 {
                     if (d != selected) continue;
                     if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
-                    int sPropGet = FindMethodInType(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
+                    int sPropGet = FindPropertyAccessor(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0)
                     {
                         var subNames = new Vec<int>();
@@ -7736,7 +7736,7 @@ public static class FuncLowerer
                                 return DeclBinder.ResolveTypeNode(fd.TypeNode, empty.AsReadOnlySpan(), empty.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                             }
                         }
-                        int sProp = FindMethodInType(staticDeclId, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
+                        int sProp = FindPropertyAccessor(staticDeclId, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                         if (sProp >= 0)
                         {
                             var subNames = new Vec<int>();
@@ -7770,7 +7770,7 @@ public static class FuncLowerer
                 {
                     int fIdx = FindInstanceFieldIndex(recvT, n.B, in types);
                     if (fIdx >= 0) return types.Fields[rti.FieldStart + fIdx].TypeId;
-                    int propGet = FindMethodInType(rti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
+                    int propGet = FindPropertyAccessor(rti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
                     if (propGet >= 0)
                     {
                         var subNames = new Vec<int>();
@@ -8600,7 +8600,8 @@ public static class FuncLowerer
         return false;
     }
 
-    private static int FindMethodInType(int declId, int nameId, int paramCount, bool isStatic, in AstArena ast)
+    // The accessor of a property, never a method that happens to have its internal name or an indexer's accessor.
+    private static int FindPropertyAccessor(int declId, int nameId, int paramCount, bool isStatic, in AstArena ast)
     {
         if (nameId < 0 || declId < 0) return -1;
         TypeDecl td = ast.Types[declId];
@@ -8609,30 +8610,13 @@ public static class FuncLowerer
             int fId = td.FuncStart + m;
             FuncDecl fd = ast.Funcs[fId];
             bool fdStatic = (fd.Flags & DeclFlags.Static) != 0;
-            if (fd.NameId == nameId && fdStatic == isStatic && fd.ParamCount == paramCount)
-            {
-                return fId;
-            }
-        }
-        // Fallback for default-value optional parameter (e.g. `reportLinearErrors = true`)
-        for (int m = 0; m < td.FuncCount; m++)
-        {
-            int fId = td.FuncStart + m;
-            FuncDecl fd = ast.Funcs[fId];
-            bool fdStatic = (fd.Flags & DeclFlags.Static) != 0;
-            if (fd.NameId == nameId && fdStatic == isStatic && fd.ParamCount > paramCount)
+            if (fd.NameId == nameId && fdStatic == isStatic && fd.ParamCount == paramCount &&
+                (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 && (fd.Flags & DeclFlags.IsIndexer) == 0)
             {
                 return fId;
             }
         }
         return -1;
-    }
-
-    private static int FindMethodAnyStaticness(int declId, int nameId, int paramCount, in AstArena ast)
-    {
-        int inst = FindMethodInType(declId, nameId, paramCount, isStatic: false, in ast);
-        if (inst >= 0) return inst;
-        return FindMethodInType(declId, nameId, paramCount, isStatic: true, in ast);
     }
 
     private static void InstantiateResolvedStaticTarget(
@@ -9291,7 +9275,7 @@ public static class FuncLowerer
     private static int FindStaticRefGetter(int nameId, int selected, in FuncLowerCtx fctx, in AstArena ast, in Interner names)
     {
         if (selected < 0 || (selected != fctx.EnclosingOwnerDeclId && ast.Types[selected].TypeParamCount > 0)) return -1;
-        int getter = FindMethodInType(selected, MakePropGetterLookup(nameId, in ast, in names), 0, isStatic: true, in ast);
+        int getter = FindPropertyAccessor(selected, MakePropGetterLookup(nameId, in ast, in names), 0, isStatic: true, in ast);
         return getter >= 0 && (ast.Funcs[getter].Flags & DeclFlags.ReturnsByRef) != 0 ? getter : -1;
     }
 
@@ -9393,8 +9377,8 @@ public static class FuncLowerer
                     }
                     if (!foundOnType && (td.TypeParamCount == 0 || stTid >= 0))
                     {
-                        int pGet = propGetLookup >= 0 ? FindMethodInType(stDeclId, propGetLookup, 0, isStatic: true, in ast) : -1;
-                        int pSet = propSetLookup >= 0 ? FindMethodInType(stDeclId, propSetLookup, 1, isStatic: true, in ast) : -1;
+                        int pGet = propGetLookup >= 0 ? FindPropertyAccessor(stDeclId, propGetLookup, 0, isStatic: true, in ast) : -1;
+                        int pSet = propSetLookup >= 0 ? FindPropertyAccessor(stDeclId, propSetLookup, 1, isStatic: true, in ast) : -1;
                         bool getVis = pGet >= 0 && IsAccessibleFuncFromCaller(pGet, ref fctx, in ast, in bctx);
                         bool setVis = pSet >= 0 && IsAccessibleFuncFromCaller(pSet, ref fctx, in ast, in bctx);
                         // A method or nested type found here is no value, and it still ends the search.
@@ -10005,7 +9989,7 @@ public static class FuncLowerer
         for (int pass = 0; pass < 2; pass++)
         {
             int propGetId = pass == 0 ? bctx.IdGetLength : bctx.IdGetCount;
-            int gId = FindMethodInType(ti.A, propGetId, 0, isStatic: false, in ast);
+            int gId = FindPropertyAccessor(ti.A, propGetId, 0, isStatic: false, in ast);
             if (gId >= 0 && IsAccessibleFuncFromCaller(gId, ref fctx, in ast, in bctx) &&
                 (ast.Funcs[gId].Flags & DeclFlags.ReturnsByRef) == 0 &&
                 IsDeclaredInt32(ast.Funcs[gId].RetTypeNode, ownerTypeId, in ast, in ta, in names, ref bctx, ref types))
@@ -10328,7 +10312,7 @@ public static class FuncLowerer
                         }
                     }
                     int ownerDecl = types.Items[fctx.OwnerTypeId].A;
-                    int propGet = FindMethodInType(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
+                    int propGet = FindPropertyAccessor(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
                     if (propGet >= 0 && fctx.ThisLocalId >= 0 && (ast.Funcs[propGet].Flags & DeclFlags.ReturnsByRef) != 0)
                     {
                         var emptyM = new Vec<int>();
@@ -10399,7 +10383,7 @@ public static class FuncLowerer
             {
                 if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stPlDecl, out int stPlTid, memberHintNameId: n.B) && stPlDecl >= 0)
                 {
-                    int sPropGet = FindMethodInType(stPlDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
+                    int sPropGet = FindPropertyAccessor(stPlDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx) &&
                         (ast.Funcs[sPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
                     {
@@ -10451,7 +10435,7 @@ public static class FuncLowerer
                         projs.Push(new MirProj(MirProjKinds.Field, fIdx, cf.TypeId, -1, pFlags));
                         return mir.AddPlace(bp.LocalId, projs.AsReadOnlySpan(), cf.TypeId);
                     }
-                    int propGet = FindMethodInType(bti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
+                    int propGet = FindPropertyAccessor(bti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
                     if (propGet >= 0 && IsAccessibleFuncFromCaller(propGet, ref fctx, in ast, in bctx) &&
                         (ast.Funcs[propGet].Flags & DeclFlags.ReturnsByRef) != 0)
                     {
@@ -10824,7 +10808,7 @@ public static class FuncLowerer
                     return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
-                int propGet = FindMethodInType(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
+                int propGet = FindPropertyAccessor(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
                 if (propGet >= 0 && (ast.Funcs[propGet].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
                     return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -10844,7 +10828,7 @@ public static class FuncLowerer
         {
             if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stLpDecl, out _, memberHintNameId: n.B) && stLpDecl >= 0)
             {
-                int sPropGet = FindMethodInType(stLpDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
+                int sPropGet = FindPropertyAccessor(stLpDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                 if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx) &&
                     (ast.Funcs[sPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
@@ -10868,7 +10852,7 @@ public static class FuncLowerer
                     }
                     return fieldPlace;
                 }
-                int propGet = FindMethodInType(bti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
+                int propGet = FindPropertyAccessor(bti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
                 if (propGet >= 0 && IsAccessibleFuncFromCaller(propGet, ref fctx, in ast, in bctx) &&
                     (ast.Funcs[propGet].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
@@ -11313,7 +11297,7 @@ public static class FuncLowerer
                         return ConvertOperandIfNeeded(op, expectedTypeId, tokIdx, ref fctx, in ast, in ta, in names, in bctx, in types, ref mir, ref diags, exprId, diags.Items.Count > diagCountBefore);
                     }
                     int ownerDecl = types.Items[fctx.OwnerTypeId].A;
-                    int propGet = FindMethodInType(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
+                    int propGet = FindPropertyAccessor(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
                     if (propGet >= 0 && fctx.IsCtor)
                     {
                         diags.ReportTok(VibCodes.NullOrZeroUnsafe, tok, "Cannot access, capture, or call members on 'this' before constructor finishes initializing all fields."u8);
@@ -11332,7 +11316,7 @@ public static class FuncLowerer
                 {
                     if (d != selected) continue;
                     if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
-                    int sPropGet = FindMethodInType(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
+                    int sPropGet = FindPropertyAccessor(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0)
                     {
                         var emptyM = new Vec<int>();
@@ -12322,7 +12306,7 @@ public static class FuncLowerer
                             return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, resT, tokIdx));
                         }
                     }
-                    int sPropGet = FindMethodInType(stDeclId, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
+                    int sPropGet = FindPropertyAccessor(stDeclId, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx))
                     {
                         var emptyM = new Vec<int>();
@@ -12498,7 +12482,7 @@ public static class FuncLowerer
                 return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, fPl, 0, mir.Places[fPl].TypeId, tokIdx,
                     SourceExpressionStartToken(exprId, in ast)));
             }
-            int propGet = FindMethodInType(rti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
+            int propGet = FindPropertyAccessor(rti.A, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: false, in ast);
             if (propGet >= 0 && IsAccessibleFuncFromCaller(propGet, ref fctx, in ast, in bctx))
             {
                 var emptyM = new Vec<int>();
@@ -17262,8 +17246,8 @@ public static class FuncLowerer
                 setBuf.Append(names.Text(lhs.A));
                 int setNameId = names.Intern(setBuf.AsUtf8());
 
-                int pGet = FindMethodInType(ownerDecl, getNameId, 0, isStatic: false, in ast);
-                int pSet = FindMethodInType(ownerDecl, setNameId, 1, isStatic: false, in ast);
+                int pGet = FindPropertyAccessor(ownerDecl, getNameId, 0, isStatic: false, in ast);
+                int pSet = FindPropertyAccessor(ownerDecl, setNameId, 1, isStatic: false, in ast);
                 if (pSet >= 0 && (!requireGetter || (pGet >= 0 && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
                     if (fctx.IsCtor)
@@ -17295,8 +17279,8 @@ public static class FuncLowerer
                 setBuf.Append(names.Text(lhs.A));
                 int setNameId = names.Intern(setBuf.AsUtf8());
 
-                int sGet = FindMethodInType(d, getNameId, 0, isStatic: true, in ast);
-                int sSet = FindMethodInType(d, setNameId, 1, isStatic: true, in ast);
+                int sGet = FindPropertyAccessor(d, getNameId, 0, isStatic: true, in ast);
+                int sSet = FindPropertyAccessor(d, setNameId, 1, isStatic: true, in ast);
                 if (sSet >= 0 && (!requireGetter || (sGet >= 0 && (ast.Funcs[sGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
                     isStaticProp = true;
@@ -17343,8 +17327,8 @@ public static class FuncLowerer
                 setBuf.Append(names.Text(lhs.B));
                 int setNameId = names.Intern(setBuf.AsUtf8());
 
-                int sGet = FindMethodInType(stDeclId, getNameId, 0, isStatic: true, in ast);
-                int sSet = FindMethodInType(stDeclId, setNameId, 1, isStatic: true, in ast);
+                int sGet = FindPropertyAccessor(stDeclId, getNameId, 0, isStatic: true, in ast);
+                int sSet = FindPropertyAccessor(stDeclId, setNameId, 1, isStatic: true, in ast);
                 if (sSet >= 0 && IsAccessibleFuncFromCaller(sSet, ref fctx, in ast, in bctx) &&
                     (!requireGetter || (sGet >= 0 && IsAccessibleFuncFromCaller(sGet, ref fctx, in ast, in bctx) && (ast.Funcs[sGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
@@ -17373,8 +17357,8 @@ public static class FuncLowerer
                 setBuf.Append(names.Text(lhs.B));
                 int setNameId = names.Intern(setBuf.AsUtf8());
 
-                int pGet = FindMethodInType(rti.A, getNameId, 0, isStatic: false, in ast);
-                int pSet = FindMethodInType(rti.A, setNameId, 1, isStatic: false, in ast);
+                int pGet = FindPropertyAccessor(rti.A, getNameId, 0, isStatic: false, in ast);
+                int pSet = FindPropertyAccessor(rti.A, setNameId, 1, isStatic: false, in ast);
                 if (pSet >= 0 && IsAccessibleFuncFromCaller(pSet, ref fctx, in ast, in bctx) &&
                     (!requireGetter || (pGet >= 0 && IsAccessibleFuncFromCaller(pGet, ref fctx, in ast, in bctx) && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
@@ -19232,14 +19216,14 @@ public static class FuncLowerer
             {
                 if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
-                int pGet = FindMethodInType(ownerDecl, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: false, in ast);
+                int pGet = FindPropertyAccessor(ownerDecl, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: false, in ast);
                 if (pGet >= 0 && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
             }
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
                 if (d != selected) continue;
                 if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
-                int sGet = FindMethodInType(d, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: true, in ast);
+                int sGet = FindPropertyAccessor(d, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: true, in ast);
                 if (sGet >= 0 && (ast.Funcs[sGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
             }
             return false;
@@ -19250,7 +19234,7 @@ public static class FuncLowerer
             {
                 if (stDeclId >= 0)
                 {
-                    int sGet = FindMethodInType(stDeclId, MakePropGetterLookup(lhs.B, in ast, in names), 0, isStatic: true, in ast);
+                    int sGet = FindPropertyAccessor(stDeclId, MakePropGetterLookup(lhs.B, in ast, in names), 0, isStatic: true, in ast);
                     if (sGet >= 0 && (ast.Funcs[sGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
                 }
                 return false;
@@ -19260,7 +19244,7 @@ public static class FuncLowerer
             if (rti.Kind == TypeKinds.Class || rti.Kind == TypeKinds.Struct)
             {
                 if (FindInstanceFieldIndex(recvT, lhs.B, in types) >= 0) return false;
-                int pGet = FindMethodInType(rti.A, MakePropGetterLookup(lhs.B, in ast, in names), 0, isStatic: false, in ast);
+                int pGet = FindPropertyAccessor(rti.A, MakePropGetterLookup(lhs.B, in ast, in names), 0, isStatic: false, in ast);
                 if (pGet >= 0 && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
             }
             return false;
