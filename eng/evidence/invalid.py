@@ -100,6 +100,7 @@ def recheck(results, findings):
         # verdict, so Stage-0 and the Analyzer may answer differently, but they must still answer.
         same = hashlib.sha256(path.with_suffix(".cs").read_bytes()).hexdigest() == original["Hash"]
         before, after = ([e["Id"] for e in side["Errors"]] for side in (original, repro))
+        keys = ["CS0649.zero-safe" if e["Id"] == "CS0649" and e["ZeroSafe"] else e["Id"] for e in repro["Errors"]]
         moved = []
         for name in FRONTENDS:
             then, now = original[name], repro[name]
@@ -113,7 +114,7 @@ def recheck(results, findings):
             moved.append(f"C# errors {before} became {after}")
         if moved:
             problems.append(f"{path.stem}: another verdict on the re-check: {', '.join(moved)}")
-        elif same and before[:1] != after[:1]:
+        elif keys[:1] != [path.stem] and path.stem in keys:
             reordered += 1
     missing = sorted({f["FirstCsId"] for f in findings} - checked)
     if missing:
@@ -224,7 +225,7 @@ def cmd_total(args):
     counts = {c: Counter() for c in COMPILERS}
     defects, attempts, evidence = {}, {}, []
     programs = {c: set() for c in COMPILERS}
-    verdicts, base_verdicts, job_bases, leads = {}, {}, {}, set()
+    verdicts, others, base_verdicts, job_bases, leads = {}, {}, {}, {}, set()
     for want in jobs():
         folder = root / f"invalid-{want['slot']}"
         try:
@@ -256,6 +257,8 @@ def cmd_total(args):
         for f in findings:
             programs[c].add(f["Hash"])
             verdicts.setdefault(f["Hash"], set()).add(f["Self"]["Status"])
+            for name in ("Stage0", "Analyzer"):
+                others.setdefault((name, f["Hash"]), set()).add(f[name]["Status"])
             if not is_invalid(f) and f["Self"]["Status"] != f["Stage0"]["Status"]:
                 leads.add((f["Hash"], f["FirstCsId"]))
         for b in data["bases"]:
@@ -276,6 +279,9 @@ def cmd_total(args):
     differ = sorted(h for h, v in verdicts.items() if len(v) > 1)
     if differ:
         problems.append(f"self gave different verdicts on {len(differ)} mutants, e.g. {', '.join(h[:20] for h in differ[:5])}")
+    unsteady = sorted(k for k, v in others.items() if len(v) > 1)
+    if unsteady:
+        problems.append(f"Stage-0 or the Analyzer gave different verdicts on {len(unsteady)} mutants, e.g. {', '.join(f'{n} {h[:20]}' for n, h in unsteady[:5])}")
     if not both:
         problems.append("no mutant ran on both self compilers")
     base_differ = sorted(h for h, v in base_verdicts.items() if len(v) > 1)
