@@ -214,6 +214,19 @@ public sealed class Round12SelfSmallParityTests
     public Task APayloadReferenceKeepsItsWrapperBorrowed(string id, string source) =>
         Round12RuleWitness.RejectAsync(source, id, exact: true);
 
+    // A payload inside a payload is copied to a temporary, so a reference into it cannot outlive the statement.
+    [Theory]
+    [InlineData("var s = Some(Some(5));\nref readonly int r = ref s.Value.Value;\nWriteLine(r);\n")]
+    [InlineData("var s = Some(new P(7));\nref readonly int r = ref s.Value.X;\nWriteLine(r);\npublic readonly struct P(int x) { public readonly int X = x; }\n")]
+    public Task AReferenceIntoACopiedPayloadEscapes(string source) =>
+        Round12RuleWitness.RejectAsync(source, "VIB007", exact: true);
+
+    [Theory]
+    [InlineData("Option<Box> o = Some(new Box(1));\nvar m = o.AsMut();\nif (m is Some<Box>(var b))\n{\n    b = new Box(7);\n    WriteLine(b.V);\n}\nsealed class Box(int v) { public int V = v; }\n")]
+    [InlineData("Option<Box> o = Some(new Box(1));\nif (o is Some<Box>(var b)) b = new Box(7);\nsealed class Box(int v) { public int V = v; }\n")]
+    public Task ReassigningABorrowedBindingSaysSo(string source) =>
+        Round12RuleWitness.RejectAsync(source, "VIB004", message: "Cannot reassign a pattern binding that borrows from its scrutinee.");
+
     [Theory]
     [InlineData("ref readonly int r = ref F().Value;\nWriteLine(r);\nstatic Some<int> F() => Some(1);\n")]
     [InlineData("var s = Some(5);\nref int r = ref s.Value;\nWriteLine(r);\n")]
@@ -241,7 +254,7 @@ public sealed class Round12SelfSmallParityTests
     [Theory]
     [InlineData("var b = Id(new Box());\nWriteLine(b.V);\nstatic T Id<T>(T x) where T : /*at*/class? => x;\nsealed class Box { public int V = 1; }\n", "VIB008", "Nullable constraint 'class?' is banned in Vibranium; use 'class'.")]
     [InlineData("WriteLine(new Cell<Box>().A);\nsealed class Box { public int V = 1; }\nsealed class Cell<T> where T : /*at*/class? { public int A = 1; }\n", "VIB008", "Nullable constraint 'class?' is banned in Vibranium; use 'class'.")]
-    [InlineData("WriteLine(Id(5));\nstatic T Id<T>(T x) where T : /*at*/notnull => x;\n", "VIB000", "Interface and base-class type constraints are banned in Vibranium.")]
+    [InlineData("WriteLine(Id(5));\nstatic T Id<T>(T x) where T : /*at*/notnull => x;\n", "VIB000", "The 'notnull' constraint is not supported in Vibranium v0.2; Vibranium types are never null, so omit it.")]
     public async Task ARejectedConstraintIsReportedOnce(string marked, string id, string message)
     {
         var (_, _, self, _, line, column) = await CheckAsync(marked);

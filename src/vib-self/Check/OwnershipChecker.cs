@@ -3158,7 +3158,10 @@ public static class OwnershipChecker
         bool throughShared = IsMutatingThroughShared(destPlaceId, isMethodOrRef: false, in fn, in types, in mir);
         if (emitDiags && throughShared)
         {
-            diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot mutate through a shared borrow."u8);
+            if (dpl.ProjCount == 0 && (mir.Locals[fn.LocalStart + dpl.LocalId].Flags & MirLocalFlags.IsBorrowedBind) != 0)
+                diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot reassign a pattern binding that borrows from its scrutinee."u8);
+            else
+                diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot mutate through a shared borrow."u8);
         }
 
         int excluded = dpl.ProjCount == 0 ? dpl.LocalId : -1;

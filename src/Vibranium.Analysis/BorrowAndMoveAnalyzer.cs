@@ -3873,13 +3873,14 @@ public static class BorrowAndMoveAnalyzer
         private void CheckWrittenDestination(MirPlace destination, VibraniumSpan span, bool emitDiagnostics)
         {
             if (!emitDiagnostics) return;
-            if (IsMutatingThroughSharedBorrow(destination, isIndirectOrMethodReceiver: false))
-            {
-                Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", span);
-            }
-            else if (NamesBorrowedNonCopyPatternBinding(destination))
+            // A binding on a plain Option or Result is also shared, so its own slot is tested first.
+            if (NamesBorrowedNonCopyPatternBinding(destination))
             {
                 Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot reassign a pattern binding that borrows from its scrutinee.", span);
+            }
+            else if (IsMutatingThroughSharedBorrow(destination, isIndirectOrMethodReceiver: false))
+            {
+                Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", span);
             }
         }
 

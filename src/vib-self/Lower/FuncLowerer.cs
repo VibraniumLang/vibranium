@@ -100,6 +100,8 @@ public struct FuncLowerCtx
     public Vec<MirLocal> Locals;
     // Source-only iteration-variable mutability; MIR loan/disposal identity is unchanged.
     public Vec<byte> SourceReadonlyLocals;
+    // Temps holding a copy of a wrapper payload; a ref into one is left to the escape check (VIB007, as in Stage-0).
+    public Vec<int> PayloadCopyTemps;
     public Vec<VarBinding> Vars;
     public Vec<VarBinding> EnclosingBindings;
     public Vec<int> HoistedConstantTokens;
@@ -172,6 +174,7 @@ public struct FuncLowerCtx
 
         Locals = new Vec<MirLocal>(16);
         SourceReadonlyLocals = new Vec<byte>(16);
+        PayloadCopyTemps = new Vec<int>();
         Vars = new Vec<VarBinding>(16);
         EnclosingBindings = new Vec<VarBinding>();
         HoistedConstantTokens = new Vec<int>();
@@ -10647,6 +10650,7 @@ public static class FuncLowerer
         AstNode n = ast.Nodes[exprId];
         if (isMut && IsReadonlyValuePayload(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
             diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate a value through 'Value' or 'Error' of a wrapper: it is a readonly field."u8);
+        bool payloadRead = false;
         if (requireVariable && n.Kind == AstKind.ExprThis && fctx.OwnerTypeId >= 0 && types.Items[fctx.OwnerTypeId].Kind == TypeKinds.Class)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A readonly reference argument cannot refer to the class this value."u8);
         if (requireVariable && n.Kind == AstKind.ExprIndex)
@@ -10712,6 +10716,7 @@ public static class FuncLowerer
             }
             int bt = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             TypeInfo bti = types.Items[bt];
+            payloadRead = IsPayloadMember(in bti, n.B, in bctx);
             if (bti.Kind == TypeKinds.Class || bti.Kind == TypeKinds.Struct)
             {
                 if (FindInstanceFieldIndex(bt, n.B, in types) >= 0)
@@ -10750,6 +10755,7 @@ public static class FuncLowerer
         int opId = LowerExprAsOperand(exprId, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
         int t = mir.Operands[opId].TypeId;
         int tmp = fctx.NewTemp(t, tokIdx, ref mir);
+        if (payloadRead && types.IsCopy(t, in ast)) fctx.PayloadCopyTemps.Push(tmp);
         int pl = mir.AddPlaceLocal(tmp, t);
         fctx.Emit(new MirInst(MirOp.AssignUse, pl, -1, 0, t, opId, 0, 0, 0, tokIdx));
         return pl;
@@ -13742,12 +13748,22 @@ public static class FuncLowerer
         in TokenArena ta, in TypeTable types, in MirModuleArena mir, ref DiagnosticBag diags)
     {
         MirPlace place = mir.Places[placeId];
+        bool payloadCopy = !isMut && IsPayloadCopyTemp(place.LocalId, in fctx);
         if (isMut) CheckSourceWritablePlace(placeId, tokIdx, in fctx, in ta, in types, in mir, ref diags);
-        else if (place.ProjCount > 0) ReportIfSourceValuePlace(placeId, tokIdx, in fctx, in ta, in mir, ref diags);
+        else if (place.ProjCount > 0 && !payloadCopy) ReportIfSourceValuePlace(placeId, tokIdx, in fctx, in ta, in mir, ref diags);
         if (expectedType >= 0 && expectedType != TypeIds.Error && place.TypeId != TypeIds.Error && expectedType != place.TypeId)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A reference requires the exact referent type."u8);
-        if (place.ProjCount == 0 && (fctx.Locals[place.LocalId].Flags & MirLocalFlags.IsTemp) != 0)
+        if (place.ProjCount == 0 && !payloadCopy && (fctx.Locals[place.LocalId].Flags & MirLocalFlags.IsTemp) != 0)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A reference requires a source variable, not a temporary value."u8);
+    }
+
+    private static bool IsPayloadCopyTemp(int localId, in FuncLowerCtx fctx)
+    {
+        for (int i = 0; i < fctx.PayloadCopyTemps.Count; i++)
+        {
+            if (fctx.PayloadCopyTemps[i] == localId) return true;
+        }
+        return false;
     }
 
     private static bool IsSourceReadonlyReferencePlace(int placeId, in FuncLowerCtx fctx, in MirModuleArena mir)
@@ -18964,6 +18980,7 @@ public static class FuncLowerer
         if (diags.Items.Count == diagBeforeRhs &&
             rhsPlace.ProjCount == 0 &&
             rhsPlace.LocalId >= 0 &&
+            (lhsIsMut || !IsPayloadCopyTemp(rhsPlace.LocalId, in fctx)) &&
             (fctx.Locals[rhsPlace.LocalId].Flags & MirLocalFlags.IsTemp) != 0)
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[n.C].TokIdx], "An expression cannot be used in this context because it may not be passed or returned by reference."u8);
