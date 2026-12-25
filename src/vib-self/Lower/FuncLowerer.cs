@@ -9374,10 +9374,17 @@ public static class FuncLowerer
                     seenKeys.Push(key);
                     int prevCount = tierCands.Count;
                     CollectTypeMethodCandidates(stDeclId, calleeNameId, allowInstance: false, allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref tierCands);
+                    // `using static` imports no extension method under its simple name.
+                    int kept = prevCount;
                     for (int c = prevCount; c < tierCands.Count; c++)
                     {
+                        int candidate = tierCands[c];
+                        if ((ast.Funcs[candidate].Flags & DeclFlags.IsExtension) != 0) continue;
+                        tierCands[kept] = candidate;
+                        kept += 1;
                         tierOwnerTids.Push(ast.Types[stDeclId].TypeParamCount > 0 ? stTid : -1);
                     }
+                    tierCands.Truncate(kept);
                 }
                 else if (!seenPrelude && bk == 3 && bctx.UsingBoundId[uIdx] == BuiltinStaticIds.Prelude)
                 {
