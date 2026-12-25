@@ -326,16 +326,30 @@ public sealed class Round12SelfSmallParityTests
     [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P\n{\n    public Q Held = new Q();\n    [Mut] public void Go() { foreach (ref var e in this.Held.Items) e += 1; }\n}\n")]
     [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nstruct Q(Vec<int> items) { public Vec<int> Items = items; }\nsealed class P\n{\n    public Q Held = new Q([1, 2]);\n    [Mut] public void Go() { foreach (ref var e in Held.Items) e += 1; }\n}\n")]
     [InlineData("var p = new P([1, 2]);\np.Go();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\nstruct P(Vec<int> items)\n{\n    public Vec<int> Items = items;\n    public void Go() { foreach (ref var e in this.Items) e += 1; }\n}\n")]
-    [InlineData("var p = new P();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\nsealed class P\n{\n    public Vec<int> Items = [1, 2];\n    public P() { foreach (ref var e in this.Items) e += 1; }\n}\n")]
     [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P\n{\n    public readonly Q Held = new Q();\n    [Mut] public void Go() { foreach (ref var e in this.Held.Items) e += 1; }\n}\n")]
     [InlineData("var p = new P();\nforeach (ref var e in p.Held.Items) e += 1;\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P { public readonly Q Held = new Q(); }\n")]
     [InlineData("var p = new P();\nforeach (ref var e in p.Held.Obj.Items) e += 1;\nWriteLine(p.Held.Obj.Items[0] * 100 + p.Held.Obj.Items[1]);\nstruct S(Q obj) { public Q Obj = obj; }\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P { public readonly S Held = new S(new Q()); }\n")]
     public Task AnOwnedReceiverWritesNestedItems(string source) => Round12RuleWitness.AcceptAsync(source, "203\n");
 
+    // Known difference: Stage-0 builds the fields of a new object in temporaries, so it refuses to keep a view of one.
+    [Theory]
+    [InlineData("foreach (ref var e in this.Items) e += 1;")]
+    [InlineData("Span<int> s = Items.AsSpan(); s[0] = 5;")]
+    [InlineData("ref int r = ref Items[0]; r = 9;")]
+    public async Task AConstructorKeepsAViewOfItsOwnFieldOnlyInSelf(string body)
+    {
+        var check = await Round12RuleWitness.CheckAllAsync(
+            "var p = new P();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\n" +
+            "sealed class P\n{\n    public Vec<int> Items = [1, 2];\n    public P() { " + body + " }\n}\n");
+        Assert.Equal(new[] { "VIB007" }, check.Stage0);
+        Assert.Equal(new[] { "VIB007" }, check.Analyzer);
+        Assert.True(check.Self.Length == 0, check.SelfOutput);
+    }
+
     // A branching argument makes Stage-0 capture the receiver first.
     [Fact]
-    public Task AReadonlyClassFieldOfAnElementTakesAMutCall() => Round12RuleWitness.AcceptAsync(
-        "Vec<Holder> hs = [new Holder(new Counter(1))];\nbool big = hs.Count > 3;\nhs[0].N.Add(big ? 10 : 5);\nWriteLine(hs[0].N.V);\npublic sealed class Holder(Counter n) { public readonly Counter N = n; }\npublic sealed class Counter(int v) { public int V = v; [Mut] public void Add(int d) { V += d; } }\n",
+    public Task AReadonlyClassFieldBehindARefCallTakesAMutCall() => Round12RuleWitness.AcceptAsync(
+        "var h = new Holder(new Counter(1));\nbool big = h.N.V > 3;\nSame(ref h).N.Add(big ? 10 : 5);\nWriteLine(h.N.V);\nstatic ref Holder Same(ref Holder x) => ref x;\npublic sealed class Holder(Counter n) { public readonly Counter N = n; }\npublic sealed class Counter(int v) { public int V = v; [Mut] public void Add(int d) { V += d; } }\n",
         "6\n");
 
     // A `readonly` field that holds a class fixes the reference, not the object.

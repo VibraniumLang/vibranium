@@ -493,7 +493,7 @@ public sealed class Round12N139N138Tests
             static Box M() { var x = new Box(1); K.Eat(x); x = K.Re(out x); return x; }
             """ + "\n" + SharedHelpers, "3\n", 0, ""];
 
-        // Rows added from the plan reviews; their values were measured twice.
+        // More rows; their values were measured twice.
         yield return ["xr01-move-then-out-self", """
             var x = new Box(1);
             x = R.Re5(x, out x);
@@ -1510,7 +1510,7 @@ public sealed class Round12N139N138Tests
             }
             """ + "\n" + SharedHelpers, "VIB004@9:48"];
 
-        // Rows added from the plan reviews; their values were measured twice.
+        // More rows; their values were measured twice.
         yield return ["p22-refret-field-write", """
             Option<Box> o = Some(new Box(1));
             var spare = new Box(4);
@@ -1991,7 +1991,7 @@ public sealed class Round12N139N138Tests
             WriteLine(o is Some<Box>(var z) ? z.V : -1);
             """ + "\n" + SharedHelpers, "VIB003@5:10 VIB004@6:24"];
 
-        // Rows added from the plan reviews; their values were measured twice.
+        // More rows; their values were measured twice.
         yield return ["xe11-result-ok-ref-later", """
             Result<Box, int> r = Ok(new Box(1));
             if (r is Ok<Box>(var b))
