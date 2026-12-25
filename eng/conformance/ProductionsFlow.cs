@@ -288,7 +288,7 @@ internal sealed partial class Gen
         var names = new List<string>
         {
             "field", "value", "var", "nameof", "yield", "record", "union", "with", "when", "or", "not", "and", "closed", "extension", "scoped", "file",
-            "required", "init", "get", "set", "add", "remove", "global", "dynamic", "partial", "async", "await", "from", "select", "where", "args", "managed", "unmanaged", "notnull",
+            "required", "init", "get", "set", "add", "remove", "global", "dynamic", "partial", "async", "from", "select", "where", "args", "managed", "unmanaged", "notnull",
         };
         _r.Shuffle(names);
         string a = names[0];
