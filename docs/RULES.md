@@ -1952,6 +1952,16 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round11AuditSelfTests.ReturnedViews_PreserveParameterContractsAndTemporaryEscape` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round11AuditSelfTests.ReturnedViews_KeepValidExplicitAndElidedOrigins` [analyzer, stage0, self]
 
+### R3.3-view-parameter-origin — assigning to a view parameter re-points the variable and keeps or replaces its origin
+- Quote (§3.3): Assigning to a by-value view parameter re-points the variable, not the value: a value made from the parameter keeps the parameter's provenance when it is assigned back (s = s[1..]), and a parameter given another value takes that value's provenance.
+- Expect: VIB007 (the result is tied to another origin), VIB003 (a use beside a live borrow of the same origin), VIB002 (both in one call)
+- Reject shape: `s = s[1..]; return s;` in a method whose result is tied to `this`; growing a `Vec` while a view made from a re-assigned parameter lives.
+- Accept shape: trimming a view parameter and returning it under its own name in `[return: LifetimeOf]`.
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.ReturnedOriginOfAnotherParameter_IsExactlyVib007` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.UseBesideALiveBorrowOfTheOrigin_IsExactlyVib003` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.ArgumentsWithTheSameOrigin_AreExactlyVib002` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12ParameterOriginTests.ValidNeighbour_RunsAlikeManagedAndNative` [analyzer, stage0, self]
+
 ### R3.3-lifetimeof-arguments — [LifetimeOf] arguments are string literals or string constants
 - Quote (§3.3): Each argument is a string literal or the name of a string constant. A null name in any form (null, null!, default) is VIB008. Any other expression (nameof(x), a concatenation, an interpolated string, an array) is VIB000.
 - Expect: VIB008 (null); VIB000 (any other expression)

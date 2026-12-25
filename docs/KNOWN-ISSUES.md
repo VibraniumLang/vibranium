@@ -36,6 +36,8 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 - **Returning a reference through a ref local.** A `return ref` that goes through a ref local is `VIB001`, as in `ref int r = ref p; return ref r;` with `p` a `ref` parameter. Return the source itself: `return ref p;`.
 - **References into a payload.** A reference to a part of a payload, such as `ref readonly int x = ref s.Value.X;` or `ref s.Value.Value` with `s` a `Some<T>`, is refused (`VIB007` when the payload is `Copy`). Borrow the whole payload and read through it: `ref readonly P p = ref s.Value;`, then `p.X`.
 - **Fields behind a `ref`.** A borrow of one field reached through a `ref` can keep more of the struct borrowed than that field, so writing another field is `VIB003`. Finish with the first field, or copy its value, before the write.
+- **A view parameter given another value.** A slice taken from a `Span<T>` or `ReadOnlySpan<T>` parameter stays tied to that variable after the parameter is given another value, so using the parameter while the slice is live can be `VIB003`: `Span<int> head = s[..1]; s = b; int k = s[0]; head[0] = k;`. Put the other value in a new local instead: `Span<int> t = b;`, then read `t`.
+- **A view kept while a shared cursor steps on.** With an `OptionRef<Node>` cursor, keeping a view from one node (`best = n.Items.AsReadOnlySpan();`) and then stepping (`cur = n.Next.AsRef();`) is `VIB003`. Copy what you want to keep into a `Vec<T>` of your own.
 
 ## Code on which the compilers disagree
 
