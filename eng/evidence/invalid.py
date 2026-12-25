@@ -96,13 +96,18 @@ def recheck(results, findings):
         repro = json.loads(path.read_text())
         original = repro["Original"]
         checked.add(path.stem)
-        # A repro of an accepted program may be reduced; then it is another program, and only the verdicts must hold.
+        # A repro of an accepted program may be reduced; then it is another program. The reducer keeps only self's
+        # verdict, so Stage-0 and the Analyzer may answer differently, but they must still answer.
         same = hashlib.sha256(path.with_suffix(".cs").read_bytes()).hexdigest() == original["Hash"]
         before, after = ([e["Id"] for e in side["Errors"]] for side in (original, repro))
         moved = []
         for name in FRONTENDS:
             then, now = original[name], repro[name]
-            if now["Status"] != then["Status"] or same and sorted(now["Ids"]) != sorted(then["Ids"]):
+            if same or name == "Self":
+                holds = now["Status"] == then["Status"] and (not same or sorted(now["Ids"]) == sorted(then["Ids"]))
+            else:
+                holds = now["Status"] in ("accept", "reject")
+            if not holds:
                 moved.append(f"{name} {then['Status']} {then['Ids']} became {now['Status']} {now['Ids']}")
         if same and sorted(before) != sorted(after):
             moved.append(f"C# errors {before} became {after}")
