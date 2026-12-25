@@ -400,6 +400,16 @@ public static class BorrowAndMoveAnalyzer
         public Loan AsActivated() =>
             IsTwoPhaseReserved ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, isTwoPhaseReserved: false, isExactReferent: IsExactReferent) : this;
 
+        // Where a by-value view parameter came from: the caller's storage that it views on entry. A loan on the parameter's own
+        // place says only that a value was derived through that variable, and an assignment to the variable drops it. The origin
+        // is an owner of its own, outside the function, so it travels with the value through every reborrow, call and
+        // assignment, and only a parameter given another value loses it. Its root is an ID below every local's.
+        public static Loan ForParameterOrigin(int parameterId, bool isExclusive) =>
+            ForPlace(new PlacePath(-2 - parameterId, Array.Empty<PathSegment>()), isExclusive);
+
+        // The parameter whose origin this loan is on, or -1.
+        public int OriginParameterId => Kind == LoanKind.PlaceBorrow && CursorOrStackLocalId <= -2 ? -2 - CursorOrStackLocalId : -1;
+
         // N141: the same loan without permission to narrow its path through the carrier.
         public Loan AsPrefix() =>
             IsExactReferent ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, IsTwoPhaseReserved, isExactReferent: false) : this;
@@ -1065,6 +1075,14 @@ public static class BorrowAndMoveAnalyzer
                 (place.Projections.Count > 0 || isIndirectOrMethodReceiver))
             {
                 return true;
+            }
+
+            // A method of a class object, and the borrow that reserves it as receiver, act on the object, not on the
+            // field that refers to it; C# itself allows no writable `ref` to a `readonly` field.
+            if (isIndirectOrMethodReceiver && place.Projections.Count > 0 &&
+                place.Projections[place.Projections.Count - 1] is MirProjection.Field { FieldType: MirType.ClassType })
+            {
+                return false;
             }
 
             // Check readonly field projections:
@@ -2271,7 +2289,11 @@ public static class BorrowAndMoveAnalyzer
                         _module.IsExclusiveView(local.Type);
                     // N141: not an exact referent (the default): the path is the parameter local, `p`, with no segments, while
                     // `*p` is `p.*`; fields taken through it keep it whole instead of extending it.
-                    initial.SetLoans(i, new[] { Loan.ForPlace(PlacePath.FromPlace(MirPlace.Local(i)), isExclusive) });
+                    var ownPlace = Loan.ForPlace(PlacePath.FromPlace(MirPlace.Local(i)), isExclusive);
+                    // Only a by-value parameter can be re-pointed, which drops the loan on its own place.
+                    initial.SetLoans(i, local.PassKind == MirPassKind.ByValue
+                        ? new[] { ownPlace, Loan.ForParameterOrigin(i, isExclusive) }
+                        : new[] { ownPlace });
                 }
             }
 
@@ -2378,12 +2400,7 @@ public static class BorrowAndMoveAnalyzer
                     }
                     var rhsLoans = EvaluateBorrowRvalue(a.Rvalue, a.Target, prov, liveDuringRhs, a.Span, emitDiagnostics);
 
-                    if (emitDiagnostics &&
-                        (IsMutatingThroughSharedBorrow(a.Target, isIndirectOrMethodReceiver: false) ||
-                         NamesBorrowedNonCopyPatternBinding(a.Target)))
-                    {
-                        Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", a.Span);
-                    }
+                    CheckWrittenDestination(a.Target, a.Span, emitDiagnostics);
 
                     int excludedCarrier = a.Target.Projections.Count == 0 ? a.Target.LocalId : -1;
                     CheckWriteConflictsWithActiveLoans(a.Target, prov, liveAfter, excludedCarrier, a.Span, emitDiagnostics);
@@ -2582,12 +2599,7 @@ public static class BorrowAndMoveAnalyzer
 
                     if (c.Dest is not null)
                     {
-                        // N130: a call writing a cursor binding reassigns it, like a plain assignment.
-                        if (emitDiagnostics && (IsMutatingThroughSharedBorrow(c.Dest, isIndirectOrMethodReceiver: false) ||
-                            NamesBorrowedNonCopyPatternBinding(c.Dest)))
-                        {
-                            Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", c.Span);
-                        }
+                        CheckWrittenDestination(c.Dest, c.Span, emitDiagnostics);
                         int excluded = c.Dest.Projections.Count == 0 ? c.Dest.LocalId : -1;
                         CheckWriteConflictsWithActiveLoans(c.Dest, prov, liveAfter, excluded, c.Span, emitDiagnostics);
                         if (c.Dest.Projections.Count > 0 && c.Dest.Projections[0] is MirProjection.Deref)
@@ -2808,11 +2820,7 @@ public static class BorrowAndMoveAnalyzer
 
             if (intr.Dest is not null)
             {
-                if (emitDiagnostics && (IsMutatingThroughSharedBorrow(intr.Dest, isIndirectOrMethodReceiver: false) ||
-                    NamesBorrowedNonCopyPatternBinding(intr.Dest)))
-                {
-                    Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", intr.Span);
-                }
+                CheckWrittenDestination(intr.Dest, intr.Span, emitDiagnostics);
                 int excluded = intr.Dest.Projections.Count == 0 ? intr.Dest.LocalId : -1;
                 CheckWriteConflictsWithActiveLoans(intr.Dest, prov, liveAfter, excluded, intr.Span, emitDiagnostics);
                 if (intr.Dest.Projections.Count > 0 && intr.Dest.Projections[0] is MirProjection.Deref)
@@ -3228,9 +3236,19 @@ public static class BorrowAndMoveAnalyzer
             if (cm.Place.LocalId >= 0 && cm.Place.LocalId < _localCount && _isBorrowCarrier[cm.Place.LocalId])
             {
                 result.UnionWith(prov.GetLoans(cm.Place.LocalId));
+                if (isMove) DropMovedParameterPlace(cm.Place, result);
             }
 
             return result;
+        }
+
+        // A value moved out of a by-value view parameter no longer borrows the parameter's place, only its origin.
+        private void DropMovedParameterPlace(MirPlace moved, HashSet<Loan> loans)
+        {
+            if (moved.Projections.Count == 0 && _fn.Locals[moved.LocalId] is { IsParam: true, PassKind: MirPassKind.ByValue })
+            {
+                loans.RemoveWhere(l => l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == moved.LocalId);
+            }
         }
 
         private HashSet<int> ReadsOfRvalue(MirRvalue rv)
@@ -3502,8 +3520,13 @@ public static class BorrowAndMoveAnalyzer
                          cm.Place.LocalId < _localCount &&
                          _isBorrowCarrier[cm.Place.LocalId])
                 {
-                    result.UnionWith(ComputeLoansForPlaceBorrow(cm.Place,
-                        _module.IsExclusiveView(cm.Type), prov));
+                    var lent = ComputeLoansForPlaceBorrow(cm.Place, _module.IsExclusiveView(cm.Type), prov);
+                    // A span argument is reborrowed; any other view that isn't Copy is moved into the call.
+                    if (cm.Type is not (MirType.SpanType or MirType.Utf8ScanViewType) && !_module.IsCopy(cm.Type))
+                    {
+                        DropMovedParameterPlace(cm.Place, lent);
+                    }
+                    result.UnionWith(lent);
                 }
             }
 
@@ -3734,15 +3757,7 @@ public static class BorrowAndMoveAnalyzer
             HashSet<int>? ancestorCarriers = null;
             if (!writesWholeLocal && targetPlace.LocalId >= 0 && targetPlace.LocalId < _localCount && _isBorrowCarrier[targetPlace.LocalId])
             {
-                ancestorCarriers = new HashSet<int> { targetPlace.LocalId };
-                foreach (var selfLoan in prov.GetLoans(targetPlace.LocalId))
-                {
-                    int ancId = selfLoan.CursorOrStackLocalId;
-                    if (selfLoan.Kind != LoanKind.ReservedOverlap && ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
-                    {
-                        ancestorCarriers.Add(ancId);
-                    }
-                }
+                ancestorCarriers = CollectAncestorCarriers(targetPlace, prov);
             }
 
             // A store through a shared binding may target a ref temporary formed while
@@ -3883,6 +3898,21 @@ public static class BorrowAndMoveAnalyzer
             }
         }
 
+        // N130: an assignment, call or intrinsic that writes a borrowed binding reassigns it.
+        private void CheckWrittenDestination(MirPlace destination, VibraniumSpan span, bool emitDiagnostics)
+        {
+            if (!emitDiagnostics) return;
+            // A binding on a plain Option or Result is also shared, so its own slot is tested first.
+            if (NamesBorrowedNonCopyPatternBinding(destination))
+            {
+                Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot reassign a pattern binding that borrows from its scrutinee.", span);
+            }
+            else if (IsMutatingThroughSharedBorrow(destination, isIndirectOrMethodReceiver: false))
+            {
+                Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", span);
+            }
+        }
+
         // The binding's own slot: the binding, or `*t` for a compiler ref temp `t` bound to it (N139).
         private bool NamesBorrowedNonCopyPatternBinding(MirPlace place) =>
             place.Projections.Count == 1 && place.Projections[0] is MirProjection.Deref
@@ -3893,6 +3923,8 @@ public static class BorrowAndMoveAnalyzer
                   _isBorrowedPatternBinding[place.LocalId] &&
                   !_module.IsCopy(_fn.Locals[place.LocalId].Type);
 
+        // The carriers that `place` was borrowed through. The parameter that an origin names is one of them, also after its
+        // value was moved out of it: a cursor stepped back into the parameter was borrowed through the value's new holder.
         private HashSet<int> CollectAncestorCarriers(MirPlace place, ProvenanceState prov)
         {
             var ancestors = new HashSet<int> { place.LocalId };
@@ -3900,7 +3932,7 @@ public static class BorrowAndMoveAnalyzer
             {
                 foreach (var selfLoan in prov.GetLoans(place.LocalId))
                 {
-                    int ancId = selfLoan.CursorOrStackLocalId;
+                    int ancId = selfLoan.OriginParameterId >= 0 ? selfLoan.OriginParameterId : selfLoan.CursorOrStackLocalId;
                     if (selfLoan.Kind != LoanKind.ReservedOverlap && ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
                     {
                         ancestors.Add(ancId);
@@ -4084,8 +4116,17 @@ public static class BorrowAndMoveAnalyzer
                     return;
                 }
 
-                int rootId = loan.CursorOrStackLocalId;
+                int originId = loan.OriginParameterId;
+                int rootId = originId >= 0 ? originId : loan.CursorOrStackLocalId;
                 if (rootId < 0 || rootId >= _localCount)
+                {
+                    continue;
+                }
+
+                // A by-value view parameter is a relay too: a value derived through it also holds what the parameter held then,
+                // its own origin or that of the value it was given since.
+                if (originId < 0 && loan.Kind == LoanKind.PlaceBorrow && _isBorrowCarrier[rootId] &&
+                    _fn.Locals[rootId] is { IsParam: true, PassKind: MirPassKind.ByValue })
                 {
                     continue;
                 }

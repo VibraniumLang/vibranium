@@ -9,7 +9,7 @@ var options = new Options(args);
 if (options.Has("help"))
 {
     Console.WriteLine("""
-        vib-mutation: invalid-program mutation oracle for Vibranium (see docs/MUTATION.md). Use run-mutation.sh: every build and run goes through heavy.
+        vib-mutation: invalid-program mutation oracle for Vibranium (see docs/MUTATION.md). Use run-mutation.sh, which builds first.
         Contract: a C#-invalid program (a genuine C# error, or a warning Vibranium.App.props promotes explicitly) must be
         rejected by every frontend; accepting one is a defect. First IDs bucket defects for triage; severity classes set
         priority (safety-relevant: P1, or P0 when asan mode shows a memory error; other: P2, a known issue).

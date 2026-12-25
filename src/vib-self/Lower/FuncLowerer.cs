@@ -100,6 +100,14 @@ public struct FuncLowerCtx
     public Vec<MirLocal> Locals;
     // Source-only iteration-variable mutability; MIR loan/disposal identity is unchanged.
     public Vec<byte> SourceReadonlyLocals;
+    // Temps holding a copy of a wrapper payload; a ref into one is left to the escape check (VIB007, as in Stage-0).
+    public Vec<int> PayloadCopyTemps;
+    // The expression about to be lowered where Stage-0 reads a wrapper payload into a temporary (a method or getter
+    // receiver, the base of a field), so a mutation there changes the copy and not the readonly wrapper field.
+    public int CopiedPayloadExpr;
+    // The index expression being read as a value, else -1: Stage-0 copies the payload for that read even when the
+    // indexer returns by reference.
+    public int ValueReadIndexExpr;
     public Vec<VarBinding> Vars;
     public Vec<VarBinding> EnclosingBindings;
     public Vec<int> HoistedConstantTokens;
@@ -172,6 +180,9 @@ public struct FuncLowerCtx
 
         Locals = new Vec<MirLocal>(16);
         SourceReadonlyLocals = new Vec<byte>(16);
+        PayloadCopyTemps = new Vec<int>();
+        CopiedPayloadExpr = -1;
+        ValueReadIndexExpr = -1;
         Vars = new Vec<VarBinding>(16);
         EnclosingBindings = new Vec<VarBinding>();
         HoistedConstantTokens = new Vec<int>();
@@ -417,22 +428,6 @@ public static class FuncLowerer
         ref MirModuleArena mir,
         ref DiagnosticBag diags)
     {
-        var emptyConstTp = new Vec<int>();
-        for (int t = 0; t < ast.Types.Count; t++)
-        {
-            TypeDecl td = ast.Types[t];
-            if ((!bctx.CompilingStdItself && td.UnitKind == UnitKinds.Std) || td.Kind == TypeDeclKinds.Enum || td.TypeParamCount > 0) continue;
-            for (int f = 0; f < td.FieldCount; f++)
-            {
-                FieldDecl fld = ast.Fields[td.FieldStart + f];
-                if ((fld.Flags & DeclFlags.IsConst) != 0 && fld.InitExpr >= 0)
-                {
-                    int fType = DeclBinder.ResolveTypeNode(fld.TypeNode, emptyConstTp.AsReadOnlySpan(), emptyConstTp.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
-                    ValidateConstFieldInit(t, fType, fld.InitExpr, fld.TokIdx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-                }
-            }
-        }
-
         bctx.OpenGenericBindState.Resize(ast.Funcs.Count, OpenGenericBindStates.Unbound);
         CheckUninstantiatedOpenGenerics(in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
 
@@ -824,6 +819,13 @@ public static class FuncLowerer
         for (int i = 0; i < bindings.Count; i++)
         {
             SourceLexicalBinding binding = bindings[i];
+            // An enclosing method's type parameters are names of this body too, and never values or calls.
+            if (i == 0 || bindings[i - 1].FunctionId != binding.FunctionId)
+            {
+                FuncDecl enclosing = ast.Funcs[binding.FunctionId];
+                for (int t = 0; t < enclosing.TypeParamCount; t++)
+                    constants.EnclosingBindings.Push(new VarBinding(ast.Extra[enclosing.TypeParamStart + t], -2, 0, 0, TypeIds.Void, 0));
+            }
             if (binding.Kind == 1 && binding.NodeId >= 0) continue;
             if (!SourceLexicalScopeChecker.IsConstant(in binding, in ast))
             {
@@ -1502,18 +1504,41 @@ public static class FuncLowerer
         }
     }
 
+    // Ends the current scope on one edge out of it: a condition's false or repeating edge, or a failed pattern or
+    // `when` test. Each pass gives such variables a fresh instance (C# scope), so none may outlive the edge.
+    private static void LeaveScopeOnEdge(int edgeBlk, int targetBlk, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir)
+    {
+        fctx.CurBlock = edgeBlk;
+        EmitScopeExitsDownTo(fctx.ScopeDepth, tokIdx, ref fctx, ref mir);
+        fctx.Terminate(new MirTerm(MirTermKind.Goto, targetBlk, 0, 0, 0, 0, 0, tokIdx));
+    }
+
+    // A field by its declared name, as `x.Name` looks it up.
     private static int FindInstanceFieldIndex(int ownerTypeId, int fieldNameId, in TypeTable types)
     {
         TypeInfo ti = types.Items[ownerTypeId];
         for (int i = 0; i < ti.FieldCount; i++)
         {
-            ConcreteField cf = types.Fields[ti.FieldStart + i];
-            if (cf.NameId == fieldNameId || cf.CapturedParamNameId == fieldNameId)
+            if (types.Fields[ti.FieldStart + i].NameId == fieldNameId)
             {
                 return i;
             }
         }
         return -1;
+    }
+
+    // The field a bare name reads or writes: a declared one, or a captured primary parameter's.
+    private static int FindBareFieldIndex(int ownerTypeId, int nameId, in TypeTable types)
+    {
+        TypeInfo ti = types.Items[ownerTypeId];
+        for (int i = 0; i < ti.FieldCount; i++)
+        {
+            if (types.Fields[ti.FieldStart + i].CapturedParamNameId == nameId)
+            {
+                return i;
+            }
+        }
+        return FindInstanceFieldIndex(ownerTypeId, nameId, in types);
     }
 
     private static void CheckNotDirectCapturedPrimaryParamWrite(
@@ -1541,7 +1566,7 @@ public static class FuncLowerer
         {
             return;
         }
-        int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+        int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
         if (fIdx >= 0)
         {
             ConcreteField cf = types.Fields[types.Items[fctx.OwnerTypeId].FieldStart + fIdx];
@@ -1688,7 +1713,9 @@ public static class FuncLowerer
 
                 fctx.CurBlock = condBlk;
                 PushScope(ref fctx);
-                LowerCondBranch(n.A, bodyBlk, exitBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
+                int falseBlk = fctx.NewBlock();
+                LowerCondBranch(n.A, bodyBlk, falseBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
+                LeaveScopeOnEdge(falseBlk, exitBlk, tokIdx, ref fctx, ref mir);
 
                 fctx.CurBlock = bodyBlk;
                 fctx.Loops.Push(new LoopFrame(exitBlk, condBlk, fctx.ScopeDepth, fctx.ScopeDepth));
@@ -1728,7 +1755,11 @@ public static class FuncLowerer
 
                 fctx.CurBlock = condBlk;
                 PushScope(ref fctx);
-                LowerCondBranch(n.B, bodyBlk, exitBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
+                int againBlk = fctx.NewBlock();
+                int doneBlk = fctx.NewBlock();
+                LowerCondBranch(n.B, againBlk, doneBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
+                LeaveScopeOnEdge(againBlk, bodyBlk, tokIdx, ref fctx, ref mir);
+                LeaveScopeOnEdge(doneBlk, exitBlk, tokIdx, ref fctx, ref mir);
                 PopScopeWithoutEmit(ref fctx);
 
                 fctx.CurBlock = exitBlk;
@@ -1766,7 +1797,9 @@ public static class FuncLowerer
                 int condScopeDepth = fctx.ScopeDepth;
                 if (n.B >= 0)
                 {
-                    LowerCondBranch(n.B, bodyBlk, exitBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
+                    int falseBlk = fctx.NewBlock();
+                    LowerCondBranch(n.B, bodyBlk, falseBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
+                    LeaveScopeOnEdge(falseBlk, exitBlk, tokIdx, ref fctx, ref mir);
                 }
                 else
                 {
@@ -1937,8 +1970,12 @@ public static class FuncLowerer
     private static void CheckSourceStatementExpression(int exprId, in AstArena ast, in TokenArena ta, ref DiagnosticBag diags)
     {
         AstNode expression = ast.Nodes[exprId];
-        if (expression.Kind == AstKind.ExprAssign || expression.Kind == AstKind.ExprCall || expression.Kind == AstKind.ExprNew) return;
-        if (expression.Kind == AstKind.ExprUnary && ((TokKind)expression.A == TokKind.PlusPlus || (TokKind)expression.A == TokKind.MinusMinus)) return;
+        // C# §13.7: `(F());` is not a statement expression.
+        if (!ast.Parenthesized.Contains(exprId))
+        {
+            if (expression.Kind == AstKind.ExprAssign || expression.Kind == AstKind.ExprCall || expression.Kind == AstKind.ExprNew) return;
+            if (expression.Kind == AstKind.ExprUnary && ((TokKind)expression.A == TokKind.PlusPlus || (TokKind)expression.A == TokKind.MinusMinus)) return;
+        }
         diags.ReportTok(VibCodes.Unsupported, ta.Tokens[expression.TokIdx], "Only assignment, invocation, object creation, increment, and decrement expressions can be used as statements."u8);
     }
 
@@ -2146,6 +2183,7 @@ public static class FuncLowerer
 
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && types.IsInteger(cTid))
                 {
@@ -2155,8 +2193,10 @@ public static class FuncLowerer
                 }
                 // A nearer runtime (or differently typed const) binding hides fields and imports.
                 if (localId != -1 || isC) return false;
-                for (int d = ownerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+                int selected = SelectValueOwner(n.A, ownerDeclId, in fctx, in ast, in names);
+                if (selected >= 0)
                 {
+                    int d = selected;
                     TypeDecl otd = ast.Types[d];
                     for (int f = 0; f < otd.FieldCount; f++)
                     {
@@ -2172,17 +2212,11 @@ public static class FuncLowerer
                                     val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
                                     return true;
                                 }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId &&
-                                    TryEvalTypedIntConstExpr(fd.InitExpr, d, in fctx, in ast, in ta, in names, in bctx, in types, out _, out long initV))
-                                {
-                                    constTypeId = ft;
-                                    val = TruncateConstToType(initV, UnderlyingIntOrSelf(ft, in types));
-                                    return true;
-                                }
                             }
                         }
                     }
                 }
+                if (selected != -1) return false;
                 if (LookupImportedStaticConstReadOnly(n.A, ownerDeclId, n.TokIdx, in fctx, in ast, in ta, in names, in bctx, out int impK, out int impPrim, out int impEnumDecl, out long impBits, out _) && impK == 1)
                 {
                     constTypeId = impEnumDecl >= 0 ? FindExistingEnumTypeId(impEnumDecl, in types) : impPrim;
@@ -2194,6 +2228,7 @@ public static class FuncLowerer
 
             case AstKind.ExprMember:
             {
+                if (AstArena.HasParenthesizedReceiver(in ast, n.A)) return false;
                 if (TryResolveConstOwnerDeclFromMemberTarget(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out int earlyDecl, n.B) && earlyDecl >= 0)
                 {
                     TypeDecl etd = ast.Types[earlyDecl];
@@ -2213,13 +2248,6 @@ public static class FuncLowerer
                                 val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
                                 return true;
                             }
-                            if (fd.InitExpr >= 0 && fd.InitExpr != exprId &&
-                                TryEvalTypedIntConstExpr(fd.InitExpr, earlyDecl, in fctx, in ast, in ta, in names, in bctx, in types, out _, out long initV))
-                            {
-                                constTypeId = ft;
-                                val = TruncateConstToType(initV, UnderlyingIntOrSelf(ft, in types));
-                                return true;
-                            }
                         }
                     }
                     return false;
@@ -2229,55 +2257,8 @@ public static class FuncLowerer
                 {
                     int fv = fctx.FindVar(target.A, out bool isVarC, out _, out _);
                     if (fv >= 0 || fv == -2 || isVarC) return false;
-                    int callerUnit = ownerDeclId >= 0 ? ast.Types[ownerDeclId].UnitKind : UnitKinds.App;
-                    int callerNs = ownerDeclId >= 0 ? ast.Types[ownerDeclId].NsId : -1;
-                    int shadowDecl = -1;
-                    if (target.D == 0 && callerUnit == UnitKinds.App)
-                    {
-                        shadowDecl = DeclBinder.FindAppTypeInLexicalScope(target.A, 0, callerNs, ownerDeclId, in ast, in names, in bctx);
-                        if (shadowDecl < 0)
-                        {
-                            Option<int> gOpt = bctx.AppGlobalTypeByNameArity.Get(DeclBinder.PackNameArity(target.A, 0));
-                            if (gOpt.IsSome) shadowDecl = gOpt.Unwrap();
-                        }
-                    }
-                    else if (target.D == 1 && callerUnit == UnitKinds.App)
-                    {
-                        Option<int> gOpt = bctx.AppGlobalTypeByNameArity.Get(DeclBinder.PackNameArity(target.A, 0));
-                        if (gOpt.IsSome) shadowDecl = gOpt.Unwrap();
-                    }
 
-                    if (shadowDecl >= 0)
-                    {
-                        TypeDecl std = ast.Types[shadowDecl];
-                        for (int f = 0; f < std.FieldCount; f++)
-                        {
-                            FieldDecl fd = ast.Fields[std.FieldStart + f];
-                            if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
-                            {
-                                int ft = std.Kind == TypeDeclKinds.Enum
-                                    ? FindExistingEnumTypeId(shadowDecl, in types)
-                                    : TryResolveConstTargetType(fd.TypeNode, shadowDecl, in fctx, in ast, in ta, in names, in bctx, in types);
-                                if (ft <= 0) ft = TypeIds.I32;
-                                if (!types.IsInteger(ft)) return false;
-                                if (fd.HasConstVal != 0)
-                                {
-                                    constTypeId = ft;
-                                    val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
-                                    return true;
-                                }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId &&
-                                    TryEvalTypedIntConstExpr(fd.InitExpr, shadowDecl, in fctx, in ast, in ta, in names, in bctx, in types, out _, out long initV))
-                                {
-                                    constTypeId = ft;
-                                    val = TruncateConstToType(initV, UnderlyingIntOrSelf(ft, in types));
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
-                    }
-
+                    if (target.D == 0 && DeclBinder.ValueHidesTypeName(target.A, ownerDeclId, in ast, in names, in bctx)) return false;
                     if (target.D != 1)
                     {
                         if (DeclBinder.TryEvalBuiltinNumericConstMember(names.Text(target.A), names.Text(n.B), out int bTid, out long bVal, out bool bFloat) && !bFloat)
@@ -2288,39 +2269,9 @@ public static class FuncLowerer
                         }
                     }
                 }
-                if (TryResolveConstOwnerDeclFromMemberTarget(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out int mOwnerDecl) && mOwnerDecl >= 0)
+                if (DeclBinder.TryEvalConstInteger(in ast, in ta, in names, in bctx, ownerDeclId, exprId, out int fallbackTid, out int fallbackEnum, out long fallbackMv))
                 {
-                    TypeDecl mtd = ast.Types[mOwnerDecl];
-                    for (int f = 0; f < mtd.FieldCount; f++)
-                    {
-                        FieldDecl fd = ast.Fields[mtd.FieldStart + f];
-                        if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
-                        {
-                            int ft = mtd.Kind == TypeDeclKinds.Enum
-                                ? FindExistingEnumTypeId(mOwnerDecl, in types)
-                                : TryResolveConstTargetType(fd.TypeNode, mOwnerDecl, in fctx, in ast, in ta, in names, in bctx, in types);
-                            if (ft <= 0) ft = TypeIds.I32;
-                            if (!types.IsInteger(ft)) return false;
-                            if (fd.HasConstVal != 0)
-                            {
-                                constTypeId = ft;
-                                val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
-                                return true;
-                            }
-                            if (fd.InitExpr >= 0 && fd.InitExpr != exprId &&
-                                TryEvalTypedIntConstExpr(fd.InitExpr, mOwnerDecl, in fctx, in ast, in ta, in names, in bctx, in types, out _, out long initV))
-                            {
-                                constTypeId = ft;
-                                val = TruncateConstToType(initV, UnderlyingIntOrSelf(ft, in types));
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
-                }
-                if (DeclBinder.TryEvalConstExpr(in ast, in ta, in names, in bctx, ownerDeclId, exprId, out long fallbackMv))
-                {
-                    constTypeId = TypeIds.I32;
+                    constTypeId = fallbackEnum >= 0 ? FindExistingEnumTypeId(fallbackEnum, in types) : fallbackTid;
                     val = fallbackMv;
                     return true;
                 }
@@ -2415,6 +2366,12 @@ public static class FuncLowerer
                 int dstT = TryResolveConstTargetType(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types);
                 if (dstT <= 0 || !types.IsInteger(dstT)) return false;
                 int effDst = UnderlyingIntOrSelf(dstT, in types);
+                if (IsTargetTypedDefault(n.B, in ast))
+                {
+                    constTypeId = dstT;
+                    val = 0;
+                    return true;
+                }
                 if (TryEvalTypedIntConstExpr(n.B, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out int nativeSourceType, out long subV))
                 {
                     if ((effDst == TypeIds.NInt || effDst == TypeIds.NUInt) &&
@@ -2642,30 +2599,6 @@ public static class FuncLowerer
         return -1;
     }
 
-    public static void ValidateConstFieldInit(
-        int ownerDeclId,
-        int fieldTypeId,
-        int initExprId,
-        int tokIdx,
-        in AstArena ast,
-        in TokenArena ta,
-        ref Interner names,
-        ref BinderCtx bctx,
-        ref TypeTable types,
-        ref MirModuleArena mir,
-        ref DiagnosticBag diags)
-    {
-        if (initExprId < 0 || fieldTypeId == TypeIds.Error || ast.Types[ownerDeclId].FuncCount == 0 && ast.Funcs.Count == 0)
-        {
-            return;
-        }
-        int dummyFnDecl = ast.Types[ownerDeclId].FuncCount > 0 ? ast.Types[ownerDeclId].FuncStart : 0;
-        var fctx = new FuncLowerCtx(-1, dummyFnDecl, -1, TypeIds.Void, isCtor: false, returnsByRef: false, returnRefMut: false);
-        fctx.EnclosingOwnerDeclId = ownerDeclId;
-        fctx.CurBlock = fctx.NewBlock();
-        _ = LowerExprAsOperand(initExprId, fieldTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-    }
-
     private static int UnderlyingIntOrSelf(int typeId, in TypeTable types)
     {
         if (typeId >= 0 && typeId < types.Items.Count && types.Items[typeId].Kind == TypeKinds.Enum)
@@ -2884,12 +2817,14 @@ public static class FuncLowerer
         int memberHintNameId)
     {
         resolvedDeclId = -1;
+        if (AstArena.HasParenthesizedReceiver(in ast, targetExprId)) return false;
         AstNode t = ast.Nodes[targetExprId];
         GetActiveUsingSlice(ownerDeclId, t.TokIdx, in fctx, in ast, in ta, out int callerUnit, out int curNs, out int effOwner, out int uStart, out int uCount);
 
         if (t.Kind == AstKind.ExprIdent)
         {
             if (t.C > 0 || t.D == 2) return false;
+            if (t.D == 0 && DeclBinder.ValueHidesTypeName(t.A, effOwner, in ast, in names, in bctx)) return false;
             if (t.D == 1)
             {
                 if (callerUnit == UnitKinds.App)
@@ -3199,6 +3134,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && types.IsFloat(cTid))
                 {
@@ -3208,8 +3144,10 @@ public static class FuncLowerer
                 }
                 // A nearer runtime (or differently typed const) binding hides fields and imports.
                 if (localId != -1 || isC) return false;
-                for (int d = ownerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+                int selected = SelectValueOwner(n.A, ownerDeclId, in fctx, in ast, in names);
+                if (selected >= 0)
                 {
+                    int d = selected;
                     TypeDecl otd = ast.Types[d];
                     for (int f = 0; f < otd.FieldCount; f++)
                     {
@@ -3225,17 +3163,11 @@ public static class FuncLowerer
                                     val = ft == TypeIds.F32 ? (double)BitsToFloat(fd.ConstVal) : BitsToDouble(fd.ConstVal);
                                     return true;
                                 }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId &&
-                                    TryEvalFloatConstOrIntAsFloat(fd.InitExpr, d, in fctx, in ast, in ta, in names, in bctx, in types, out _, out double initD))
-                                {
-                                    floatTypeId = ft;
-                                    val = ft == TypeIds.F32 ? (double)(float)initD : initD;
-                                    return true;
-                                }
                             }
                         }
                     }
                 }
+                if (selected != -1) return false;
                 if (LookupImportedStaticConstReadOnly(n.A, ownerDeclId, n.TokIdx, in fctx, in ast, in ta, in names, in bctx, out int fImpK, out int fImpPrim, out _, out _, out double fImpVal) && (fImpK == 3 || fImpK == 4))
                 {
                     floatTypeId = fImpPrim;
@@ -3246,9 +3178,11 @@ public static class FuncLowerer
             }
             case AstKind.ExprMember:
             {
+                if (AstArena.HasParenthesizedReceiver(in ast, n.A)) return false;
                 AstNode target = ast.Nodes[n.A];
                 if (target.Kind == AstKind.ExprIdent && target.D != 1)
                 {
+                    if (target.D == 0 && DeclBinder.ValueHidesTypeName(target.A, ownerDeclId, in ast, in names, in bctx)) return false;
                     int fv = fctx.FindVar(target.A, out bool isVC, out _, out _);
                     if (fv < 0 && fv != -2 && !isVC)
                     {
@@ -3282,13 +3216,6 @@ public static class FuncLowerer
                                     val = ft == TypeIds.F32 ? (double)BitsToFloat(fd.ConstVal) : BitsToDouble(fd.ConstVal);
                                     return true;
                                 }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId &&
-                                    TryEvalFloatConstOrIntAsFloat(fd.InitExpr, mDecl, in fctx, in ast, in ta, in names, in bctx, in types, out _, out double initD))
-                                {
-                                    floatTypeId = ft;
-                                    val = ft == TypeIds.F32 ? (double)(float)initD : initD;
-                                    return true;
-                                }
                             }
                         }
                     }
@@ -3318,6 +3245,12 @@ public static class FuncLowerer
             {
                 int dstT = TryResolveConstTargetType(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types);
                 if (!types.IsFloat(dstT)) return false;
+                if (IsTargetTypedDefault(n.B, in ast))
+                {
+                    floatTypeId = dstT;
+                    val = 0.0;
+                    return true;
+                }
                 if (dstT == TypeIds.F32)
                 {
                     if (!TryEvalConstToSingle(n.B, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out float f32, allowEnumSource: true))
@@ -3565,6 +3498,7 @@ public static class FuncLowerer
                 return true;
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && cTid == TypeIds.Str)
                 {
@@ -3573,8 +3507,10 @@ public static class FuncLowerer
                 }
                 // A nearer runtime (or differently typed const) binding hides fields and imports.
                 if (localId != -1 || isC) return false;
-                for (int d = ownerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+                int selected = SelectValueOwner(n.A, ownerDeclId, in fctx, in ast, in names);
+                if (selected >= 0)
                 {
+                    int d = selected;
                     TypeDecl otd = ast.Types[d];
                     for (int f = 0; f < otd.FieldCount; f++)
                     {
@@ -3589,14 +3525,11 @@ public static class FuncLowerer
                                     CollectConstStrSlices(fd.ConstVal, in bctx, ref outSlices);
                                     return true;
                                 }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId)
-                                {
-                                    return TryEvalStringConstSlicesReadOnly(fd.InitExpr, d, in fctx, in ast, in ta, in names, in bctx, in types, ref outSlices);
-                                }
                             }
                         }
                     }
                 }
+                if (selected != -1) return false;
                 if (LookupImportedStaticConstReadOnly(n.A, ownerDeclId, n.TokIdx, in fctx, in ast, in ta, in names, in bctx, out int sImpK, out _, out _, out long sImpCode, out _) && sImpK == 5)
                 {
                     CollectConstStrSlices(sImpCode, in bctx, ref outSlices);
@@ -3622,10 +3555,6 @@ public static class FuncLowerer
                                 {
                                     CollectConstStrSlices(fd.ConstVal, in bctx, ref outSlices);
                                     return true;
-                                }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId)
-                                {
-                                    return TryEvalStringConstSlicesReadOnly(fd.InitExpr, mDecl, in fctx, in ast, in ta, in names, in bctx, in types, ref outSlices);
                                 }
                             }
                         }
@@ -3756,6 +3685,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && cTid == TypeIds.Bool)
                 {
@@ -3764,8 +3694,10 @@ public static class FuncLowerer
                 }
                 // A nearer runtime (or differently typed const) binding hides fields and imports.
                 if (localId != -1 || isC) return false;
-                for (int d = ownerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+                int selected = SelectValueOwner(n.A, ownerDeclId, in fctx, in ast, in names);
+                if (selected >= 0)
                 {
+                    int d = selected;
                     TypeDecl otd = ast.Types[d];
                     for (int f = 0; f < otd.FieldCount; f++)
                     {
@@ -3776,14 +3708,11 @@ public static class FuncLowerer
                             if (ft == TypeIds.Bool)
                             {
                                 if (fd.HasConstVal != 0) { val = fd.ConstVal != 0; return true; }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId)
-                                {
-                                    return TryEvalBoolConstExpr(fd.InitExpr, d, in fctx, in ast, in ta, in names, in bctx, in types, out val);
-                                }
                             }
                         }
                     }
                 }
+                if (selected != -1) return false;
                 if (LookupImportedStaticConstReadOnly(n.A, ownerDeclId, n.TokIdx, in fctx, in ast, in ta, in names, in bctx, out int bImpK, out _, out _, out long bImpBits, out _) && bImpK == 2)
                 {
                     val = bImpBits != 0;
@@ -3805,10 +3734,6 @@ public static class FuncLowerer
                             if (ft == TypeIds.Bool)
                             {
                                 if (fd.HasConstVal != 0) { val = fd.ConstVal != 0; return true; }
-                                if (fd.InitExpr >= 0 && fd.InitExpr != exprId)
-                                {
-                                    return TryEvalBoolConstExpr(fd.InitExpr, mDecl, in fctx, in ast, in ta, in names, in bctx, in types, out val);
-                                }
                             }
                         }
                     }
@@ -3834,6 +3759,11 @@ public static class FuncLowerer
             case AstKind.ExprCast:
                 if (TryResolveConstTargetType(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types) == TypeIds.Bool)
                 {
+                    if (IsTargetTypedDefault(n.B, in ast))
+                    {
+                        val = false;
+                        return true;
+                    }
                     return TryEvalBoolConstExpr(n.B, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out val);
                 }
                 return false;
@@ -4536,6 +4466,7 @@ public static class FuncLowerer
             var emptyM = new Vec<int>();
             int gInst = DeclBinder.EnsureFuncInstance(getEnumFId, collType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
             PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
+            fctx.CopiedPayloadExpr = SkipUncheckedContexts(collExpr, in ast, out _);
             int recvPl = LowerPlaceOrTemp(collExpr, collType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int viewOp = EmitZeroArgInstanceCall(gInst, recvPl, collType, -1, tokIdx, ref fctx, in types, ref mir);
             int viewTmp = fctx.NewTemp(viewTypeId, tokIdx, ref mir);
@@ -4977,25 +4908,41 @@ public static class FuncLowerer
         if (loan >= 0) fctx.Emit(new MirInst(MirOp.KeepBorrowAlive, -1, -1, 0, TypeIds.Void, loan, 0, 0, 0, tokIdx));
     }
 
+    // SPEC 3.1: `Some.Value`, `Ok.Value` and `Err.Error` are readonly fields, so a value payload is never mutated
+    // through them. A class payload is a reference and stays mutable. As Stage-0 does, this refuses only a change
+    // of the payload itself (see `CopiedPayloadExpr`).
+    private static bool IsReadonlyValuePayload(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
+        in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        int target = SkipUncheckedContexts(exprId, in ast, out _);
+        if (target == fctx.CopiedPayloadExpr) return false;
+        AstNode n = ast.Nodes[target];
+        if (n.Kind != AstKind.ExprMember || (n.B != bctx.IdValue && n.B != bctx.IdError)) return false;
+        int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        TypeInfo wrapper = types.Items[wrapperType];
+        return IsPayloadMember(in wrapper, n.B, in bctx) && types.Items[wrapper.A].Kind != TypeKinds.Class;
+    }
+
     private static bool IsPayloadMember(in TypeInfo wrapper, int member, in BinderCtx bctx) =>
         ((wrapper.Kind == TypeKinds.SomeWrap || wrapper.Kind == TypeKinds.OkWrap) && member == bctx.IdValue) ||
         (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
 
     // The source of a ref local or ref return. A Core wrapper is laid out as its payload, so `ref s.Value` is the
-    // wrapper's own storage typed as the payload. Every other source is an ordinary place.
+    // wrapper's own storage typed as the payload. The wrapper may be a variable or a ref return; a by-value one
+    // lands in a temporary, which the caller refuses. Every other source is an ordinary place.
     private static int LowerRefBindingSource(int exprId, bool isMut, ref FuncLowerCtx fctx, in AstArena ast,
         in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
     {
         AstNode n = ast.Nodes[exprId];
         if (n.Kind == AstKind.ExprUnary && n.C == 0 && (TokKind)n.A == TokKind.KwRef) n = ast.Nodes[n.B];
         if (!isMut && n.Kind == AstKind.ExprMember && (n.B == bctx.IdValue || n.B == bctx.IdError) &&
-            IsPlaceExpression(n.A, in ast, in fctx, in types))
+            !(TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDecl, out _, memberHintNameId: n.B) && staticDecl >= 0))
         {
             int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             TypeInfo wrapper = types.Items[wrapperType];
             if (IsPayloadMember(in wrapper, n.B, in bctx))
             {
-                int basePl = LowerPlace(n.A, false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int basePl = LowerPlaceOrTemp(n.A, wrapperType, false, false, n.TokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 MirPlace bp = mir.Places[basePl];
                 var projs = new Vec<MirProj>(bp.ProjCount);
                 for (int i = 0; i < bp.ProjCount; i++) projs.Push(mir.Projs[bp.ProjStart + i]);
@@ -5305,6 +5252,8 @@ public static class FuncLowerer
                 fctx.CurBlock = nextLblBlk;
             }
 
+            // Every label of the section failed, which leaves the section and its pattern and guard variables.
+            EmitScopeExitsDownTo(fctx.ScopeDepth, sec.TokIdx, ref fctx, ref mir);
             int afterSecTestsBlk = fctx.NewBlock();
             fctx.Terminate(new MirTerm(MirTermKind.Goto, afterSecTestsBlk, 0, 0, 0, 0, 0, sec.TokIdx));
 
@@ -5954,16 +5903,17 @@ public static class FuncLowerer
                 bool restorePayload = false;
                 int rebuildPl = -1;
                 int failLblBlk = nextLblBlk;
+                int missBlk = fctx.NewBlock();
                 if (useWholeUnionFallback)
                 {
                     restorePayload = WholeUnionArmRestoresPayload(sti, isFirstVariant, armPayloadLid, payloadType, isBorrowed, lbl.A, in ast, in types);
                     if (restorePayload) failLblBlk = fctx.NewBlock();
-                    rebuildPl = EmitWholeUnionArmTest(sti, isFirstVariant, armPayloadLid, payloadType, scrutPlace, lbl.A, lbl.TokIdx, wrapStageBlk, failLblBlk, subBorrow, subShared, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    rebuildPl = EmitWholeUnionArmTest(sti, isFirstVariant, armPayloadLid, payloadType, scrutPlace, lbl.A, lbl.TokIdx, wrapStageBlk, missBlk, subBorrow, subShared, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
                 else if (innerSubPat >= 0 && armPayloadLid >= 0)
                 {
                     int subPl = mir.AddPlaceLocal(armPayloadLid, payloadType);
-                    LowerPatternOnPlaceBranch(subPl, payloadType, innerSubPat, pat.TokIdx, wrapStageBlk, nextLblBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, subBorrow || sharedRetry, subShared || sharedRetry);
+                    LowerPatternOnPlaceBranch(subPl, payloadType, innerSubPat, pat.TokIdx, wrapStageBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, subBorrow || sharedRetry, subShared || sharedRetry);
                 }
                 else
                 {
@@ -5999,8 +5949,9 @@ public static class FuncLowerer
                 if (lbl.B >= 0)
                 {
                     fctx.CurBlock = afterInnerBlk;
-                    LowerSwitchGuard(lbl.B, guardPlace, bodyBlk, failLblBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, laterTest, laterTest ? rvalueViewLoan : -1);
+                    LowerSwitchGuard(lbl.B, guardPlace, bodyBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, laterTest, laterTest ? rvalueViewLoan : -1);
                 }
+                LeaveScopeOnEdge(missBlk, failLblBlk, lbl.TokIdx, ref fctx, ref mir);
                 if (restorePayload)
                 {
                     EmitWholeUnionPayloadRestore(sti, isFirstVariant, payloadLid, rebuildPl, failLblBlk, nextLblBlk, lbl.TokIdx, ref fctx, in ast, ref types, ref mir);
@@ -6013,7 +5964,8 @@ public static class FuncLowerer
 
                 fctx.CurBlock = bodyBlk;
                 int contDepth = outerContinueDepth >= 0 ? outerContinueDepth : fctx.ScopeDepth;
-                fctx.Loops.Push(new LoopFrame(exitBlk, outerContinue, fctx.ScopeDepth, contDepth));
+                // `break` ends the label's scope and the variant's, which holds the payload, as the section's end does.
+                fctx.Loops.Push(new LoopFrame(exitBlk, outerContinue, fctx.ScopeDepth - 1, contDepth));
                 for (int st = 0; st < sec.D; st++)
                 {
                     LowerStatement(ast.Extra[sec.C + st], ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -6408,7 +6360,8 @@ public static class FuncLowerer
             case AstKind.PatConst:
             {
                 int diagBeforePatConst = diags.Items.Count;
-                if (TryResolveStaticTypeTarget(pat.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int barePatTid))
+                if (TryResolveStaticTypeTarget(pat.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out int barePatTid) ||
+                    (pat.B != 0 && NamesTypeAt(pat.A, in fctx, in ast, in ta, in names, in bctx)))
                 {
                     if (diags.Items.Count > diagBeforePatConst)
                     {
@@ -6517,7 +6470,8 @@ public static class FuncLowerer
             {
                 CheckNoPatternDeclarations(pat.A, in ast, in ta, in names, ref diags);
                 AstNode innerNot = ast.Nodes[pat.A];
-                if (innerNot.Kind == AstKind.PatWildcard || (innerNot.Kind == AstKind.PatDecl && innerNot.C == 0))
+                if (innerNot.Kind == AstKind.PatWildcard ||
+                    (innerNot.Kind == AstKind.PatDecl && innerNot.C == 0 && (innerNot.A < 0 || scrutType != TypeIds.Str)))
                 {
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[pat.TokIdx], "An expression can never match a negated irrefutable pattern (CS8518)."u8);
                 }
@@ -6747,6 +6701,9 @@ public static class FuncLowerer
         }
     }
 
+    private static bool IsTargetTypedDefault(int exprId, in AstArena ast) =>
+        ast.Nodes[exprId].Kind == AstKind.ExprDefault && ast.Nodes[exprId].A < 0;
+
     private static void CheckSourcePatternConstant(int exprId, int tokIdx, ref FuncLowerCtx fctx,
         in AstArena ast, in TokenArena ta, in Interner names, in BinderCtx bctx, in TypeTable types, ref DiagnosticBag diags)
     {
@@ -6818,6 +6775,8 @@ public static class FuncLowerer
         bool scalar = scrutType == TypeIds.Bool || types.IsInteger(scrutType) || types.IsFloat(scrutType);
         bool impossible = false;
         bool full = false;
+        bool constantMatches = false;
+        bool constantKnown = false;
         if (scalar)
         {
             var covered = new Vec<UInterval>();
@@ -6833,9 +6792,14 @@ public static class FuncLowerer
             EvaluateNominalPatternMustMay(patNodeId, scrutType, !nullable, ref fctx, in ast, in ta, in names, ref bctx, ref types, out bool mustNull, out bool mayNull);
             impossible = !mayNonNull && !mayNull;
             full = mustNonNull && mustNull;
+            // A constant string is never null, so the non-null answer alone decides it (CS8793, CS8519). A pattern
+            // that declares a name is left open: it reports nothing and keeps both edges.
+            if (scrutType == TypeIds.Str && (mustNonNull || !mayNonNull) && (pat.Kind != AstKind.PatDecl || (pat.B < 0 && pat.D == 0)))
+            {
+                constantKnown = TryEvalStringConstCode(scrutExprId, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, ref bctx, in types, out _);
+                constantMatches = constantKnown && mustNonNull;
+            }
         }
-        bool constantMatches = false;
-        bool constantKnown = false;
         if (TryGetSourceSwitchConstant(scrutExprId, scrutType, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out ulong value, out bool isNaN))
             constantKnown = TryMatchSourceSwitchConstant(patNodeId, scrutType, value, isNaN, fctx.EnclosingOwnerDeclId, ref fctx, in ast, in ta, in names, ref bctx, ref types, out constantMatches);
         bool classic = pat.Kind == AstKind.PatDecl && pat.C != 0;
@@ -6860,7 +6824,9 @@ public static class FuncLowerer
                 {
                     if (target != scrutType)
                         diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[scrutExprId].TokIdx], "C# warning CS0184 is not permitted in Vibranium: The given expression is never of the provided type."u8);
-                    else if ((scrutType != TypeIds.Str && types.Items[scrutType].Kind != TypeKinds.Class) || ast.Nodes[scrutExprId].Kind == AstKind.ExprStrLit)
+                    else if (scrutType == TypeIds.Str
+                        ? TryEvalStringConstCode(scrutExprId, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, ref bctx, in types, out _)
+                        : types.Items[scrutType].Kind != TypeKinds.Class)
                         diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[scrutExprId].TokIdx], "C# warning CS0183 is not permitted in Vibranium: The given expression is always of the provided type."u8);
                 }
             }
@@ -6923,7 +6889,7 @@ public static class FuncLowerer
             failBlk = tmpBlk;
         }
         AstNode pat = ast.Nodes[patNodeId];
-        if (invertTopNot && (pat.Kind == AstKind.PatWildcard || (pat.Kind == AstKind.PatDecl && pat.C == 0)))
+        if (invertTopNot && (pat.Kind == AstKind.PatWildcard || (pat.Kind == AstKind.PatDecl && pat.C == 0 && pat.A < 0)))
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[outerNotTokIdx], "An expression can never match a negated irrefutable pattern (CS8518)."u8);
         }
@@ -6947,6 +6913,11 @@ public static class FuncLowerer
             }
             int sOp = LowerExprAsOperand(scrutExprId, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int sType = mir.Operands[sOp].TypeId;
+            // `not T` can match a `string`, which C# lets be null.
+            if (invertTopNot && pat.Kind == AstKind.PatDecl && pat.C == 0 && pat.A >= 0 && sType != TypeIds.Str)
+            {
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[outerNotTokIdx], "An expression can never match a negated irrefutable pattern (CS8518)."u8);
+            }
             int sTmp = fctx.NewTemp(sType, tokIdx, ref mir);
             int sPl = mir.AddPlaceLocal(sTmp, sType);
             fctx.Emit(new MirInst(MirOp.AssignUse, sPl, -1, 0, sType, sOp, 0, 0, 0, tokIdx));
@@ -7323,7 +7294,7 @@ public static class FuncLowerer
                 int lid = fctx.FindVar(n.A, out bool isConst, out _, out _);
                 if (isConst) return false;
                 if (lid >= 0) return true;
-                if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0 && FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
+                if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0 && FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
                 {
                     return true;
                 }
@@ -7608,12 +7579,15 @@ public static class FuncLowerer
             }
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return TypeIds.Error;
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out _);
                 if (isConst || lid == -2) return constTypeId;
                 if (lid >= 0) return fctx.Locals[lid].TypeId;
                 int curOwnerDecl = fctx.EnclosingOwnerDeclId;
+                int selected = SelectValueOwner(n.A, curOwnerDecl, in fctx, in ast, in names);
                 for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
                 {
+                    if (d != selected) continue;
                     TypeDecl otd = ast.Types[d];
                     for (int f = 0; f < otd.FieldCount; f++)
                     {
@@ -7625,9 +7599,9 @@ public static class FuncLowerer
                         }
                     }
                 }
-                if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0)
+                if ((fctx.ThisLocalId >= 0 || fctx.IsCtor) && fctx.OwnerTypeId >= 0 && selected == curOwnerDecl)
                 {
-                    int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+                    int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0) return types.Fields[types.Items[fctx.OwnerTypeId].FieldStart + fIdx].TypeId;
                     int ownerDecl = types.Items[fctx.OwnerTypeId].A;
                     int propGet = FindMethodInType(ownerDecl, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: false, in ast);
@@ -7638,6 +7612,7 @@ public static class FuncLowerer
                 }
                 for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
                 {
+                    if (d != selected) continue;
                     if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
                     int sPropGet = FindMethodInType(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0)
@@ -7648,7 +7623,7 @@ public static class FuncLowerer
                         return DeclBinder.ResolveTypeNode(ast.Funcs[sPropGet].RetTypeNode, subNames.AsReadOnlySpan(), subVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags, reportLinearErrors: false);
                     }
                 }
-                if (TryResolveUsingStaticValueMember(n.A, n.TokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usKind, out int usOwnerDecl, out int usOwnerTid, out int usFieldIdx, out int usPropGet, out _, out _, out int usBTypeId, out _, out _))
+                if (selected == -1 && TryResolveUsingStaticValueMember(n.A, n.TokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usKind, out int usOwnerDecl, out int usOwnerTid, out int usFieldIdx, out int usPropGet, out _, out _, out int usBTypeId, out _, out _))
                 {
                     var usTpN = new Vec<int>();
                     var usTpV = new Vec<int>();
@@ -7719,7 +7694,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprMember:
             {
-                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDeclId, out int staticTid, memberHintNameId: n.B, isMethodCallHint: false))
+                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDeclId, out int staticTid, memberHintNameId: n.B))
                 {
                     ReadOnlySpan<byte> stTargetName = GetStaticTargetEffectiveLeafName(n.A, in fctx, in ast, in ta, in names, in bctx, out _);
                     if (staticDeclId < 0 &&
@@ -7856,6 +7831,10 @@ public static class FuncLowerer
                     return (types.IsInteger(lt) && types.IntBitWidth(lt) < 32) ? TypeIds.I32 : lt;
                 }
                 int rt = InferExprType(n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                if (lt == TypeIds.Bool && rt == TypeIds.Bool && (bk == TokKind.Amp || bk == TokKind.Pipe || bk == TokKind.Caret))
+                {
+                    return TypeIds.Bool;
+                }
                 if (bk == TokKind.Plus && lt == TypeIds.Str && rt == TypeIds.Str)
                 {
                     return TypeIds.Str;
@@ -7988,6 +7967,8 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprIdent)
         {
+            if (BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx)) return TypeIds.Error;
+
             // 1. Visible local functions (method group hides outer scopes)
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
@@ -8030,7 +8011,7 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprMember)
         {
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDecl, out int stTid, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDecl, out int stTid, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: false))
             {
                 if (stDecl >= 0)
                 {
@@ -8562,6 +8543,37 @@ public static class FuncLowerer
         return false;
     }
 
+    // C# binds `F(...)` to the nearest declaration of F that can be invoked. A local, a parameter
+    // or a method type parameter cannot, and hides every method of its name.
+    private static bool BareCallNameIsNotInvocable(int nameId, int explicitTaCount, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
+    {
+        if (explicitTaCount != 0) return false;
+        for (int i = 0; i < fctx.Vars.Count; i++)
+        {
+            if (fctx.Vars[i].NameId == nameId) return true;
+        }
+        for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
+        {
+            if (ast.Funcs[fctx.VisibleLocalFuncs[i]].NameId == nameId) return false;
+        }
+        for (int i = 0; i < fctx.EnclosingBindings.Count; i++)
+        {
+            if (fctx.EnclosingBindings[i].NameId == nameId) return true;
+        }
+        FuncDecl current = ast.Funcs[fctx.FuncDeclId];
+        for (int i = 0; i < current.TypeParamCount; i++)
+        {
+            if (ast.Extra[current.TypeParamStart + i] == nameId) return true;
+        }
+        for (int d = fctx.EnclosingOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+        {
+            if (HasAccessibleMethodNamed(d, nameId, 0, ref fctx, in ast, in bctx)) return false;
+            TypeDecl owner = ast.Types[d];
+            if (DeclBinder.HasPrimaryCtorParam(in owner, nameId, in ast)) return true;
+        }
+        return false;
+    }
+
     private static bool HasAccessibleOpAddAssign(int declId, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
     {
         if (declId < 0) return false;
@@ -8683,7 +8695,7 @@ public static class FuncLowerer
             {
                 int fv = fctx.FindVar(n.A, out bool isC, out _, out _);
                 if (fv >= 0 || fv == -2 || isC) return false;
-                if (fctx.OwnerTypeId >= 0 && FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
+                if (fctx.OwnerTypeId >= 0 && FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
                 for (int tp = 0; tp < fctx.TpNames.Count; tp++)
                 {
                     if (fctx.TpNames[tp] == n.A) return false;
@@ -8878,52 +8890,60 @@ public static class FuncLowerer
         return ""u8;
     }
 
-    private static bool TypeHasInstanceMemberNamed(
-        int varTypeId,
-        int declId,
-        int memberNameId,
-        bool isMethodCall,
-        ref FuncLowerCtx fctx,
-        in AstArena ast,
-        in Interner names,
-        in BinderCtx bctx,
-        in TypeTable types)
+    // In `Color.X`, where a value `Color` has the type `Color`, only a static member or nested type X
+    // means the type. Anything else, an extension method included, is called on the value.
+    // In `Name.X` with a value named like its type, whether X is taken from the type. For a call C# keeps both
+    // the static and the instance methods and lets overload resolution pick; `mixed` says both fit the call.
+    private static bool NamesStaticMember(int nameId, int declId, int callerOwner, int callArgs, int callTypeArgs, in AstArena ast, in Interner names, in BinderCtx bctx, out bool mixed)
     {
-        if (declId < 0 || memberNameId < 0) return false;
-        TypeDecl td = ast.Types[declId];
-        if (td.Kind == TypeDeclKinds.Enum) return false;
-        if (isMethodCall)
+        mixed = false;
+        if (DeclBinder.FindOwnerMember(nameId, declId, 0, 0, in ast, in names).Kind == DeclBinder.MemberNone)
+            return ast.GenericNestedTypes.Get(AstArena.NestedTypeKey(declId, nameId)).IsSome;
+        if (!DeclBinder.HasInstanceMember(nameId, declId, callerOwner, in ast, in names, bctx.CompilingStdItself)) return true;
+        if (callArgs < 0) return false;
+        bool instance = false;
+        bool statics = false;
+        TypeDecl type = ast.Types[declId];
+        for (int m = 0; m < type.FuncCount; m++)
         {
-            for (int m = 0; m < td.FuncCount; m++)
-            {
-                int fId = td.FuncStart + m;
-                FuncDecl fd = ast.Funcs[fId];
-                if ((fd.Flags & DeclFlags.IsCtor) == 0 && (fd.Flags & DeclFlags.Static) == 0 &&
-                    fd.NameId == memberNameId && IsAccessibleFuncFromCaller(fId, ref fctx, in ast, in bctx))
-                {
-                    return true;
-                }
-            }
-            return false;
+            FuncDecl method = ast.Funcs[type.FuncStart + m];
+            if (method.NameId != nameId || callArgs > method.ParamCount || (callTypeArgs > 0 && method.TypeParamCount != callTypeArgs) ||
+                !DeclBinder.IsMemberAccessibleFrom(callerOwner, declId, method.Flags, in ast, in bctx)) continue;
+            int required = 0;
+            for (int p = 0; p < method.ParamCount; p++)
+                if (ast.Params[method.ParamStart + p].DefaultExpr < 0) required += 1;
+            if (callArgs < required) continue;
+            if ((method.Flags & DeclFlags.Static) != 0) statics = true;
+            else instance = true;
         }
-        if (varTypeId >= 0 && FindInstanceFieldIndex(varTypeId, memberNameId, in types) >= 0) return true;
-        int propGet = FindMethodInType(declId, MakePropGetterLookup(memberNameId, in ast, in names), 0, isStatic: false, in ast);
-        if (propGet >= 0 && IsAccessibleFuncFromCaller(propGet, ref fctx, in ast, in bctx)) return true;
-        var setBuf = new StringBuf(32);
-        setBuf.Append("set_"u8);
-        setBuf.Append(names.Text(memberNameId));
-        int setId = FindInternedText(setBuf.AsUtf8(), in names);
-        if (setId >= 0)
-        {
-            int propSet = FindMethodInType(declId, setId, 1, isStatic: false, in ast);
-            if (propSet >= 0 && IsAccessibleFuncFromCaller(propSet, ref fctx, in ast, in bctx)) return true;
-        }
-        return false;
+        mixed = statics && instance;
+        return statics && !instance;
     }
 
-    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1, false);
+    private static void ReportMixedCall(Token token, ref DiagnosticBag diags) =>
+        diags.ReportTok(VibCodes.Unsupported, token, "A call that fits both a static and an instance method through a value named like its type is not supported in Vibranium; rename the value."u8);
 
-    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId, int memberHintNameId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, memberHintNameId, false);
+    // Whether a bare `x is Name` can be a type test, which C# tries before any value of the name.
+    private static bool NamesTypeAt(int exprId, in FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, in BinderCtx bctx)
+    {
+        AstNode n = ast.Nodes[exprId];
+        if (n.Kind != AstKind.ExprIdent || n.C != 0) return false;
+        GetActiveUsingSlice(-1, n.TokIdx, in fctx, in ast, in ta, out int unit, out int ns, out int owner, out int start, out int count);
+        return DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, unit, ns, owner, start, count, in ast, in names, in bctx) >= 0 ||
+            DeclBinder.TryMapSystemPrimTypeName(names.Text(n.A), out _);
+    }
+
+    // A value of a keyword type, `int Int32`, is read as its System name only for a static member of it.
+    private static bool IsPrimitiveStaticMember(ReadOnlySpan<byte> typeName, int memberNameId, in Interner names, in BinderCtx bctx)
+    {
+        ReadOnlySpan<byte> member = names.Text(memberNameId);
+        return memberNameId == bctx.IdTryParse || (Bytes.Eq(member, "Empty"u8) && Bytes.Eq(typeName, "String"u8)) ||
+            DeclBinder.TryEvalBuiltinNumericConstMember(typeName, member, out _, out _, out _);
+    }
+
+    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1);
+
+    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId, int memberHintNameId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, memberHintNameId, -1, 0, false);
 
     private static bool TryResolveStaticTypeTarget(
         int exprId,
@@ -8937,10 +8957,13 @@ public static class FuncLowerer
         out int declId,
         out int concreteTypeId,
         int memberHintNameId,
-        bool isMethodCallHint)
+        int callArgs,
+        int callTypeArgs,
+        bool reportMixed)
     {
         declId = -1;
         concreteTypeId = -1;
+        if (AstArena.HasParenthesizedReceiver(in ast, exprId)) return false;
         AstNode n = ast.Nodes[exprId];
 
         GetActiveUsingSlice(-1, n.TokIdx, in fctx, in ast, in ta, out int callerUnit, out int curNs, out int curOwner, out int uStart, out int uCount);
@@ -8949,7 +8972,7 @@ public static class FuncLowerer
         {
             // 1. Nested type on a resolved outer type (`Outer.Inner<...>`)
             int diagSave = diags.Items.Count;
-            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int parentDeclId, out _, memberHintNameId: n.B, isMethodCallHint: false) && parentDeclId >= 0)
+            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int parentDeclId, out _, memberHintNameId: n.B) && parentDeclId >= 0)
             {
                 for (int ci = 0; ci < ast.Types.Count; ci++)
                 {
@@ -9043,11 +9066,12 @@ public static class FuncLowerer
         // Unqualified identifier: locals, parameters, consts, and instance fields shadow types EXCEPT C# §12.8.7.2 (`Color.Red` when variable `Color` has type `Color`)!
         int foundVar = fctx.FindVar(n.A, out bool isConstVar, out int constVarTid, out _);
         int instFieldIdx = (foundVar < 0 && foundVar != -2 && !isConstVar && fctx.OwnerTypeId >= 0)
-            ? FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types)
+            ? FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types)
             : -1;
-        if (foundVar >= 0 || foundVar == -2 || isConstVar || instFieldIdx >= 0)
+        // A name with type arguments is never a local, parameter or field.
+        if (n.C == 0 && (foundVar >= 0 || foundVar == -2 || isConstVar || instFieldIdx >= 0))
         {
-            if (n.C != 0 || memberHintNameId < 0) return false;
+            if (memberHintNameId < 0) return false;
             int shadowVarTid;
             if (isConstVar || foundVar == -2)
             {
@@ -9071,17 +9095,21 @@ public static class FuncLowerer
             if ((svti.Kind == TypeKinds.Enum || svti.Kind == TypeKinds.Struct || svti.Kind == TypeKinds.Class) && svti.C == 0)
             {
                 int candDecl = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (candDecl >= 0 && candDecl == svti.A &&
-                    !TypeHasInstanceMemberNamed(shadowVarTid, candDecl, memberHintNameId, isMethodCallHint, ref fctx, in ast, in names, in bctx, in types))
+                if (candDecl >= 0 && candDecl == svti.A)
                 {
-                    declId = candDecl;
-                    concreteTypeId = shadowVarTid;
-                    return true;
+                    bool isStatic = NamesStaticMember(memberHintNameId, candDecl, curOwner, callArgs, callTypeArgs, in ast, in names, in bctx, out bool mixed);
+                    if (mixed && reportMixed) ReportMixedCall(ta.Tokens[n.TokIdx], ref diags);
+                    if (isStatic)
+                    {
+                        declId = candDecl;
+                        concreteTypeId = shadowVarTid;
+                        return true;
+                    }
                 }
             }
             if (DeclBinder.TryMapSystemPrimTypeName(names.Text(n.A), out int sysPrimTid) && sysPrimTid == shadowVarTid)
             {
-                if (!(shadowVarTid == TypeIds.Str && (memberHintNameId == bctx.IdAsUtf8 || memberHintNameId == bctx.IdLines || Bytes.Eq(names.Text(memberHintNameId), "Length"u8))))
+                if (IsPrimitiveStaticMember(names.Text(n.A), memberHintNameId, in names, in bctx))
                 {
                     declId = -1;
                     concreteTypeId = shadowVarTid;
@@ -9089,6 +9117,30 @@ public static class FuncLowerer
                 }
             }
             return false;
+        }
+
+        // A member that is not declared with the type of its own name is a value, not that type.
+        int selected = n.C == 0 ? SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names) : -1;
+        if (selected == -2) return false;
+        if (selected >= 0)
+        {
+            if (DeclBinder.ValueHidesTypeName(n.A, selected, in ast, in names, in bctx)) return false;
+            // A property or constant declared with its own type's name is that type only for a static member.
+            int kind = DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind;
+            if (kind == DeclBinder.MemberProperty || kind == DeclBinder.MemberField)
+            {
+                // With no member to pick, as in `case Name:`, C# means the value.
+                if (memberHintNameId < 0) return false;
+                int namesake = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
+                if (namesake >= 0)
+                {
+                    bool isStatic = NamesStaticMember(memberHintNameId, namesake, curOwner, callArgs, callTypeArgs, in ast, in names, in bctx, out bool mixed);
+                    if (mixed && reportMixed) ReportMixedCall(ta.Tokens[n.TokIdx], ref diags);
+                    if (!isStatic) return false;
+                }
+                if (namesake < 0 && DeclBinder.TryMapSystemPrimTypeName(names.Text(n.A), out _) &&
+                    !IsPrimitiveStaticMember(names.Text(n.A), memberHintNameId, in names, in bctx)) return false;
+            }
         }
 
         // Nested types on enclosing owner chain first
@@ -9209,6 +9261,28 @@ public static class FuncLowerer
         return false;
     }
 
+    // The enclosing type whose declaration a bare name means: -1 when no type declares it, -2 when a
+    // type parameter or a local function does.
+    private static int SelectValueOwner(int nameId, int ownerDeclId, in FuncLowerCtx fctx, in AstArena ast, in Interner names)
+    {
+        for (int i = 0; i < fctx.TpNames.Count; i++)
+        {
+            if (fctx.TpNames[i] == nameId) return -2;
+        }
+        for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
+        {
+            if (ast.Funcs[fctx.VisibleLocalFuncs[i]].NameId == nameId) return -2;
+        }
+        return DeclBinder.FindDeclaringOwner(nameId, ownerDeclId, in ast, in names);
+    }
+
+    private static int FindStaticRefGetter(int nameId, int selected, in FuncLowerCtx fctx, in AstArena ast, in Interner names)
+    {
+        if (selected < 0 || (selected != fctx.EnclosingOwnerDeclId && ast.Types[selected].TypeParamCount > 0)) return -1;
+        int getter = FindMethodInType(selected, MakePropGetterLookup(nameId, in ast, in names), 0, isStatic: true, in ast);
+        return getter >= 0 && (ast.Funcs[getter].Flags & DeclFlags.ReturnsByRef) != 0 ? getter : -1;
+    }
+
     private static bool TryResolveUsingStaticValueMember(
         int memberNameId,
         int tokIdx,
@@ -9311,6 +9385,8 @@ public static class FuncLowerer
                         int pSet = propSetLookup >= 0 ? FindMethodInType(stDeclId, propSetLookup, 1, isStatic: true, in ast) : -1;
                         bool getVis = pGet >= 0 && IsAccessibleFuncFromCaller(pGet, ref fctx, in ast, in bctx);
                         bool setVis = pSet >= 0 && IsAccessibleFuncFromCaller(pSet, ref fctx, in ast, in bctx);
+                        // A method or nested type found here is no value, and it still ends the search.
+                        if (!getVis && !setVis && DeclBinder.ImportsNonConstant(memberNameId, stDeclId, callerOwner, in ast, in names, in bctx)) matchCount += 1;
                         if (getVis || setVis)
                         {
                             matchCount += 1;
@@ -9384,6 +9460,7 @@ public static class FuncLowerer
                 matchCount += 1;
             }
 
+            if (matchCount > 0 && DeclBinder.ImportIsHidden(memberNameId, curNs, nsCursor, uStart, uCount, in ast, in names, in bctx)) return false;
             if (matchCount > 1)
             {
                 wasAmbiguous = true;
@@ -9398,7 +9475,7 @@ public static class FuncLowerer
                 diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "'string.Empty' is not a supported member in Vibranium v0.2; write \"\"."u8);
             if (matchCount == 1)
             {
-                return true;
+                return resolvedKind != 0;
             }
         }
 
@@ -9468,6 +9545,9 @@ public static class FuncLowerer
         int step = 0;
         while (DeclBinder.TryStepEnclosingNamespace(curNs, ref step, in ast, in names, out int nsCursor))
         {
+            // A top-level local or function comes before the file's own imports, and no other code may use it.
+            if (nsCursor == -1 && DeclBinder.TopLevelDeclares(calleeNameId, in ast)) break;
+
             var tierCands = new Vec<int>(8);
             var tierOwnerTids = new Vec<int>(8);
             bool tierHasPrelude = false;
@@ -9495,10 +9575,17 @@ public static class FuncLowerer
                     seenKeys.Push(key);
                     int prevCount = tierCands.Count;
                     CollectTypeMethodCandidates(stDeclId, calleeNameId, allowInstance: false, allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref tierCands);
+                    // `using static` imports no extension method under its simple name.
+                    int kept = prevCount;
                     for (int c = prevCount; c < tierCands.Count; c++)
                     {
+                        int candidate = tierCands[c];
+                        if ((ast.Funcs[candidate].Flags & DeclFlags.IsExtension) != 0) continue;
+                        tierCands[kept] = candidate;
+                        kept += 1;
                         tierOwnerTids.Push(ast.Types[stDeclId].TypeParamCount > 0 ? stTid : -1);
                     }
+                    tierCands.Truncate(kept);
                 }
                 else if (!seenPrelude && bk == 3 && bctx.UsingBoundId[uIdx] == BuiltinStaticIds.Prelude)
                 {
@@ -9593,8 +9680,8 @@ public static class FuncLowerer
         bool candidate2 = ClassifyByValueConversionWithCtx(expr1, t1, t2, in fctx, in names, in bctx, in ast, in ta, in types) >= 0;
         if (candidate1 && candidate2)
         {
-            bool oneToTwo = ClassifyByValueConversion(-1, t1, t2, in ast, in ta, in types) >= 0;
-            bool twoToOne = ClassifyByValueConversion(-1, t2, t1, in ast, in ta, in types) >= 0;
+            bool oneToTwo = ClassifyByValueConversion(-1, t1, t2, in ast, in types) >= 0;
+            bool twoToOne = ClassifyByValueConversion(-1, t2, t1, in ast, in types) >= 0;
             if (oneToTwo && !twoToOne) return t2;
             if (twoToOne && !oneToTwo) return t1;
             return -1;
@@ -9669,12 +9756,12 @@ public static class FuncLowerer
         {
             int candidate = candidates[i];
             if (ClassifyBranchArmConversions(exprId, in n, candidate, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0) continue;
-            if (best < 0 || ClassifyByValueConversion(-1, best, candidate, in ast, in ta, in types) >= 0)
+            if (best < 0 || ClassifyByValueConversion(-1, best, candidate, in ast, in types) >= 0)
             {
                 best = candidate;
                 ambiguous = false;
             }
-            else if (ClassifyByValueConversion(-1, candidate, best, in ast, in ta, in types) < 0) ambiguous = true;
+            else if (ClassifyByValueConversion(-1, candidate, best, in ast, in types) < 0) ambiguous = true;
         }
         fctx.LeaveSpeculativeInfer();
         return ambiguous ? -1 : best;
@@ -9866,7 +9953,7 @@ public static class FuncLowerer
         {
             int fv = fctx.FindVar(n.A, out bool isC, out _, out _);
             if (fv >= 0 || isC) return false;
-            if (fctx.OwnerTypeId >= 0 && FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
+            if (fctx.OwnerTypeId >= 0 && FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0) return false;
             ReadOnlySpan<byte> txt = names.Text(n.A);
             return Bytes.Eq(txt, "Vibranium"u8) || Bytes.Eq(txt, "System"u8);
         }
@@ -10030,13 +10117,7 @@ public static class FuncLowerer
 
     private static bool IsAccessibleFieldFromCaller(int ownerDeclId, int flags, in FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
     {
-        int callerOwner = fctx.EnclosingOwnerDeclId;
-        if (IsSameOrNestedInsideType(callerOwner, ownerDeclId, in ast)) return true;
-        if ((flags & DeclFlags.Private) != 0 || (flags & (DeclFlags.Public | DeclFlags.Internal)) == 0) return false;
-        TypeDecl owner = ast.Types[ownerDeclId];
-        int callerUnit = callerOwner >= 0 ? ast.Types[callerOwner].UnitKind : UnitKinds.App;
-        return bctx.CompilingStdItself || owner.UnitKind == callerUnit ||
-            ((flags & DeclFlags.Public) != 0 && (owner.Flags & DeclFlags.Public) != 0);
+        return DeclBinder.IsMemberAccessibleFrom(fctx.EnclosingOwnerDeclId, ownerDeclId, flags, in ast, in bctx);
     }
 
     private static bool IsAccessibleFuncFromCaller(int calleeFuncDeclId, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
@@ -10170,6 +10251,12 @@ public static class FuncLowerer
 
             case AstKind.ExprIdent:
             {
+                if (n.D == 1)
+                {
+                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A 'global::' name is a type or namespace, which has no value (CS0119)."u8);
+                    int rootedTmp = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
+                    return mir.AddPlaceLocal(rootedTmp, TypeIds.I32);
+                }
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out long constVal);
                 if (isConst)
                 {
@@ -10197,9 +10284,10 @@ public static class FuncLowerer
                 }
 
                 // Implicit `this.Field` or constructor field slot
-                if (fctx.OwnerTypeId >= 0)
+                int selected = lid == -2 ? -2 : SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names);
+                if (fctx.OwnerTypeId >= 0 && selected == fctx.EnclosingOwnerDeclId)
                 {
-                    int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+                    int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0)
                     {
                         if (fctx.IsCtor && fIdx < fctx.CtorFieldLocals.Count)
@@ -10251,34 +10339,45 @@ public static class FuncLowerer
                     }
                 }
 
-                if (TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPlKind, out _, out int usPlOwnerTid, out _, out int usPlPropGet, out _, out bool usPlAmb, out _, out _, out _))
+                int refGetter = FindStaticRefGetter(n.A, selected, in fctx, in ast, in names);
+                int refOwnerTid = selected == fctx.EnclosingOwnerDeclId ? fctx.OwnerTypeId : -1;
+                if (selected == -1 && TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPlKind, out _, out int usPlOwnerTid, out _, out int usPlPropGet, out _, out bool usPlAmb, out _, out _, out _) &&
+                    !usPlAmb && usPlKind == 2 && usPlPropGet >= 0 && (ast.Funcs[usPlPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
                 {
-                    if (!usPlAmb && usPlKind == 2 && usPlPropGet >= 0 && (ast.Funcs[usPlPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
+                    refGetter = usPlPropGet;
+                    refOwnerTid = usPlOwnerTid;
+                }
+                if (refGetter >= 0)
+                {
+                    var emptyM = new Vec<int>();
+                    int gInst = DeclBinder.EnsureFuncInstance(refGetter, refOwnerTid, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
+                    FuncInstance fnInst = mir.FuncInstances[gInst];
+                    bool rMut = (fnInst.Flags & DeclFlags.ReturnRefMut) != 0;
+                    if (isMut && !rMut)
                     {
-                        var emptyM = new Vec<int>();
-                        int gInst = DeclBinder.EnsureFuncInstance(usPlPropGet, usPlOwnerTid, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
-                        FuncInstance fnInst = mir.FuncInstances[gInst];
-                        bool rMut = (fnInst.Flags & DeclFlags.ReturnRefMut) != 0;
-                        if (isMut && !rMut)
-                        {
-                            diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate through a readonly ref property."u8);
-                        }
-                        int refTmp = fctx.NewTempRef(fnInst.ReturnTypeId, rMut, tokIdx);
-                        fctx.EmitCall(new MirInst(MirOp.Call, -1, refTmp, rMut ? 1 : 0, fnInst.ReturnTypeId, gInst, mir.CallArgs.Count, 0, 0, tokIdx), in mir);
-                        var deref = new Vec<MirProj>(1);
-                        deref.Push(new MirProj(MirProjKinds.Deref, 0, fnInst.ReturnTypeId, -1, 0));
-                        return mir.AddPlace(refTmp, deref.AsReadOnlySpan(), fnInst.ReturnTypeId);
+                        diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate through a readonly ref property."u8);
                     }
+                    int refTmp = fctx.NewTempRef(fnInst.ReturnTypeId, rMut, tokIdx);
+                    fctx.EmitCall(new MirInst(MirOp.Call, -1, refTmp, rMut ? 1 : 0, fnInst.ReturnTypeId, gInst, mir.CallArgs.Count, 0, 0, tokIdx), in mir);
+                    var deref = new Vec<MirProj>(1);
+                    deref.Push(new MirProj(MirProjKinds.Deref, 0, fnInst.ReturnTypeId, -1, 0));
+                    return mir.AddPlace(refTmp, deref.AsReadOnlySpan(), fnInst.ReturnTypeId);
                 }
 
                 diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Unresolved or captured identifier in Vibranium."u8);
                 int fallback = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
-                return mir.AddPlaceLocal(fallback, TypeIds.I32);
+                int fallbackPl = mir.AddPlaceLocal(fallback, TypeIds.I32);
+                if (selected >= 0 && DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind != DeclBinder.MemberField)
+                {
+                    int zero = mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.I32, tokIdx));
+                    fctx.Emit(new MirInst(MirOp.AssignUse, fallbackPl, -1, 0, TypeIds.I32, zero, 0, 0, 0, tokIdx));
+                }
+                return fallbackPl;
             }
 
             case AstKind.ExprMember:
             {
-                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stPlDecl, out int stPlTid, memberHintNameId: n.B, isMethodCallHint: false) && stPlDecl >= 0)
+                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stPlDecl, out int stPlTid, memberHintNameId: n.B) && stPlDecl >= 0)
                 {
                     int sPropGet = FindMethodInType(stPlDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx) &&
@@ -10320,6 +10419,7 @@ public static class FuncLowerer
                     int fIdx = FindInstanceFieldIndex(baseType, n.B, in types);
                     if (fIdx >= 0)
                     {
+                        fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                         int basePl = LowerPlaceOrTemp(n.A, baseType, isMut, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         MirPlace bp = mir.Places[basePl];
                         ConcreteField cf = types.Fields[bti.FieldStart + fIdx];
@@ -10369,7 +10469,10 @@ public static class FuncLowerer
 
                 if (isMut)
                 {
-                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Expression is not an assignable or mutable-borrowable place in Vibranium."u8);
+                    if (IsReadonlyValuePayload(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
+                        diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate a value through 'Value' or 'Error' of a wrapper: it is a readonly field."u8);
+                    else
+                        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Expression is not an assignable or mutable-borrowable place in Vibranium."u8);
                 }
                 // Otherwise evaluate member rvalue into temp place
                 int valOp = LowerExprAsOperand(exprId, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -10460,6 +10563,8 @@ public static class FuncLowerer
                         }
                         bool needMut = mutRecv || lenNeedsMut;
                         int outerRead = BeginWrapperRead(isFromEnd ? -1 : n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                        bool copiesPayload = (idxFd.Flags & DeclFlags.ReturnsByRef) == 0 || exprId == fctx.ValueReadIndexExpr;
+                        if (!isFromEnd && copiesPayload) fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                         int recvPl = LowerPlaceOrTemp(n.A, targetType, needMut, needMut || isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         int wrapper = EndWrapperRead(outerRead, ref fctx);
                         recvPl = ReserveReceiverPlace(recvPl, targetType, isMut: needMut, isTwoPhase: needMut, tokIdx, ref fctx, ref mir);
@@ -10660,6 +10765,9 @@ public static class FuncLowerer
         }
 
         AstNode n = ast.Nodes[exprId];
+        if (isMut && IsReadonlyValuePayload(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
+            diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate a value through 'Value' or 'Error' of a wrapper: it is a readonly field."u8);
+        bool payloadRead = false;
         if (requireVariable && n.Kind == AstKind.ExprThis && fctx.OwnerTypeId >= 0 && types.Items[fctx.OwnerTypeId].Kind == TypeKinds.Class)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A readonly reference argument cannot refer to the class this value."u8);
         if (requireVariable && n.Kind == AstKind.ExprIndex)
@@ -10688,9 +10796,10 @@ public static class FuncLowerer
             {
                 return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             }
-            if (!isC && fctx.OwnerTypeId >= 0)
+            int selected = isC || vLid == -2 ? -2 : SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names);
+            if (fctx.OwnerTypeId >= 0 && selected == fctx.EnclosingOwnerDeclId)
             {
-                if (FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
+                if (FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types) >= 0)
                 {
                     return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
@@ -10701,7 +10810,11 @@ public static class FuncLowerer
                     return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 }
             }
-            if (TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usLpKind, out _, out _, out _, out int usLpPropGet, out _, out bool usLpAmb, out _, out _, out _) &&
+            if (FindStaticRefGetter(n.A, selected, in fctx, in ast, in names) >= 0)
+            {
+                return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            }
+            if (selected == -1 && TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: false, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usLpKind, out _, out _, out _, out int usLpPropGet, out _, out bool usLpAmb, out _, out _, out _) &&
                 !usLpAmb && usLpKind == 2 && usLpPropGet >= 0 && (ast.Funcs[usLpPropGet].Flags & DeclFlags.ReturnsByRef) != 0)
             {
                 return LowerPlace(exprId, isMut, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -10709,7 +10822,7 @@ public static class FuncLowerer
         }
         if (n.Kind == AstKind.ExprMember)
         {
-            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stLpDecl, out _, memberHintNameId: n.B, isMethodCallHint: false) && stLpDecl >= 0)
+            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stLpDecl, out _, memberHintNameId: n.B) && stLpDecl >= 0)
             {
                 int sPropGet = FindMethodInType(stLpDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                 if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx) &&
@@ -10720,6 +10833,7 @@ public static class FuncLowerer
             }
             int bt = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             TypeInfo bti = types.Items[bt];
+            payloadRead = IsPayloadMember(in bti, n.B, in bctx);
             if (bti.Kind == TypeKinds.Class || bti.Kind == TypeKinds.Struct)
             {
                 if (FindInstanceFieldIndex(bt, n.B, in types) >= 0)
@@ -10758,6 +10872,7 @@ public static class FuncLowerer
         int opId = LowerExprAsOperand(exprId, expectedTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
         int t = mir.Operands[opId].TypeId;
         int tmp = fctx.NewTemp(t, tokIdx, ref mir);
+        if (payloadRead && types.IsCopy(t, in ast)) fctx.PayloadCopyTemps.Push(tmp);
         int pl = mir.AddPlaceLocal(tmp, t);
         fctx.Emit(new MirInst(MirOp.AssignUse, pl, -1, 0, t, opId, 0, 0, 0, tokIdx));
         return pl;
@@ -10805,6 +10920,7 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprIdent)
         {
+            if (callee.D == 1 || BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx)) return -1;
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
@@ -10882,7 +10998,15 @@ public static class FuncLowerer
                 }
             }
 
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, isMethodCallHint: true))
+            // A call that fits both kinds is left to the ordinary call path, which reports it once.
+            int reported = diags.Items.Count;
+            bool isStatic = TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: true);
+            if (diags.Items.Count > reported)
+            {
+                diags.Items.Truncate(reported);
+                return -1;
+            }
+            if (isStatic)
             {
                 if (stDeclId >= 0)
                 {
@@ -10915,6 +11039,7 @@ public static class FuncLowerer
                 PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], instRecvT, in ast, in types, bctx.IdDispose);
                 bool useTwoPhase = recvMode == PassMode.ThisMut && (argCount > 0 || isTwoPhase);
                 int outerRead = BeginWrapperRead(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                fctx.CopiedPayloadExpr = SkipUncheckedContexts(callee.A, in ast, out _);
                 int recvPl = LowerPlaceOrTemp(callee.A, instRecvT, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int recvWrapper = EndWrapperRead(outerRead, ref fctx);
                 if (argCount > 0)
@@ -10954,6 +11079,7 @@ public static class FuncLowerer
         twoPhase = mut && (count > 0 || requestedTwoPhase);
         bool enclosing = (entry.Flags & GenericBindFlags.IsUserCallOnEnclosing) != 0;
         int outerRead = BeginWrapperRead(enclosing ? -1 : callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        if (!enclosing) fctx.CopiedPayloadExpr = SkipUncheckedContexts(callee.A, in ast, out _);
         int place = enclosing
             ? mir.AddPlaceLocal(fctx.ThisLocalId, owner)
             : LowerPlaceOrTemp(callee.A, owner, mut, twoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -11085,6 +11211,11 @@ public static class FuncLowerer
 
             case AstKind.ExprIdent:
             {
+                if (n.D == 1)
+                {
+                    diags.ReportTok(VibCodes.Unsupported, tok, "A 'global::' name is a type or namespace, which has no value (CS0119)."u8);
+                    return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+                }
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out long constVal);
                 if (isConst)
                 {
@@ -11116,8 +11247,10 @@ public static class FuncLowerer
 
                 // Check const field on enclosing types (innermost outward)
                 int curOwnerDecl = fctx.EnclosingOwnerDeclId;
+                int selected = SelectValueOwner(n.A, curOwnerDecl, in fctx, in ast, in names);
                 for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
                 {
+                    if (d != selected) continue;
                     TypeDecl otd = ast.Types[d];
                     for (int f = 0; f < otd.FieldCount; f++)
                     {
@@ -11150,9 +11283,9 @@ public static class FuncLowerer
                 }
 
                 // Check instance field / property on `this`
-                if (fctx.OwnerTypeId >= 0)
+                if (fctx.OwnerTypeId >= 0 && selected == curOwnerDecl)
                 {
-                    int fIdx = FindInstanceFieldIndex(fctx.OwnerTypeId, n.A, in types);
+                    int fIdx = FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types);
                     if (fIdx >= 0)
                     {
                         int pl = LowerPlace(exprId, isMut: false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -11177,6 +11310,7 @@ public static class FuncLowerer
 
                 for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
                 {
+                    if (d != selected) continue;
                     if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
                     int sPropGet = FindMethodInType(d, MakePropGetterLookup(n.A, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0)
@@ -11204,7 +11338,7 @@ public static class FuncLowerer
                     }
                 }
 
-                if (TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usOpKind, out int usOpOwner, out int usOpOwnerTid, out int usOpFldIdx, out int usOpPropGet, out _, out bool usOpAmb, out int usOpBTid, out long usOpBBits, out bool usOpBFlt))
+                if (selected == -1 && TryResolveUsingStaticValueMember(n.A, tokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usOpKind, out int usOpOwner, out int usOpOwnerTid, out int usOpFldIdx, out int usOpPropGet, out _, out bool usOpAmb, out int usOpBTid, out long usOpBBits, out bool usOpBFlt))
                 {
                     if (usOpAmb)
                     {
@@ -11566,7 +11700,9 @@ public static class FuncLowerer
     private static int LowerIndexValue(int exprId, int tokIdx, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
         ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags, out int pl)
     {
+        fctx.ValueReadIndexExpr = exprId;
         pl = LowerPlace(exprId, isMut: false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        fctx.ValueReadIndexExpr = -1;
         int elemT = mir.Places[pl].TypeId;
         int derefOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, pl, 0, elemT, tokIdx,
             SourceExpressionStartToken(exprId, in ast)));
@@ -12128,7 +12264,7 @@ public static class FuncLowerer
         }
 
         // Static member (`Prelude.None`, `Array.MaxLength`, `Enum.Member`, `PathText.MaxLength`, numeric/float MinValue/MaxValue/NaN/..., etc.)
-        if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: n.B, isMethodCallHint: false))
+        if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: n.B))
         {
             if (stDeclId >= 0)
             {
@@ -12216,7 +12352,7 @@ public static class FuncLowerer
         int recvType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         if (recvType == TypeIds.Str && Bytes.Eq(names.Text(n.B), "Length"u8))
         {
-            diags.ReportTok(VibCodes.Unsupported, tok, "'string.Length' is banned in Vibranium."u8);
+            diags.ReportTok(VibCodes.Unsupported, tok, "'string.Length' is banned in Vibranium; use '.AsUtf8().Length' for the length in bytes."u8);
             return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.I32, tokIdx));
         }
 
@@ -12349,6 +12485,7 @@ public static class FuncLowerer
                 int gInst = DeclBinder.EnsureFuncInstance(propGet, recvType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
                 PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
                 int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                 int recvPl = LowerPlaceOrTemp(n.A, recvType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int wrapper = EndWrapperRead(outerRead, ref fctx);
                 int hold = HoldPayloadReceiver(wrapper, gInst, 0, tokIdx, ref fctx, in ast, in types, in mir);
@@ -12402,6 +12539,12 @@ public static class FuncLowerer
         // 1. Bare identifier calls: C# lexical order (1) visible local functions, (2) enclosing type methods, (3) `using static` (Prelude + ConsoleIo)
         if (callee.Kind == AstKind.ExprIdent)
         {
+            if (callee.D == 1 || BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx))
+            {
+                diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inapplicable method call in Vibranium."u8);
+                return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.Void, tokIdx));
+            }
+
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
@@ -12516,7 +12659,7 @@ public static class FuncLowerer
         {
             CheckPrimaryParameterColorColor(in callee, ref fctx, in ast, in ta, in names, in bctx, in types, ref diags);
             // Ban manual `.Dispose()` (`VIB006`), `.Deconstruct(...)` (`VIB000`/`VIB006`), `.TryGetValue(...)`, and direct `.GetEnumerator()` / `.MoveNext()` (`VIB000`)
-            if (callee.B == bctx.IdDispose && argCount == 0 && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (callee.B == bctx.IdDispose && argCount == 0 && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: true))
             {
                 int rt = InferExprType(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                 if (types.IsLinear(rt, in ast))
@@ -12541,14 +12684,14 @@ public static class FuncLowerer
                     return mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx));
                 }
             }
-            if (Bytes.Eq(names.Text(callee.B), "GetEnumerator"u8) && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (Bytes.Eq(names.Text(callee.B), "GetEnumerator"u8) && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: true))
             {
                 diags.ReportTok(VibCodes.Unsupported, tok, "Direct '.GetEnumerator()' calls are banned in Vibranium; iterate with 'foreach'."u8);
                 return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             }
 
             // Static calls (`UserType.*`, `Prelude.*`, `Io.*`, `Stdio.*`, `Console.*`, `StringUtf8Extensions.*`, `Utf8SpanExtensions.*`, `int/long.TryParse`, `MemoryExtensions.*`)
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: true))
             {
                 if (stDeclId >= 0)
                 {
@@ -12581,7 +12724,7 @@ public static class FuncLowerer
                     {
                         return cOp;
                     }
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported 'Console' member or overload in Vibranium."u8);
+                    diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported 'Console' member or overload in Vibranium; Write and WriteLine take text, integers and bool."u8);
                     return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
                 }
 
@@ -12816,6 +12959,7 @@ public static class FuncLowerer
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(ast.Funcs[methodId], recvType, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut && argCount > 0;
                     int outerRead = BeginWrapperRead(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                    fctx.CopiedPayloadExpr = SkipUncheckedContexts(callee.A, in ast, out _);
                     int recvPl = LowerPlaceOrTemp(callee.A, recvType, recvMode == PassMode.ThisMut, useTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     int recvWrapper = EndWrapperRead(outerRead, ref fctx);
                     if (argCount > 0)
@@ -13256,8 +13400,8 @@ public static class FuncLowerer
     {
         AstNode target = ast.Nodes[callee.A];
         if (target.Kind != AstKind.ExprIdent || target.C != 0 || target.D != 0 || fctx.OwnerTypeId < 0 || fctx.ThisLocalId < 0) return;
-        // `(Color).M()` names the parameter; the tree keeps no parentheses.
-        if (ta.Tokens[target.TokIdx - 1].Kind == TokKind.LParen && ta.Tokens[target.TokIdx + 1].Kind == TokKind.RParen) return;
+        // `(Color).M()` names the parameter.
+        if (ast.Parenthesized.Contains(callee.A)) return;
         if (fctx.FindVar(target.A, out bool isConst, out _, out _) != -1 || isConst) return;
         TypeInfo owner = types.Items[fctx.OwnerTypeId];
         // A declared member of the name hides the parameter.
@@ -13787,12 +13931,22 @@ public static class FuncLowerer
         in TokenArena ta, in TypeTable types, in MirModuleArena mir, ref DiagnosticBag diags)
     {
         MirPlace place = mir.Places[placeId];
+        bool payloadCopy = !isMut && IsPayloadCopyTemp(place.LocalId, in fctx);
         if (isMut) CheckSourceWritablePlace(placeId, tokIdx, in fctx, in ta, in types, in mir, ref diags);
-        else if (place.ProjCount > 0) ReportIfSourceValuePlace(placeId, tokIdx, in fctx, in ta, in mir, ref diags);
+        else if (place.ProjCount > 0 && !payloadCopy) ReportIfSourceValuePlace(placeId, tokIdx, in fctx, in ta, in mir, ref diags);
         if (expectedType >= 0 && expectedType != TypeIds.Error && place.TypeId != TypeIds.Error && expectedType != place.TypeId)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A reference requires the exact referent type."u8);
-        if (place.ProjCount == 0 && (fctx.Locals[place.LocalId].Flags & MirLocalFlags.IsTemp) != 0)
+        if (place.ProjCount == 0 && !payloadCopy && (fctx.Locals[place.LocalId].Flags & MirLocalFlags.IsTemp) != 0)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A reference requires a source variable, not a temporary value."u8);
+    }
+
+    private static bool IsPayloadCopyTemp(int localId, in FuncLowerCtx fctx)
+    {
+        for (int i = 0; i < fctx.PayloadCopyTemps.Count; i++)
+        {
+            if (fctx.PayloadCopyTemps[i] == localId) return true;
+        }
+        return false;
     }
 
     private static bool IsSourceReadonlyReferencePlace(int placeId, in FuncLowerCtx fctx, in MirModuleArena mir)
@@ -15509,7 +15663,6 @@ public static class FuncLowerer
         int argTypeId,
         int paramTypeId,
         in AstArena ast,
-        in TokenArena ta,
         in TypeTable types)
     {
         if (paramTypeId < 0 || paramTypeId == TypeIds.Void || paramTypeId == TypeIds.Error ||
@@ -15546,10 +15699,6 @@ public static class FuncLowerer
                 {
                     return 1;
                 }
-            }
-            if (FitsConstantIntSimple(argExprId, argTypeId, paramTypeId, in ast, in ta, in types))
-            {
-                return 1;
             }
         }
 
@@ -15594,7 +15743,7 @@ public static class FuncLowerer
         in TokenArena ta,
         in TypeTable types)
     {
-        int basic = ClassifyByValueConversion(argExprId, argTypeId, paramTypeId, in ast, in ta, in types);
+        int basic = ClassifyByValueConversion(argExprId, argTypeId, paramTypeId, in ast, in types);
         if (basic >= 0 || argExprId < 0) return basic;
 
         int curOwner = fctx.EnclosingOwnerDeclId;
@@ -15669,52 +15818,6 @@ public static class FuncLowerer
             default:
                 return false;
         }
-    }
-
-    private static bool FitsConstantIntSimple(int exprId, int argTypeId, int targetTypeId, in AstArena ast, in TokenArena ta, in TypeTable types)
-    {
-        if (types.Items[targetTypeId].Kind == TypeKinds.Enum)
-        {
-            AstNode en = ast.Nodes[exprId];
-            if (en.Kind == AstKind.ExprIntLit) return ta.Tokens[en.A].IntVal == 0;
-            if (en.Kind == AstKind.ExprFloatLit) return IsZeroFloatLitText(ta.GetLit(ta.Tokens[en.A].AuxId));
-            return false;
-        }
-
-        if (argTypeId == TypeIds.I32)
-        {
-            AstNode n = ast.Nodes[exprId];
-            if (n.Kind == AstKind.ExprIntLit)
-            {
-                Token lit = ta.Tokens[n.A];
-                if (lit.Kind != TokKind.IntLit || (ulong)lit.IntVal > 2147483647UL) return false;
-                return FitsInt32ValueInTarget(lit.IntVal, targetTypeId);
-            }
-            if (n.Kind == AstKind.ExprUnary && (TokKind)n.A == TokKind.Minus && ast.Nodes[n.B].Kind == AstKind.ExprIntLit)
-            {
-                Token lit = ta.Tokens[ast.Nodes[n.B].A];
-                if (!((lit.Kind == TokKind.IntLit && (ulong)lit.IntVal <= 2147483647UL) || (lit.AuxId == 0 && (ulong)lit.IntVal == 2147483648UL))) return false;
-                return FitsInt32ValueInTarget(-lit.IntVal, targetTypeId);
-            }
-            if (Parser.TryEvalSimpleIntExpr(in ast, in ta, exprId, out long v) && v >= -2147483648L && v <= 2147483647L)
-            {
-                return FitsInt32ValueInTarget(v, targetTypeId);
-            }
-            return false;
-        }
-
-        if (argTypeId == TypeIds.I64 && targetTypeId == TypeIds.U64)
-        {
-            AstNode ln = ast.Nodes[exprId];
-            if (ln.Kind == AstKind.ExprIntLit)
-            {
-                Token lit = ta.Tokens[ln.A];
-                return lit.Kind != TokKind.ULongLit && lit.IntVal >= 0;
-            }
-            return Parser.TryEvalSimpleIntExpr(in ast, in ta, exprId, out long lv) && lv >= 0;
-        }
-
-        return false;
     }
 
     private static int InferCallArgActualType(
@@ -15813,7 +15916,7 @@ public static class FuncLowerer
             bool allConvert = true;
             for (int j = 0; j < bounds.Count; j++)
             {
-                if (bounds[j] != cand && ClassifyByValueConversion(-1, bounds[j], cand, in ast, in ta, in types) < 0)
+                if (bounds[j] != cand && ClassifyByValueConversion(-1, bounds[j], cand, in ast, in types) < 0)
                 {
                     allConvert = false;
                     break;
@@ -16446,6 +16549,18 @@ public static class FuncLowerer
         return false;
     }
 
+    // A call, `new`, `?:` or switch result is a value of its own, so a temporary owns it and drops it. Any other receiver
+    // must be a place.
+    private static int LowerVecMutReceiver(int recvExprId, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx,
+        in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir,
+        ref DiagnosticBag diags)
+    {
+        AstKind kind = ast.Nodes[SkipUncheckedContexts(recvExprId, in ast, out _)].Kind;
+        if (kind == AstKind.ExprCall || kind == AstKind.ExprNew || kind == AstKind.ExprCond || kind == AstKind.ExprSwitch)
+            return LowerPlaceOrTemp(recvExprId, -1, isMut: true, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        return LowerPlace(recvExprId, isMut: true, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+    }
+
     private static bool TryLowerVecIntrinsicCall(
         int recvExprId,
         int vecTypeId,
@@ -16469,7 +16584,7 @@ public static class FuncLowerer
         {
             AstNode cArg0 = ast.Nodes[ast.Extra[argStart]];
             if (CallArgBits.Mode(in cArg0) != PassMode.ByValue || !CheckSingleNamedArg(in cArg0, "item"u8, in names)) return false;
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int itemOp = LowerExprAsOperand(cArg0.B, elemTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
@@ -16480,7 +16595,7 @@ public static class FuncLowerer
         }
         if (Bytes.Eq(names.Text(mNameId), "Pop"u8) && argCount == 0)
         {
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int optT = types.MakeOption(elemTypeId);
             int dstTmp = fctx.NewTemp(optT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optT);
@@ -16490,7 +16605,7 @@ public static class FuncLowerer
         }
         if (Bytes.Eq(names.Text(mNameId), "Clear"u8) && argCount == 0)
         {
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.VecClear, 0, 0, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
@@ -16504,7 +16619,7 @@ public static class FuncLowerer
             {
                 return false;
             }
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int nOp = LowerExprAsOperand(cArg0.B, TypeIds.I32, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
@@ -16518,7 +16633,7 @@ public static class FuncLowerer
         {
             AstNode cArg0 = ast.Nodes[ast.Extra[argStart]];
             if (CallArgBits.Mode(in cArg0) != PassMode.ByValue || !CheckSingleNamedArg(in cArg0, "items"u8, in names)) return false;
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int roSpanT = types.MakeSpan(elemTypeId, isReadOnly: true);
             int spOp = LowerExprAsOperand(cArg0.B, roSpanT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -16534,7 +16649,7 @@ public static class FuncLowerer
             AstNode raw1 = ast.Nodes[ast.Extra[argStart + 1]];
             if (CallArgBits.Mode(in raw0) != PassMode.ByValue || CallArgBits.Mode(in raw1) != PassMode.ByValue) return false;
             if (!TryMapTwoNamedArgs(in raw0, in raw1, "length"u8, "fill"u8, in names, out int lenIdx, out _)) return false;
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int lenOp;
             int fillOp;
@@ -17088,9 +17203,11 @@ public static class FuncLowerer
             int locV = fctx.FindVar(lhs.A, out bool isLocC, out _, out _);
             if (locV >= 0 || locV == -2 || isLocC) return false;
 
-            int curOwnerDecl = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+            int curOwnerDecl = fctx.EnclosingOwnerDeclId;
+            int selected = SelectValueOwner(lhs.A, curOwnerDecl, in fctx, in ast, in names);
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 TypeDecl otd = ast.Types[d];
                 for (int f = 0; f < otd.FieldCount; f++)
                 {
@@ -17099,9 +17216,9 @@ public static class FuncLowerer
                 }
             }
 
-            if (fctx.OwnerTypeId >= 0)
+            if (fctx.OwnerTypeId >= 0 && selected == curOwnerDecl)
             {
-                if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
+                if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
 
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
                 var getBuf = new StringBuf(32);
@@ -17135,6 +17252,7 @@ public static class FuncLowerer
 
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
                 var getBuf = new StringBuf(32);
                 getBuf.Append("get_"u8);
@@ -17158,7 +17276,7 @@ public static class FuncLowerer
                 }
             }
 
-            if (TryResolveUsingStaticValueMember(lhs.A, lhs.TokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPrKind, out _, out int usPrOwnerTid, out _, out int usPrGet, out int usPrSet, out bool usPrAmb, out _, out _, out _))
+            if (selected == -1 && TryResolveUsingStaticValueMember(lhs.A, lhs.TokIdx, reportAmbiguity: true, ref fctx, in ast, in ta, in names, in bctx, ref diags, out int usPrKind, out _, out int usPrOwnerTid, out _, out int usPrGet, out int usPrSet, out bool usPrAmb, out _, out _, out _))
             {
                 if (!usPrAmb && usPrKind == 2 && usPrSet >= 0 && (!requireGetter || (usPrGet >= 0 && (ast.Funcs[usPrGet].Flags & DeclFlags.ReturnsByRef) == 0)))
                 {
@@ -17182,7 +17300,7 @@ public static class FuncLowerer
                 if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.B, in types) >= 0) return false;
             }
 
-            if (TryResolveStaticTypeTarget(lhs.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int resolvedStaticTypeId, memberHintNameId: lhs.B, isMethodCallHint: false) && stDeclId >= 0)
+            if (TryResolveStaticTypeTarget(lhs.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int resolvedStaticTypeId, memberHintNameId: lhs.B) && stDeclId >= 0)
             {
                 var getBuf = new StringBuf(32);
                 getBuf.Append("get_"u8);
@@ -17412,6 +17530,11 @@ public static class FuncLowerer
         if (tti.Kind == TypeKinds.Enum)
         {
             if (op == TokKind.PipeEq || op == TokKind.AmpEq || op == TokKind.CaretEq)
+            {
+                return LowerExprAsOperand(rhsExprId, targetType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            }
+            // `e -= f` with both of one enum is `(E)(e - f)`; the difference keeps its bits in the enum.
+            if (op == TokKind.MinusEq && InferExprType(rhsExprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) == targetType)
             {
                 return LowerExprAsOperand(rhsExprId, targetType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             }
@@ -17931,25 +18054,43 @@ public static class FuncLowerer
             EmitScopeExitsDownTo(fctx.ScopeDepth, tokIdx, ref fctx, ref mir);
             fctx.Emit(new MirInst(MirOp.AssignUse, resPl, -1, 0, TypeIds.Bool, mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 1, TypeIds.Bool, tokIdx)), 0, 0, 0, tokIdx));
             fctx.Terminate(new MirTerm(MirTermKind.Goto, mBlk, 0, 0, 0, 0, 0, tokIdx));
-            PopScopeWithoutEmit(ref fctx);
             fctx.CurBlock = fBlk;
+            EmitScopeExitsDownTo(fctx.ScopeDepth, tokIdx, ref fctx, ref mir);
             fctx.Emit(new MirInst(MirOp.AssignUse, resPl, -1, 0, TypeIds.Bool, mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx)), 0, 0, 0, tokIdx));
             fctx.Terminate(new MirTerm(MirTermKind.Goto, mBlk, 0, 0, 0, 0, 0, tokIdx));
+            PopScopeWithoutEmit(ref fctx);
             fctx.CurBlock = mBlk;
             return mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, resPl, 0, TypeIds.Bool, tokIdx));
         }
 
 
 
-        int lOp = LowerExprAsOperand(n.B, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        lOp = MaterializeByValueCallArgIfNeeded(lOp, true, ast.Nodes[n.B].TokIdx, ref fctx, in types, ref mir);
-        int rOp = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        // In `==` and `!=` a `default` literal takes the other operand's type. It has no effects, so on the left it
+        // can be lowered second.
+        bool isEquality = op == TokKind.EqEq || op == TokKind.BangEq;
+        int lOp;
+        int rOp;
+        if (isEquality && IsTargetTypedDefault(n.B, in ast) && !IsTargetTypedDefault(n.C, in ast))
+        {
+            rOp = LowerExprAsOperand(n.C, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            lOp = LowerExprAsOperand(n.B, mir.Operands[rOp].TypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
+        else
+        {
+            lOp = LowerExprAsOperand(n.B, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            lOp = MaterializeByValueCallArgIfNeeded(lOp, true, ast.Nodes[n.B].TokIdx, ref fctx, in types, ref mir);
+            int rExpected = isEquality && IsTargetTypedDefault(n.C, in ast) ? mir.Operands[lOp].TypeId : -1;
+            rOp = LowerExprAsOperand(n.C, rExpected, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
         int lType = mir.Operands[lOp].TypeId;
         int rType = mir.Operands[rOp].TypeId;
 
         if (lType == TypeIds.Str || rType == TypeIds.Str)
         {
-            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "String operators are banned in Vibranium."u8);
+            if (isEquality)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "String operators are banned in Vibranium; compare with '.AsUtf8().SequenceEqual(...)'."u8);
+            else
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "String operators are banned in Vibranium."u8);
             return mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx));
         }
 
@@ -18262,7 +18403,8 @@ public static class FuncLowerer
     {
         AstNode n = ast.Nodes[exprId];
         if (n.Kind == AstKind.ExprDiscard) return true;
-        if (n.Kind != AstKind.ExprIdent || !Bytes.Eq(names.Text(n.A), "_"u8)) return false;
+        // `(_)` is not a discard in C#: it names a value called `_` (CS0103 when there is none).
+        if (n.Kind != AstKind.ExprIdent || !Bytes.Eq(names.Text(n.A), "_"u8) || ast.Parenthesized.Contains(exprId)) return false;
         int local = fctx.FindVar(n.A, out bool isConst, out _, out _);
         return local == -1 && !isConst && !SourceLexicalScopeChecker.HasField(n.A, fctx.EnclosingOwnerDeclId, in ast);
     }
@@ -18331,7 +18473,6 @@ public static class FuncLowerer
             TypeInfo lti = types.Items[lhsT];
             if (lti.Kind == TypeKinds.Vec)
             {
-                if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                 int vPl = LowerPlace(n.B, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (mir.Places[vPl].ProjCount > 0) ReportIfSourceValuePlace(vPl, tokIdx, in fctx, in ta, in mir, ref diags);
                 vPl = ReserveReceiverPlace(vPl, lhsT, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
@@ -18442,7 +18583,6 @@ public static class FuncLowerer
                 }
                 if (chosenFId >= 0)
                 {
-                    if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                     FuncDecl chosenFd = ast.Funcs[chosenFId];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(chosenFd, lhsT, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut;
@@ -18598,7 +18738,6 @@ public static class FuncLowerer
                 }
                 if (idxSet >= 0)
                 {
-                    if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(idxNode.A, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                     FuncDecl setFd = ast.Funcs[idxSet];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(setFd, collT, in ast, in types, bctx.IdDispose);
                     bool setMut = recvMode == PassMode.ThisMut;
@@ -18768,7 +18907,7 @@ public static class FuncLowerer
         in AstArena ast, in TokenArena ta, in TypeTable types)
     {
         if (naturalType < 0 || naturalType == TypeIds.Error || naturalType == TypeIds.Void) return false;
-        return ClassifyByValueConversion(-1, naturalType, targetType, in ast, in ta, in types) >= 0;
+        return ClassifyByValueConversion(-1, naturalType, targetType, in ast, in types) >= 0;
     }
 
     private static int LowerConditionalExpr(
@@ -18999,6 +19138,7 @@ public static class FuncLowerer
         if (diags.Items.Count == diagBeforeRhs &&
             rhsPlace.ProjCount == 0 &&
             rhsPlace.LocalId >= 0 &&
+            (lhsIsMut || !IsPayloadCopyTemp(rhsPlace.LocalId, in fctx)) &&
             (fctx.Locals[rhsPlace.LocalId].Flags & MirLocalFlags.IsTemp) != 0)
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[n.C].TokIdx], "An expression cannot be used in this context because it may not be passed or returned by reference."u8);
@@ -19044,9 +19184,11 @@ public static class FuncLowerer
         {
             int locV = fctx.FindVar(lhs.A, out bool isLocC, out _, out _);
             if (locV >= 0 || isLocC) return false;
-            int curOwnerDecl = ast.Funcs[fctx.FuncDeclId].OwnerDeclId;
+            int curOwnerDecl = fctx.EnclosingOwnerDeclId;
+            int selected = SelectValueOwner(lhs.A, curOwnerDecl, in fctx, in ast, in names);
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 TypeDecl otd = ast.Types[d];
                 for (int f = 0; f < otd.FieldCount; f++)
                 {
@@ -19054,15 +19196,16 @@ public static class FuncLowerer
                     if (fd.NameId == lhs.A && (fd.Flags & DeclFlags.IsConst) != 0) return false;
                 }
             }
-            if (fctx.OwnerTypeId >= 0)
+            if (fctx.OwnerTypeId >= 0 && selected == curOwnerDecl)
             {
-                if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
+                if (FindBareFieldIndex(fctx.OwnerTypeId, lhs.A, in types) >= 0) return false;
                 int ownerDecl = types.Items[fctx.OwnerTypeId].A;
                 int pGet = FindMethodInType(ownerDecl, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: false, in ast);
                 if (pGet >= 0 && (ast.Funcs[pGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
             }
             for (int d = curOwnerDecl; d >= 0; d = ast.Types[d].OwnerDeclId)
             {
+                if (d != selected) continue;
                 if (d != curOwnerDecl && ast.Types[d].TypeParamCount > 0) continue;
                 int sGet = FindMethodInType(d, MakePropGetterLookup(lhs.A, in ast, in names), 0, isStatic: true, in ast);
                 if (sGet >= 0 && (ast.Funcs[sGet].Flags & DeclFlags.ReturnsByRef) == 0) return true;
@@ -19071,7 +19214,7 @@ public static class FuncLowerer
         }
         if (lhs.Kind == AstKind.ExprMember)
         {
-            if (TryResolveStaticTypeTarget(lhs.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out _))
+            if (TryResolveStaticTypeTarget(lhs.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out _, memberHintNameId: lhs.B))
             {
                 if (stDeclId >= 0)
                 {
@@ -20367,7 +20510,8 @@ public static class FuncLowerer
             fctx.SourceConstantPatternNaN = sourceNaN;
             int savedInputToken = fctx.SourcePatternInputToken;
             fctx.SourcePatternInputToken = ast.Nodes[n.A].TokIdx;
-            LowerNonUnionPatternBranch(sPl, sType, arm.A, arm.TokIdx, patTrueBlk, nextBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int missBlk = fctx.NewBlock();
+            LowerNonUnionPatternBranch(sPl, sType, arm.A, arm.TokIdx, patTrueBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             fctx.SourcePatternInputToken = savedInputToken;
             fctx.SourceConstantPatternPlace = savedConstantPlace;
             fctx.SourceConstantPatternValue = savedConstantValue;
@@ -20375,8 +20519,9 @@ public static class FuncLowerer
             if (arm.C >= 0)
             {
                 fctx.CurBlock = patTrueBlk;
-                LowerSwitchGuard(arm.C, sourcePlace, armBlk, nextBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, HasLaterScrutineeArm(in n, i, in ast), -1);
+                LowerSwitchGuard(arm.C, sourcePlace, armBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, HasLaterScrutineeArm(in n, i, in ast), -1);
             }
+            LeaveScopeOnEdge(missBlk, nextBlk, arm.TokIdx, ref fctx, ref mir);
 
             fctx.CurBlock = armBlk;
             int valOp = LowerExprAsOperand(arm.B, resType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -20910,6 +21055,7 @@ public static class FuncLowerer
             int armBlk = fctx.NewBlock();
             sourceBodies.Push(armBlk);
             int nextBlk = fctx.NewBlock();
+            int missBlk = fctx.NewBlock();
             PushScope(ref fctx);
 
             if (useWholeUnionFallback)
@@ -20917,13 +21063,14 @@ public static class FuncLowerer
                 int afterWholeBlk = arm.C >= 0 ? fctx.NewBlock() : armBlk;
                 bool restorePayload = WholeUnionArmRestoresPayload(sti, isFirstVariant, payloadLid, payloadType, isBorrowed, arm.A, in ast, in types);
                 int failBlk = restorePayload ? fctx.NewBlock() : nextBlk;
-                int rebuildPl = EmitWholeUnionArmTest(sti, isFirstVariant, armPayloadLid, payloadType, scrutPlace, arm.A, arm.TokIdx, afterWholeBlk, failBlk, subBorrow, subShared, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int rebuildPl = EmitWholeUnionArmTest(sti, isFirstVariant, armPayloadLid, payloadType, scrutPlace, arm.A, arm.TokIdx, afterWholeBlk, missBlk, subBorrow, subShared, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (arm.C >= 0)
                 {
                     fctx.CurBlock = afterWholeBlk;
                     bool laterWhole = HasLaterScrutineeArm(in n, i, in ast);
-                    LowerSwitchGuard(arm.C, guardPlace, armBlk, failBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, laterWhole, laterWhole ? rvalueViewLoan : -1);
+                    LowerSwitchGuard(arm.C, guardPlace, armBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, laterWhole, laterWhole ? rvalueViewLoan : -1);
                 }
+                LeaveScopeOnEdge(missBlk, failBlk, arm.TokIdx, ref fctx, ref mir);
                 if (restorePayload) EmitWholeUnionPayloadRestore(sti, isFirstVariant, payloadLid, rebuildPl, failBlk, nextBlk, arm.TokIdx, ref fctx, in ast, ref types, ref mir);
             }
             else
@@ -20937,7 +21084,7 @@ public static class FuncLowerer
                 if (innerSubPat >= 0 && armPayloadLid >= 0)
                 {
                     int subPl = mir.AddPlaceLocal(armPayloadLid, payloadType);
-                    LowerPatternOnPlaceBranch(subPl, payloadType, innerSubPat, pat.TokIdx, wrapStageBlk, nextBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, subBorrow || sharedRetry, subShared || sharedRetry);
+                    LowerPatternOnPlaceBranch(subPl, payloadType, innerSubPat, pat.TokIdx, wrapStageBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, subBorrow || sharedRetry, subShared || sharedRetry);
                 }
                 else
                 {
@@ -20956,8 +21103,9 @@ public static class FuncLowerer
                 if (arm.C >= 0)
                 {
                     fctx.CurBlock = afterSubBlk;
-                    LowerSwitchGuard(arm.C, guardPlace, armBlk, nextBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, laterTest, laterTest ? rvalueViewLoan : -1);
+                    LowerSwitchGuard(arm.C, guardPlace, armBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, laterTest, laterTest ? rvalueViewLoan : -1);
                 }
+                LeaveScopeOnEdge(missBlk, nextBlk, arm.TokIdx, ref fctx, ref mir);
             }
 
             fctx.CurBlock = armBlk;

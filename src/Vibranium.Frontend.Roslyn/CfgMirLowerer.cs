@@ -1404,7 +1404,7 @@ internal sealed partial class CfgMirLowerer(
         return false;
     }
 
-    private static bool TryGetEnumerableElementType(
+    private bool TryGetEnumerableElementType(
         IInvocationOperation getEnumInv,
         out ITypeSymbol elementType,
         out bool sourceIsReadOnly)
@@ -1438,15 +1438,21 @@ internal sealed partial class CfgMirLowerer(
         return false;
     }
 
-    private static bool IsObviouslySharedReceiver(IOperation op)
+    // `holdsObject`: the walk came from a field of this class instance, so the `readonly` of the field that refers to
+    // the object does not reach the object's fields.
+    private bool IsObviouslySharedReceiver(IOperation op, bool holdsObject = false)
     {
         op = UnwrapImplicitIdentityConversion(op);
         return op switch
         {
             IParameterReferenceOperation pr => pr.Parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter,
             ILocalReferenceOperation lr => lr.Local.RefKind == RefKind.RefReadOnly,
-            IFieldReferenceOperation fr => fr.Field.IsReadOnly || (fr.Instance is not null && IsObviouslySharedReceiver(fr.Instance)),
-            IInstanceReferenceOperation ir => ir.Type?.TypeKind == TypeKind.Class,
+            IFieldReferenceOperation fr => (fr.Field.IsReadOnly && !holdsObject) ||
+                (fr.Instance is not null &&
+                    IsObviouslySharedReceiver(fr.Instance, holdsObject || fr.Instance.Type?.TypeKind == TypeKind.Class)),
+            // a [Mut] member and a constructor own their receiver exclusively
+            IInstanceReferenceOperation ir => ir.Type?.TypeKind == TypeKind.Class &&
+                _thisLocalId is int self && _locals[self].PassKind == MirPassKind.ImplicitThisShared,
             _ => false,
         };
     }
@@ -1647,7 +1653,8 @@ internal sealed partial class CfgMirLowerer(
 
     private bool IsReadOnlyRefProducedOrProjectedPlace(
         IOperation op,
-        Dictionary<CaptureId, List<IFlowCaptureOperation>>? defsByCapture = null)
+        Dictionary<CaptureId, List<IFlowCaptureOperation>>? defsByCapture = null,
+        bool reachesObject = false)
     {
         op = UnwrapImplicitIdentityConversion(op);
         switch (op)
@@ -1655,7 +1662,7 @@ internal sealed partial class CfgMirLowerer(
             case IFlowCaptureReferenceOperation fcr
                 when defsByCapture is not null &&
                      defsByCapture.TryGetValue(fcr.Id, out var fcrDefs):
-                return fcrDefs.Any(d => IsReadOnlyRefProducedOrProjectedPlace(d.Value, defsByCapture));
+                return fcrDefs.Any(d => IsReadOnlyRefProducedOrProjectedPlace(d.Value, defsByCapture, reachesObject));
 
             case IPropertyReferenceOperation { Property.IsIndexer: true } propIdx
                 when VibraniumSymbolHelpers.IsSpanType(SubstituteType(propIdx.Property.ContainingType), out _, out bool spanRo):
@@ -1676,10 +1683,12 @@ internal sealed partial class CfgMirLowerer(
                 return true;
 
             case IFieldReferenceOperation fr:
-                return fr.Field.IsReadOnly ||
+                // Once the path reaches a class object, a `readonly` on the way there fixes only a reference.
+                bool toObject = reachesObject || SubstituteType(fr.Type)?.TypeKind == TypeKind.Class;
+                return (fr.Field.IsReadOnly && !toObject) ||
                        (fr.Instance is not null &&
                         SubstituteType(fr.Instance.Type)?.TypeKind == TypeKind.Struct &&
-                        IsReadOnlyRefProducedOrProjectedPlace(fr.Instance, defsByCapture));
+                        IsReadOnlyRefProducedOrProjectedPlace(fr.Instance, defsByCapture, toObject));
 
             default:
                 return false;

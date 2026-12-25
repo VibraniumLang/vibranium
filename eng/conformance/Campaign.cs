@@ -96,12 +96,12 @@ internal sealed class Campaign(Toolchain tc, CampaignOptions opt, List<KnownRoot
     private readonly Dictionary<string, (int Programs, int AcceptedByAll, long FirstAccepted)> _vibInvalid = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// The shuffled ordered anchor pairs of a campaign. The default profile pairs the 19 default anchors (361 pairs);
-    /// the extended profile pairs all 24 anchors and keeps only pairs with at least one extended anchor (215 pairs), so
-    /// it adds coverage without repeating the default schedule. The activation profile pairs the 18 default anchors
-    /// without Banned and the 9 activation anchors (27 anchors) and keeps only pairs with at least one activation
-    /// anchor or with <c>UnionSwitch</c> (440 pairs); the soundness profile likewise pairs the 18 default anchors
-    /// without Banned and the 7 soundness anchors (336 pairs). Release-7.1's <c>UnionSwitch</c> (the self switch-label
+    /// The shuffled ordered anchor pairs of a campaign. The default profile pairs the 28 default anchors (784 pairs);
+    /// the extended profile pairs all 33 anchors and keeps only pairs with at least one extended anchor (305 pairs), so
+    /// it adds coverage without repeating the default schedule. The activation profile pairs the 27 default anchors
+    /// without Banned and the 9 activation anchors (36 anchors) and keeps only pairs with at least one activation
+    /// anchor or with <c>UnionSwitch</c> (620 pairs); the soundness profile likewise pairs the 27 default anchors
+    /// without Banned and the 7 soundness anchors (480 pairs). Release-7.1's <c>UnionSwitch</c> (the self switch-label
     /// class) is thus paired with every anchor of the activation and soundness profiles too.
     /// </summary>
     public static List<(Anchor, Anchor)> Schedule(ulong seed, string profile = "default")
@@ -138,6 +138,11 @@ internal sealed class Campaign(Toolchain tc, CampaignOptions opt, List<KnownRoot
         var side = new Rng(Rng.Mix(ps, 0xABCDEF));
         Anchor? third = side.Chance(0.3) ? side.Pick(Gen.Anchors(profile)) : null;
         int maxLines = profile switch { "extended" => MaxLinesExtended, "activation" or "soundness" => MaxLinesActivation, _ => MaxLines };
+        // the family anchors add helper types and functions too
+        if (Gen.IsFamily(a) || Gen.IsFamily(b) || (third is { } f && Gen.IsFamily(f)))
+        {
+            maxLines = Math.Max(maxLines, MaxLinesExtended);
+        }
         double roll = side.Int(1_000_000) / 1_000_000.0;
         // soundness profile: every accepted program runs under ASan/LSan at O0 and O3 (100 % sanitizer rate)
         var plan = profile == "soundness" ? ExecPlan.AsanO0AndO3 : roll < asanRate ? ExecPlan.O0AndO3Asan : roll < execRate ? ExecPlan.O0 : ExecPlan.None;
@@ -159,7 +164,7 @@ internal sealed class Campaign(Toolchain tc, CampaignOptions opt, List<KnownRoot
             int lines = Printer.Print(gp.Ast).Count(c => c == '\n');
             if (lines <= maxLines)
             {
-                return (gp, plan);
+                return (gp, execRate > 0 ? WithAsan(gp, plan) : plan);
             }
             if (lines < bestLines)
             {
@@ -167,8 +172,15 @@ internal sealed class Campaign(Toolchain tc, CampaignOptions opt, List<KnownRoot
                 bestLines = lines;
             }
         }
-        return (best!, plan);
+        return (best!, execRate > 0 ? WithAsan(best!, plan) : plan);
     }
+
+    private static ExecPlan WithAsan(GenProgram gp, ExecPlan plan) => !gp.WantsAsan ? plan : plan switch
+    {
+        ExecPlan.None or ExecPlan.O0 => ExecPlan.AsanO0,
+        ExecPlan.O0AndO3Asan => ExecPlan.AsanO0AndO3,
+        _ => plan,
+    };
 
     /// <summary>Upper bound on the printed size of a generated program.</summary>
     public const int MaxLines = 30;

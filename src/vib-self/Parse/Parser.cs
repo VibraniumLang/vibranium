@@ -9,6 +9,7 @@ public struct ParserCtx
     public int CurrentNsId;
     public int CurrentOwnerDeclId;
     public int InSwitchWhenGuard;
+    public int InPropertyAccessor;
     public int ForceConditionalAccess;
     public int ReportedSubsetCuts;
     public IntMap<int> ExpressionStarts;
@@ -35,6 +36,7 @@ public struct ParserCtx
         CurrentNsId = -1;
         CurrentOwnerDeclId = -1;
         InSwitchWhenGuard = 0;
+        InPropertyAccessor = 0;
         ForceConditionalAccess = 0;
         ReportedSubsetCuts = 0;
         ExpressionStarts = new IntMap<int>(128);
@@ -136,6 +138,26 @@ public static class Parser
             ast.SourceUsingCounts.Push(ctx.UsingCount);
             ParseCompilationUnit(ref ctx, in ta, ref names, ref ast, ref diags);
         }
+        for (int i = 0; i < ast.Types.Count; i++)
+        {
+            TypeDecl td = ast.Types[i];
+            if (td.TypeParamCount != 0)
+            {
+                if (td.OwnerDeclId >= 0) ast.GenericNestedTypes.Set(AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId), i);
+                continue;
+            }
+            if (td.OwnerDeclId >= 0)
+            {
+                long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
+                if (!ast.NestedTypes.Get(key).IsSome) ast.NestedTypes.Set(key, i);
+            }
+            else if (td.UnitKind == UnitKinds.App)
+            {
+                ast.TopTypes.Set(AstArena.NestedTypeKey(td.NsId, td.NameId), i);
+            }
+        }
+        SourceLexicalScopeChecker.CollectTopLevelNames(ref ast);
+        CapturePrimaryParams(in ta, ref names, ref ast, ref diags);
         ValidateFrameworkAttributeUses(ref ast, in ta, in names, ref diags);
         SubsetCutChecker.Check(in ast, in ta, in names, in ctx.ExpressionStarts, ref diags);
         if (!diags.HasErrors) CheckTypeDeclarationIdentities(in ast, in ta, ref diags);
@@ -391,7 +413,15 @@ public static class Parser
         int nameId = ExpectIdent(ref ctx, in ta, ref names, ref diags, message, out token);
         if (nameId >= 0 && Bytes.Eq(names.Text(nameId), "_"u8))
             SubsetCuts.Report(11, token, ref diags);
+        ReportFieldKeyword(in ctx, token, in names, ref diags);
         return nameId;
+    }
+
+    private static void ReportFieldKeyword(in ParserCtx ctx, Token token, in Interner names, ref DiagnosticBag diags)
+    {
+        // Lexer: an identifier token's IntVal is 1 when it was written `@field`.
+        if (ctx.InPropertyAccessor != 0 && token.Kind == TokKind.Ident && token.IntVal == 0 && Bytes.Eq(names.Text(token.AuxId), "field"u8))
+            diags.ReportTok(VibCodes.Unsupported, token, "The 'field' keyword of a property accessor is not supported; declare a field, and name one that is called 'field' as '@field' or 'this.field'."u8);
     }
 
     private static int ExpectIdent(
@@ -945,7 +975,7 @@ public static class Parser
     {
         int p = ctx.Pos;
         while (p < ctx.EndPos && ta.Tokens[p].Kind == TokKind.LBracket) p = SkipBracketBalanced(in ta, p, ctx.EndPos);
-        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || IsFileModifier(ta.Tokens[p], in names)))
+        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || ta.Tokens[p].Kind == TokKind.KwNew || IsFileModifier(ta.Tokens[p], in names)))
         {
             if (ta.Tokens[p].Kind == kind) return p;
             p += 1;
@@ -1282,9 +1312,9 @@ public static class Parser
     }
 
     // The nearest using alias of a simple type name, or -1. Namespaces are tried from
-    // the inner one out, a file alias before a global one, and only a declared type
-    // hides the alias. Imported types (`using N;`, `using static`) and type parameters
-    // are not considered, so this is not the binder's full lookup.
+    // the inner one out and a file alias before a global one; a declared type, or one
+    // imported by a nearer `using N;`, hides the alias. `using static` types are not
+    // considered and type parameters are the caller's, so this is not the binder's lookup.
     private static int FindTypeAlias(int name, in TypeRefContext context, in AstArena ast, in Interner names, out int hiding)
     {
         hiding = -1;
@@ -1305,8 +1335,8 @@ public static class Parser
         return -1;
     }
 
-    // A nested type of an enclosing type, or a type of a namespace at least as near
-    // as the alias (given by the length of its name), hides the alias.
+    // A nested type of an enclosing type, a type of a namespace at least as near as the
+    // alias (given by the length of its name) or one imported nearer hides the alias.
     private static int FindHidingType(int name, in TypeRefContext context, int aliasScopeLength, in AstArena ast, in Interner names)
     {
         for (int owner = context.EnclosingOwnerDeclId; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
@@ -1328,6 +1358,13 @@ public static class Parser
                     AttributeScopeEquals(type.NsId, current.Slice(0, prefixLength), in names)) return i;
             }
             if (prefixLength == aliasScopeLength) break;
+            // A namespace import nearer than the alias hides it too.
+            for (int u = 0; u < context.UsingCount; u++)
+            {
+                UsingEntry entry = ast.Usings[ast.Extra[context.UsingExtraStart + u]];
+                if (entry.Kind == UsingKinds.Namespace && AttributeScopeEquals(entry.EnclosingNsId, current.Slice(0, prefixLength), in names) &&
+                    ast.TopTypes.Get(AstArena.NestedTypeKey(entry.AliasOrNsId, name)) is Some<int> imported) return imported.Value;
+            }
             prefixLength -= 1;
             while (prefixLength > 0 && current[prefixLength] != (byte)'.') prefixLength -= 1;
         }
@@ -1734,6 +1771,13 @@ public static class Parser
 
     private static int ParseModifiers(ref ParserCtx ctx, in TokenArena ta, ref DiagnosticBag diags)
     {
+        int newNotAllowed = -2;
+        return ParseModifiers(ref ctx, in ta, ref diags, ref newNotAllowed);
+    }
+
+    // `newToken` is -2 where `new` is not a modifier, and otherwise -1 until a `new` has been read.
+    private static int ParseModifiers(ref ParserCtx ctx, in TokenArena ta, ref DiagnosticBag diags, ref int newToken)
+    {
         int flags = 0;
         while (true)
         {
@@ -1768,6 +1812,12 @@ public static class Parser
                 case TokKind.KwVirtual:
                 case TokKind.KwOverride:
                     diags.ReportTok(VibCodes.Unsupported, t, "Virtual, abstract, and override modifiers are banned in Vibranium."u8);
+                    Advance(ref ctx, in ta);
+                    break;
+                case TokKind.KwNew:
+                    if (newToken == -2) return flags;
+                    if (newToken >= 0) diags.ReportTok(VibCodes.Unsupported, t, "Duplicate modifier (CS1004)."u8);
+                    newToken = ctx.Pos;
                     Advance(ref ctx, in ta);
                     break;
                 default:
@@ -1810,7 +1860,7 @@ public static class Parser
                 }
             }
         }
-        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || IsFileModifier(ta.Tokens[p], in names)))
+        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || ta.Tokens[p].Kind == TokKind.KwNew || IsFileModifier(ta.Tokens[p], in names)))
         {
             if (ta.Tokens[p].Kind == kind) return p;
             p += 1;
@@ -1883,6 +1933,7 @@ public static class Parser
             {
                 ReportInvalidModifier(start, TokKind.KwReadonly, "The modifier 'readonly' is not valid for a constructor (CS0106)."u8, in ctx, in ta, in names, ref diags);
                 ReportInvalidModifier(start, TokKind.KwSealed, "The modifier 'sealed' is not valid for a constructor (CS0106)."u8, in ctx, in ta, in names, ref diags);
+                ReportInvalidModifier(start, TokKind.KwNew, "The modifier 'new' is not valid for a constructor (CS0106)."u8, in ctx, in ta, in names, ref diags);
                 return;
             }
             bool indexer = (fd.Flags & DeclFlags.IsIndexer) != 0;
@@ -2122,7 +2173,7 @@ public static class Parser
 
         if (Match(ref ctx, in ta, TokKind.Semi))
         {
-            SynthesizePrimaryCtorIfNeeded(hasPrimaryCtor, in primaryParams, declId, flags, declTokIdx, ctx.SourceId, ctx.UsingExtraStart, ctx.UsingCount, in ta, ref names, ref ast, ref localFields, ref localFuncs, ref diags);
+            SynthesizePrimaryCtorIfNeeded(hasPrimaryCtor, in primaryParams, declId, declTokIdx, ctx.SourceId, ctx.UsingExtraStart, ctx.UsingCount, ref names, ref ast, ref localFuncs);
             CommitTypeMembers(declId, in localFields, in localFuncs, ref ast);
             ctx.CurrentOwnerDeclId = prevOwnerDecl;
             return;
@@ -2146,7 +2197,7 @@ public static class Parser
         Expect(ref ctx, in ta, TokKind.RBrace, ref diags, "Expected '}' after type body."u8);
         Match(ref ctx, in ta, TokKind.Semi);
 
-        SynthesizePrimaryCtorIfNeeded(hasPrimaryCtor, in primaryParams, declId, flags, declTokIdx, ctx.SourceId, ctx.UsingExtraStart, ctx.UsingCount, in ta, ref names, ref ast, ref localFields, ref localFuncs, ref diags);
+        SynthesizePrimaryCtorIfNeeded(hasPrimaryCtor, in primaryParams, declId, declTokIdx, ctx.SourceId, ctx.UsingExtraStart, ctx.UsingCount, ref names, ref ast, ref localFuncs);
         CommitTypeMembers(declId, in localFields, in localFuncs, ref ast);
         ctx.CurrentOwnerDeclId = prevOwnerDecl;
     }
@@ -2169,28 +2220,59 @@ public static class Parser
         bool hasPrimaryCtor,
         in Vec<ParamDecl> primaryParams,
         int declId,
-        int typeFlags,
         int tokIdx,
         int sourceId,
         int usingExtraStart,
         int usingCount,
+        ref Interner names,
+        ref AstArena ast,
+        ref Vec<FuncDecl> localFuncs)
+    {
+        if (!hasPrimaryCtor) return;
+        int pStart = ast.Params.Count;
+        for (int i = 0; i < primaryParams.Count; i++) ast.Params.Push(primaryParams[i]);
+        // Constructor lowering runs the instance field initializers before this body (FuncLowerer).
+        // CapturePrimaryParams fills it once every type is declared.
+        int blockNode = ast.AddNode(AstKind.StmtBlock, tokIdx, 0, 0, 0, 0);
+        int voidNode = ast.AddNode(AstKind.TypePrim, tokIdx, (int)TokKind.KwVoid, 0, 0, 0);
+        localFuncs.Push(new FuncDecl(declId, names.Intern(".ctor"u8), voidNode, 0, 0, 0, pStart, primaryParams.Count, blockNode, DeclFlags.Public | DeclFlags.IsCtor, -1, 0, 0, sourceId, tokIdx, usingExtraStart, usingCount));
+    }
+
+    // A primary-constructor parameter that an instance member body reads gets a backing field,
+    // which the primary constructor fills.
+    private static void CapturePrimaryParams(in TokenArena ta, ref Interner names, ref AstArena ast, ref DiagnosticBag diags)
+    {
+        var shadowed = new Vec<int>(16);
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            TypeDecl td = ast.Types[t];
+            for (int m = 0; m < td.FuncCount; m++)
+            {
+                FuncDecl ctor = ast.Funcs[td.FuncStart + m];
+                if (DeclBinder.IsPrimaryCtor(in ctor, in td))
+                    CaptureTypePrimaryParams(t, in ctor, in ta, ref names, ref ast, ref shadowed, ref diags);
+            }
+        }
+    }
+
+    private static void CaptureTypePrimaryParams(
+        int declId,
+        in FuncDecl ctor,
         in TokenArena ta,
         ref Interner names,
         ref AstArena ast,
-        ref Vec<FieldDecl> localFields,
-        ref Vec<FuncDecl> localFuncs,
+        ref Vec<int> shadowed,
         ref DiagnosticBag diags)
     {
-        if (!hasPrimaryCtor) return;
-        // Constructor lowering runs the instance field initializers before this body (FuncLowerer).
-        var bodyStmts = new Vec<int>();
-
-        // Synthesize backing fields `__pctor_<name>` for any primary-ctor parameter captured by an instance member body
-        var shadowed = new Vec<int>(16);
-        for (int p = 0; p < primaryParams.Count; p++)
+        TypeDecl td = ast.Types[declId];
+        var fields = new Vec<FieldDecl>();
+        var stores = new Vec<int>();
+        for (int p = 0; p < ctor.ParamCount; p++)
         {
-            ParamDecl pd = primaryParams[p];
-            if (!IsPrimaryParamCapturedInInstanceMembers(pd.NameId, in localFuncs, in ast, ref shadowed))
+            ParamDecl pd = ast.Params[ctor.ParamStart + p];
+            // A member of the type hides the parameter in every member body.
+            if (DeclBinder.FindOwnerMember(pd.NameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone ||
+                !IsPrimaryParamCapturedInInstanceMembers(in pd, in td, declId, in ast, in names, ref shadowed))
             {
                 continue;
             }
@@ -2198,37 +2280,44 @@ public static class Parser
             {
                 diags.ReportTok(VibCodes.Unsupported, ta.Tokens[pd.TokIdx], "By-reference primary-constructor parameters cannot be captured by instance members (CS9109)."u8);
             }
+            // As in C#, no source name can spell the backing field.
             var sb = new StringBuf(32);
-            sb.Append("__pctor_"u8);
+            sb.AppendAscii((byte)'<');
             sb.Append(names.Text(pd.NameId));
+            sb.Append(">P"u8);
             int synthNameId = names.Intern(sb.AsUtf8());
-            int synthFlags = DeclFlags.Private | DeclFlags.IsCapturedPrimaryParam | ((typeFlags & DeclFlags.Readonly) != 0 ? DeclFlags.Readonly : 0);
-            localFields.Push(new FieldDecl(synthNameId, pd.TypeNode, -1, synthFlags, pd.NameId, 0, pd.TokIdx));
+            int synthFlags = DeclFlags.Private | DeclFlags.IsCapturedPrimaryParam | ((td.Flags & DeclFlags.Readonly) != 0 ? DeclFlags.Readonly : 0);
+            fields.Push(new FieldDecl(synthNameId, pd.TypeNode, -1, synthFlags, pd.NameId, 0, pd.TokIdx));
 
             int thisExpr = ast.AddNode(AstKind.ExprThis, pd.TokIdx, 0, 0, 0, 0);
             int lhs = ast.AddNode(AstKind.ExprMember, pd.TokIdx, thisExpr, synthNameId, 0, 0);
             int rhs = ast.AddNode(AstKind.ExprIdent, pd.TokIdx, pd.NameId, 0, 0, 0);
             int assign = ast.AddNode(AstKind.ExprAssign, pd.TokIdx, (int)TokKind.Eq, lhs, rhs, 0);
-            bodyStmts.Push(ast.AddNode(AstKind.StmtExpr, pd.TokIdx, assign, 0, 0, 0));
+            stores.Push(ast.AddNode(AstKind.StmtExpr, pd.TokIdx, assign, 0, 0, 0));
         }
-
-        int pStart = ast.Params.Count;
-        for (int i = 0; i < primaryParams.Count; i++) ast.Params.Push(primaryParams[i]);
-        int bodyStart = ast.PushExtraSpan(bodyStmts.AsReadOnlySpan());
-        int blockNode = ast.AddNode(AstKind.StmtBlock, tokIdx, bodyStart, bodyStmts.Count, 0, 0);
-        int voidNode = ast.AddNode(AstKind.TypePrim, tokIdx, (int)TokKind.KwVoid, 0, 0, 0);
-        localFuncs.Push(new FuncDecl(declId, names.Intern(".ctor"u8), voidNode, 0, 0, 0, pStart, primaryParams.Count, blockNode, DeclFlags.Public | DeclFlags.IsCtor, -1, 0, 0, sourceId, tokIdx, usingExtraStart, usingCount));
+        if (fields.Count == 0) return;
+        var noFuncs = new Vec<FuncDecl>();
+        CommitTypeMembers(declId, in fields, in noFuncs, ref ast);
+        int bodyStart = ast.PushExtraSpan(stores.AsReadOnlySpan());
+        ast.Nodes[ctor.BodyNode] = new AstNode(AstKind.StmtBlock, ctor.TokIdx, bodyStart, stores.Count, 0, 0);
     }
 
     private static bool IsPrimaryParamCapturedInInstanceMembers(
-        int paramNameId,
-        in Vec<FuncDecl> localFuncs,
+        in ParamDecl param,
+        in TypeDecl owner,
+        int declId,
         in AstArena ast,
+        in Interner names,
         ref Vec<int> shadowed)
     {
-        for (int f = 0; f < localFuncs.Count; f++)
+        AstNode paramType = ast.Nodes[param.TypeNode];
+        bool namesItsType = paramType.Kind == AstKind.TypeNamed && paramType.A == param.NameId && paramType.C == 0 &&
+            ast.TypeRefs[paramType.D].PrefixNsId < 0 && NamesOneType(param.NameId, in ast);
+        // The type that asks, for a parameter named like its own type; otherwise -1.
+        int colorColorCaller = namesItsType ? declId : -1;
+        for (int f = 0; f < owner.FuncCount; f++)
         {
-            FuncDecl fd = localFuncs[f];
+            FuncDecl fd = ast.Funcs[owner.FuncStart + f];
             if ((fd.Flags & (DeclFlags.Static | DeclFlags.IsCtor)) != 0 || fd.BodyNode < 0)
             {
                 continue;
@@ -2238,12 +2327,51 @@ public static class Parser
             {
                 shadowed.Push(ast.Params[fd.ParamStart + p].NameId);
             }
-            if (AstSubtreeCapturesIdent(fd.BodyNode, paramNameId, in ast, ref shadowed))
+            for (int t = 0; t < fd.TypeParamCount; t++)
+            {
+                shadowed.Push(ast.Extra[fd.TypeParamStart + t]);
+            }
+            if (AstSubtreeCapturesIdent(fd.BodyNode, param.NameId, colorColorCaller, in ast, in names, ref shadowed))
             {
                 return true;
             }
         }
         return false;
+    }
+
+    // C#'s Color Color rule: in `Color.X`, where the parameter `Color` has the type `Color`, a static
+    // member or nested type X reads the type and leaves the parameter alone.
+    private static bool IsStaticMemberOfTypeNamed(int typeNameId, int memberNameId, int callerDeclId, in AstArena ast, in Interner names)
+    {
+        bool found = false;
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            TypeDecl td = ast.Types[t];
+            if (td.NameId != typeNameId || td.TypeParamCount != 0 ||
+                DeclBinder.FindOwnerMember(memberNameId, t, 0, 0, in ast, in names).Kind == DeclBinder.MemberNone)
+            {
+                continue;
+            }
+            if (DeclBinder.HasInstanceMember(memberNameId, t, callerDeclId, in ast, in names, false)) return false;
+            found = true;
+        }
+        return found;
+    }
+
+    // Whether an unqualified type name can mean one type only: no alias has it and one non-generic type does.
+    private static bool NamesOneType(int nameId, in AstArena ast)
+    {
+        for (int i = 0; i < ast.Usings.Count; i++)
+        {
+            UsingEntry entry = ast.Usings[i];
+            if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == nameId) return false;
+        }
+        int count = 0;
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            if (ast.Types[t].NameId == nameId && ast.Types[t].TypeParamCount == 0) count++;
+        }
+        return count == 1;
     }
 
     private static bool IsShadowed(int nameId, in Vec<int> shadowed)
@@ -2278,64 +2406,73 @@ public static class Parser
         }
     }
 
-    private static bool AstSubtreeCapturesIdent(int nodeId, int targetNameId, in AstArena ast, ref Vec<int> shadowed)
+    private static bool AstSubtreeCapturesIdent(int nodeId, int targetNameId, int colorColorCaller, in AstArena ast, in Interner names, ref Vec<int> shadowed)
     {
         if (nodeId < 0) return false;
         AstNode n = ast.Nodes[nodeId];
         switch (n.Kind)
         {
             case AstKind.ExprIdent:
-                return n.A == targetNameId && !IsShadowed(targetNameId, in shadowed);
+                // `p<T>` and `global::p` never name a parameter.
+                return n.A == targetNameId && n.C == 0 && n.D == 0 && !IsShadowed(targetNameId, in shadowed);
 
             case AstKind.ExprMember:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed);
+            {
+                AstNode receiver = ast.Nodes[n.A];
+                if (colorColorCaller >= 0 && receiver.Kind == AstKind.ExprIdent && receiver.A == targetNameId &&
+                    IsStaticMemberOfTypeNamed(targetNameId, n.B, colorColorCaller, in ast, in names))
+                {
+                    return false;
+                }
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
+            }
 
             case AstKind.ExprIndex:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
-                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, in ast, ref shadowed)) return true;
+                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 }
                 return false;
             }
 
             case AstKind.ExprRange:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprBinary:
             case AstKind.ExprAssign:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprUnary:
             case AstKind.ExprCast:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprFromEnd:
             case AstKind.StmtExpr:
             case AstKind.StmtReturn:
             case AstKind.StmtUncheckedBlock:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprCond:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprCall:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
                     if (ca.C == -2)
                     {
-                        if (AstSubtreeCapturesIdent(ca.B, targetNameId, in ast, ref shadowed)) return true;
+                        if (AstSubtreeCapturesIdent(ca.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                     }
-                    else if (ca.D >= 0)
+                    else if (ca.C != -3 && ca.D >= 0)
                     {
                         shadowed.Push(ca.D);
                     }
@@ -2348,8 +2485,8 @@ public static class Parser
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
-                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, in ast, ref shadowed)) return true;
-                    if (ca.C != -2 && ca.D >= 0) shadowed.Push(ca.D);
+                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
+                    if (ca.C != -2 && ca.C != -3 && ca.D >= 0) shadowed.Push(ca.D);
                 }
                 return false;
             }
@@ -2358,40 +2495,40 @@ public static class Parser
             {
                 for (int i = 0; i < n.B; i++)
                 {
-                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, in ast, ref shadowed)) return true;
+                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 }
                 return false;
             }
 
             case AstKind.ExprIsPattern:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed)) return true;
-                if (AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 CollectPatternBindings(n.B, in ast, ref shadowed);
                 return false;
             }
 
             case AstKind.PatConst:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             case AstKind.PatRel:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             case AstKind.PatNot:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             case AstKind.PatLogic:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprSwitch:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode arm = ast.Nodes[ast.Extra[n.B + i]];
                     int mark = shadowed.Count;
-                    if (AstSubtreeCapturesIdent(arm.A, targetNameId, in ast, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                    if (AstSubtreeCapturesIdent(arm.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                     CollectPatternBindings(arm.A, in ast, ref shadowed);
-                    if (arm.C >= 0 && AstSubtreeCapturesIdent(arm.C, targetNameId, in ast, ref shadowed)) { shadowed.Truncate(mark); return true; }
-                    if (AstSubtreeCapturesIdent(arm.B, targetNameId, in ast, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                    if (arm.C >= 0 && AstSubtreeCapturesIdent(arm.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                    if (AstSubtreeCapturesIdent(arm.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                     shadowed.Truncate(mark);
                 }
                 return false;
@@ -2399,7 +2536,7 @@ public static class Parser
 
             case AstKind.StmtVarDecl:
             {
-                if (n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed)) return true;
+                if (n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 shadowed.Push(n.A);
                 return false;
             }
@@ -2408,7 +2545,7 @@ public static class Parser
             {
                 for (int i = 0; i < n.B; i++)
                 {
-                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, in ast, ref shadowed)) return true;
+                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 }
                 return false;
             }
@@ -2416,9 +2553,10 @@ public static class Parser
             case AstKind.StmtBlock:
             {
                 int mark = shadowed.Count;
+                for (int i = 0; i < n.D; i++) shadowed.Push(ast.Funcs[ast.Extra[n.C + i]].NameId);
                 for (int i = 0; i < n.B; i++)
                 {
-                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, in ast, ref shadowed))
+                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, colorColorCaller, in ast, in names, ref shadowed))
                     {
                         shadowed.Truncate(mark);
                         return true;
@@ -2430,14 +2568,14 @@ public static class Parser
 
             case AstKind.StmtIf:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 // Condition declarations are scoped to the containing block, not the
                 // true arm. Each arm's own declarations must still stay in that arm.
                 int conditionEnd = shadowed.Count;
-                bool trueCaptures = AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed);
+                bool trueCaptures = AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
                 shadowed.Truncate(conditionEnd);
                 if (trueCaptures) return true;
-                bool falseCaptures = n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed);
+                bool falseCaptures = n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
                 shadowed.Truncate(conditionEnd);
                 return falseCaptures;
             }
@@ -2446,8 +2584,8 @@ public static class Parser
             case AstKind.StmtDoWhile:
             {
                 int mark = shadowed.Count;
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed))
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed))
                 {
                     shadowed.Truncate(mark);
                     return true;
@@ -2459,10 +2597,10 @@ public static class Parser
             case AstKind.StmtFor:
             {
                 int mark = shadowed.Count;
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.B, targetNameId, in ast, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.D, targetNameId, in ast, ref shadowed))
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.D, targetNameId, colorColorCaller, in ast, in names, ref shadowed))
                 {
                     shadowed.Truncate(mark);
                     return true;
@@ -2473,17 +2611,17 @@ public static class Parser
 
             case AstKind.StmtForeach:
             {
-                if (AstSubtreeCapturesIdent(n.C, targetNameId, in ast, ref shadowed)) return true;
                 int mark = shadowed.Count;
+                if (AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 shadowed.Push(n.A);
-                bool hit = AstSubtreeCapturesIdent(n.D, targetNameId, in ast, ref shadowed);
+                bool hit = AstSubtreeCapturesIdent(n.D, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
                 shadowed.Truncate(mark);
                 return hit;
             }
 
             case AstKind.StmtSwitch:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, in ast, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode sec = ast.Nodes[ast.Extra[n.B + i]];
@@ -2496,15 +2634,15 @@ public static class Parser
                             AstNode lbl = ast.Nodes[lblId];
                             if (lbl.A >= 0)
                             {
-                                if (AstSubtreeCapturesIdent(lbl.A, targetNameId, in ast, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                                if (AstSubtreeCapturesIdent(lbl.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                                 CollectPatternBindings(lbl.A, in ast, ref shadowed);
                             }
-                            if (lbl.B >= 0 && AstSubtreeCapturesIdent(lbl.B, targetNameId, in ast, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                            if (lbl.B >= 0 && AstSubtreeCapturesIdent(lbl.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                         }
                     }
                     for (int st = 0; st < sec.D; st++)
                     {
-                        if (AstSubtreeCapturesIdent(ast.Extra[sec.C + st], targetNameId, in ast, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                        if (AstSubtreeCapturesIdent(ast.Extra[sec.C + st], targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                     }
                     shadowed.Truncate(mark);
                 }
@@ -2571,10 +2709,18 @@ public static class Parser
     {
         if (Match(ref ctx, in ta, TokKind.Colon))
         {
-            Token ut = Advance(ref ctx, in ta);
-            if (ut.Kind != TokKind.KwInt)
+            Token ut = Peek(in ctx, in ta, 0);
+            if (ut.Kind == TokKind.Ident || ut.Kind == TokKind.KwGlobal)
             {
-                diags.ReportTok(VibCodes.Unsupported, ut, "Enum must use default 'int' underlying type in Vibranium."u8);
+                // `Int32` and `System.Int32` name `int`, so the binder decides once names are known.
+                int baseNode = ParseTypeSyntax(ref ctx, in ta, ref names, ref ast, ref diags);
+                ast.EnumBaseTypes.Push(baseNode);
+            }
+            else
+            {
+                Advance(ref ctx, in ta);
+                if (ut.Kind != TokKind.KwInt)
+                    diags.ReportTok(VibCodes.Unsupported, ut, "Enum must use default 'int' underlying type in Vibranium."u8);
             }
         }
         int declId = ast.Types.Count;
@@ -2583,7 +2729,6 @@ public static class Parser
         Expect(ref ctx, in ta, TokKind.LBrace, ref diags, "Expected '{' for enum body."u8);
         int fStart = ast.Fields.Count;
         int fCount = 0;
-        long nextVal = 0;
         int intTypeNode = ast.AddNode(AstKind.TypePrim, declTokIdx, (int)TokKind.KwInt, 0, 0, 0);
 
         while (PeekKind(in ctx, in ta, 0) != TokKind.RBrace && PeekKind(in ctx, in ta, 0) != TokKind.Eof)
@@ -2598,17 +2743,11 @@ public static class Parser
             int rawMName = ExpectDeclaredIdent(ref ctx, in ta, ref names, ref diags, "Expected enum member name."u8, out _);
             int mName = rawMName >= 0 ? rawMName : names.Intern("_ErrEnum"u8);
             int initExpr = -1;
-            long val = nextVal;
             if (Match(ref ctx, in ta, TokKind.Eq))
             {
                 initExpr = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
-                if (TryEvalSimpleIntExpr(in ast, in ta, initExpr, out long explicitVal))
-                {
-                    val = explicitVal;
-                }
             }
-            nextVal = val + 1;
-            ast.Fields.Push(new FieldDecl(mName, intTypeNode, initExpr, DeclFlags.Public | DeclFlags.Static | DeclFlags.IsConst, val, 1, mTokIdx));
+            ast.Fields.Push(new FieldDecl(mName, intTypeNode, initExpr, DeclFlags.Public | DeclFlags.Static | DeclFlags.IsConst, 0, 0, mTokIdx));
             fCount += 1;
             if (!Match(ref ctx, in ta, TokKind.Comma)) break;
         }
@@ -2619,48 +2758,6 @@ public static class Parser
         updated.FieldStart = fStart;
         updated.FieldCount = fCount;
         ast.Types[declId] = updated;
-    }
-
-    public static bool TryEvalSimpleIntExpr(in AstArena ast, in TokenArena ta, int exprId, out long result)
-    {
-        if (exprId < 0) { result = 0; return false; }
-        AstNode n = ast.Nodes[exprId];
-        if (n.Kind == AstKind.ExprIntLit)
-        {
-            result = ta.Tokens[n.A].IntVal;
-            return true;
-        }
-        if (n.Kind == AstKind.ExprCharLit)
-        {
-            result = n.A;
-            return true;
-        }
-        if (n.Kind == AstKind.ExprUnary && n.C == 0 && TryEvalSimpleIntExpr(in ast, in ta, n.B, out long inner))
-        {
-            TokKind op = (TokKind)n.A;
-            if (op == TokKind.Minus) { result = -inner; return true; }
-            if (op == TokKind.Plus || op == TokKind.KwUnchecked) { result = inner; return true; }
-            if (op == TokKind.Tilde) { result = ~inner; return true; }
-        }
-        if (n.Kind == AstKind.ExprBinary &&
-            TryEvalSimpleIntExpr(in ast, in ta, n.B, out long l) &&
-            TryEvalSimpleIntExpr(in ast, in ta, n.C, out long r))
-        {
-            TokKind op = (TokKind)n.A;
-            if (op == TokKind.LtLt) { result = l << (int)r; return true; }
-            if (op == TokKind.GtGt) { result = l >> (int)r; return true; }
-            if (op == TokKind.GtGtGt) { result = l >>> (int)r; return true; }
-            if (op == TokKind.Pipe) { result = l | r; return true; }
-            if (op == TokKind.Amp) { result = l & r; return true; }
-            if (op == TokKind.Caret) { result = l ^ r; return true; }
-            if (op == TokKind.Plus) { result = l + r; return true; }
-            if (op == TokKind.Minus) { result = l - r; return true; }
-            if (op == TokKind.Star) { result = l * r; return true; }
-            if (op == TokKind.Slash && r != 0 && !(l == long.MinValue && r == -1)) { result = l / r; return true; }
-            if (op == TokKind.Percent && r != 0 && !(l == long.MinValue && r == -1)) { result = l % r; return true; }
-        }
-        result = 0;
-        return false;
     }
 
     private static void ParseTypeMember(
@@ -2696,7 +2793,8 @@ public static class Parser
         int attrStart = ast.FrameworkAttributeUses.Count;
         ParseAttributes(ref ctx, in ta, ref names, ref ast, ref diags, AttrMethod, ref mFlags, ref nativeSymLit, ref retLifetimes);
         int attrEnd = ast.FrameworkAttributeUses.Count;
-        mFlags |= ParseModifiers(ref ctx, in ta, ref diags);
+        int newToken = -1;
+        mFlags |= ParseModifiers(ref ctx, in ta, ref diags, ref newToken);
         TypeDecl owner = ast.Types[ownerDeclId];
         if (partialToken >= 0 && !((mFlags & DeclFlags.HasNativeAttr) != 0 && IsTrustedSysType(in ctx, ownerNameId, owner.OwnerDeclId, in names)))
         {
@@ -2728,9 +2826,7 @@ public static class Parser
                 int fNameId = rawFNameId >= 0 ? rawFNameId : names.Intern("_ErrConst"u8);
                 Expect(ref ctx, in ta, TokKind.Eq, ref diags, "Expected '=' in const declaration."u8);
                 int cInit = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
-                long cVal = 0;
-                int hasCVal = TryEvalSimpleIntExpr(in ast, in ta, cInit, out cVal) ? 1 : 0;
-                localFields.Push(new FieldDecl(fNameId, cType, cInit, mFlags, cVal, hasCVal, fTokIdx));
+                localFields.Push(new FieldDecl(fNameId, cType, cInit, mFlags, 0, 0, fTokIdx));
                 if (!Match(ref ctx, in ta, TokKind.Comma)) break;
             }
             Expect(ref ctx, in ta, TokKind.Semi, ref diags, "Expected ';' after const declaration."u8);
@@ -2954,11 +3050,15 @@ public static class Parser
         ref Vec<FuncDecl> localFuncs)
     {
         int ltStart = ast.PushExtraSpan(retLifetimes.AsReadOnlySpan());
+        // C# 14 reads `field` as a keyword in the bodies of a property, not of an indexer.
+        int inProperty = (mFlags & DeclFlags.IsIndexer) == 0 ? 1 : 0;
 
         if (Match(ref ctx, in ta, TokKind.FatArrow))
         {
             int exprTok = ctx.Pos;
+            ctx.InPropertyAccessor = inProperty;
             int expr = ParseExpressionAllowingRef(ref ctx, in ta, ref names, ref ast, ref diags);
+            ctx.InPropertyAccessor = 0;
             Expect(ref ctx, in ta, TokKind.Semi, ref diags, "Expected ';' after expression-bodied property."u8);
             int isRefRet = (mFlags & DeclFlags.ReturnsByRef) != 0 ? 1 : 0;
             if (isRefRet != 0 && ast.Nodes[expr].Kind == AstKind.ExprUnary && ast.Nodes[expr].A == (int)TokKind.KwRef)
@@ -3023,7 +3123,9 @@ public static class Parser
                 continue;
             }
 
+            ctx.InPropertyAccessor = inProperty;
             int accBody = ParseMethodBody(ref ctx, in ta, ref names, ref ast, ref diags);
+            ctx.InPropertyAccessor = 0;
             if (isGet)
             {
                 int pStart = ast.Params.Count;
@@ -3190,6 +3292,12 @@ public static class Parser
                     Advance(ref ctx, in ta);
                     if (tpIdx >= 0) tpFlags[tpIdx] |= DeclFlags.UnmanagedConstraint;
                 }
+                // A verbatim `@notnull` names a type.
+                else if (cTok.Kind == TokKind.Ident && cTok.IntVal == 0 && Bytes.Eq(names.Text(cTok.AuxId), "notnull"u8))
+                {
+                    Advance(ref ctx, in ta);
+                    diags.ReportTok(VibCodes.Unsupported, cTok, "The 'notnull' constraint is not supported in Vibranium v0.2; Vibranium types are never null, so omit it."u8);
+                }
                 else if (cTok.Kind == TokKind.KwStruct)
                 {
                     Advance(ref ctx, in ta);
@@ -3199,6 +3307,9 @@ public static class Parser
                 {
                     Advance(ref ctx, in ta);
                     if (tpIdx >= 0) tpFlags[tpIdx] |= DeclFlags.ClassConstraint;
+                    // `class?` is a nullable annotation.
+                    if (Match(ref ctx, in ta, TokKind.Question))
+                        diags.ReportTok(VibCodes.NullOrZeroUnsafe, cTok, "Nullable constraint 'class?' is banned in Vibranium; use 'class'."u8);
                 }
                 else if (cTok.Kind == TokKind.KwNew)
                 {
@@ -4296,6 +4407,7 @@ public static class Parser
                 HasConditionalCollection(in ast, in ta, nodeCount) &&
                 ExpressionEndsAtColon(ref ctx, in ta, ref names, trueStart, 1))
             {
+                for (int id = nodeCount; id < ast.Nodes.Count; id++) ast.Parenthesized.Remove(id);
                 ast.Nodes.Truncate(nodeCount);
                 ast.Extra.Truncate(extraCount);
                 ast.TypeRefs.Truncate(typeRefCount);
@@ -4739,6 +4851,7 @@ public static class Parser
             Advance(ref ctx, in ta);
             int bindId = -1;
             int rawVarPatId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected identifier after 'var' in pattern."u8, out Token designation);
+            ReportFieldKeyword(in ctx, designation, in names, ref diags);
             if (rawVarPatId >= 0 && Bytes.Eq(names.Text(rawVarPatId), "_"u8) && designation.Length != 1)
                 SubsetCuts.Report(11, designation, ref diags);
             if (rawVarPatId >= 0 && (!Bytes.Eq(names.Text(rawVarPatId), "_"u8) || designation.Length != 1))
@@ -4765,7 +4878,7 @@ public static class Parser
                 return ast.AddNode(AstKind.PatUnion, tokIdx, noneTypeNode, -1, 0, -1);
             }
             int uVarKind = ClassifyUnionVariantName(w);
-            if (uVarKind != 0)
+            if (uVarKind != 0 && PeekKind(in ctx, in ta, 1) != TokKind.Dot)
             {
                 return ParseUnionVariantPattern(ref ctx, in ta, ref names, ref ast, ref diags, tokIdx, uVarKind, inIsExpr);
             }
@@ -4803,6 +4916,7 @@ public static class Parser
                 {
                     int declType = ParseTypeSyntax(ref ctx, in ta, ref names, ref ast, ref diags, allowNullableSuffix: hasNullQ);
                     Token bTok = Advance(ref ctx, in ta);
+                    ReportFieldKeyword(in ctx, bTok, in names, ref diags);
                     int bTokId = TokenIdentId(bTok, ref names);
                     if (bTokId >= 0 && Bytes.Eq(names.Text(bTokId), "_"u8) && bTok.Length != 1)
                         SubsetCuts.Report(11, bTok, ref diags);
@@ -4948,6 +5062,7 @@ public static class Parser
             !IsPatternCombinatorToken(Peek(in ctx, in ta, 0), in names))
         {
             Token trailingVar = Advance(ref ctx, in ta);
+            ReportFieldKeyword(in ctx, trailingVar, in names, ref diags);
             int tvId = TokenIdentId(trailingVar, ref names);
             if (tvId >= 0 && !Bytes.Eq(names.Text(tvId), "_"u8)) bindNameId = tvId;
         }
@@ -5307,6 +5422,7 @@ public static class Parser
                 {
                     Advance(ref ctx, in ta);
                     int vNameId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected identifier after 'out var'."u8, out Token designation);
+                    ReportFieldKeyword(in ctx, designation, in names, ref diags);
                     if (vNameId >= 0 && Bytes.Eq(names.Text(vNameId), "_"u8) && designation.Length != 1)
                         SubsetCuts.Report(11, designation, ref diags);
                     if (vNameId >= 0 && Bytes.Eq(names.Text(vNameId), "_"u8) && designation.Length == 1)
@@ -5322,6 +5438,7 @@ public static class Parser
                 {
                     int outType = ParseTypeSyntax(ref ctx, in ta, ref names, ref ast, ref diags);
                     int outVarId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected variable name in out declaration."u8, out Token designation);
+                    ReportFieldKeyword(in ctx, designation, in names, ref diags);
                     if (outVarId >= 0 && Bytes.Eq(names.Text(outVarId), "_"u8) && designation.Length != 1)
                         SubsetCuts.Report(11, designation, ref diags);
                     if (outVarId >= 0 && Bytes.Eq(names.Text(outVarId), "_"u8) && designation.Length == 1)
@@ -5361,6 +5478,22 @@ public static class Parser
         if (afterType >= ctx.EndPos || !IsIdentLike(ta.Tokens[afterType].Kind)) return false;
         TokKind follow = afterType + 1 < ctx.EndPos ? ta.Tokens[afterType + 1].Kind : TokKind.Eof;
         return follow == TokKind.Comma || follow == TokKind.RParen;
+    }
+
+    // The tree drops parentheses, but C# reads `-(2147483648)`, `(x++);` and `(C).M()` differently without them.
+    private static int MarkParenthesized(ref AstArena ast, in TokenArena ta, int inner, int tokIdx)
+    {
+        AstNode n = ast.Nodes[inner];
+        if (n.Kind == AstKind.ExprIntLit)
+        {
+            // Only the bare literal right after `-` is int.MinValue or long.MinValue (C# §12.9.3); in
+            // parentheses it keeps its uint or ulong type, which the `+` carries.
+            ulong value = (ulong)ta.Tokens[n.A].IntVal;
+            if (value == 2147483648UL || value == 9223372036854775808UL)
+                inner = ast.AddNode(AstKind.ExprUnary, tokIdx, (int)TokKind.Plus, inner, 0, 0);
+        }
+        ast.Parenthesized.Set(inner, 1);
+        return inner;
     }
 
     private static int ParsePrimary(
@@ -5555,13 +5688,18 @@ public static class Parser
                 int inner = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
                 Expect(ref ctx, in ta, TokKind.RParen, ref diags, "Expected ')'."u8);
                 ctx.InSwitchWhenGuard = prevWhen;
-                if (inner >= 0) ctx.ExpressionStarts.Set(inner, tokIdx);
+                if (inner >= 0)
+                {
+                    inner = MarkParenthesized(ref ast, in ta, inner, tokIdx);
+                    ctx.ExpressionStarts.Set(inner, tokIdx);
+                }
                 return inner;
             }
 
             case TokKind.Ident:
             {
                 Advance(ref ctx, in ta);
+                ReportFieldKeyword(in ctx, t, in names, ref diags);
                 ReadOnlySpan<byte> idText = names.Text(t.AuxId);
                 if (Bytes.Eq(idText, "from"u8) && IsIdentLike(PeekKind(in ctx, in ta, 0)) && PeekKind(in ctx, in ta, 1) == TokKind.KwIn)
                 {

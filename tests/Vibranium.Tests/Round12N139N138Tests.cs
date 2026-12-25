@@ -493,7 +493,7 @@ public sealed class Round12N139N138Tests
             static Box M() { var x = new Box(1); K.Eat(x); x = K.Re(out x); return x; }
             """ + "\n" + SharedHelpers, "3\n", 0, ""];
 
-        // Rows added from the plan reviews (Opus P2-1 / P3-3, Fable F1 / F3 / F4); values measured by the reviewers and re-measured here.
+        // More rows; their values were measured twice.
         yield return ["xr01-move-then-out-self", """
             var x = new Box(1);
             x = R.Re5(x, out x);
@@ -1060,6 +1060,8 @@ public sealed class Round12N139N138Tests
             WriteLine(s.M());
             struct S8(Box a) { public Box A = a; public long M() => K.Rf(ref A, 2); }
             """ + "\n" + SharedHelpers, "2\n", 0, ""];
+
+        foreach (object[] row in ReassignmentControlRows()) yield return row;
     }
 
     // N130: assigning a cursor binding from a constructor, call or intrinsic is VIB004, like any other assignment.
@@ -1128,7 +1130,7 @@ public sealed class Round12N139N138Tests
                 b = K.Mk(7);
                 WriteLine(b.V);
             }
-            """ + "\n" + SharedHelpers, ""];
+            """ + "\n" + SharedHelpers, "7\n", 0, ""];
 
         yield return ["n130-cur-field-from-call", """
             Option<Box> o = Some(new Box(1));
@@ -1136,7 +1138,7 @@ public sealed class Round12N139N138Tests
             if (m is Some<Box>(var b)) b.V = Seven();
             WriteLine(o is Some<Box>(var z) ? z.V : -1);
             static int Seven() => 7;
-            """ + "\n" + SharedHelpers, ""];
+            """ + "\n" + SharedHelpers, "7\n", 0, ""];
     }
 
     // R1: N139 fixed rows, accepted on base and `VIB004` now at the `ref`/`out` argument.
@@ -1508,7 +1510,7 @@ public sealed class Round12N139N138Tests
             }
             """ + "\n" + SharedHelpers, "VIB004@9:48"];
 
-        // Rows added from the plan reviews (Opus P2-1 / P3-3, Fable F1 / F3 / F4); values measured by the reviewers and re-measured here.
+        // More rows; their values were measured twice.
         yield return ["p22-refret-field-write", """
             Option<Box> o = Some(new Box(1));
             var spare = new Box(4);
@@ -1989,7 +1991,7 @@ public sealed class Round12N139N138Tests
             WriteLine(o is Some<Box>(var z) ? z.V : -1);
             """ + "\n" + SharedHelpers, "VIB003@5:10 VIB004@6:24"];
 
-        // Rows added from the plan reviews (Opus P2-1 / P3-3, Fable F1 / F3 / F4); values measured by the reviewers and re-measured here.
+        // More rows; their values were measured twice.
         yield return ["xe11-result-ok-ref-later", """
             Result<Box, int> r = Ok(new Box(1));
             if (r is Ok<Box>(var b))
@@ -2040,7 +2042,6 @@ public sealed class Round12N139N138Tests
 
     [Theory]
     [MemberData(nameof(CursorReassignmentRows))]
-    [MemberData(nameof(ReassignmentControlRows))]
     public Task CursorReassignment_Stage0AndAnalyzerMatch(string shape, string source, string expected) =>
         AssertRoslynDiagnosticsAsync(shape, source, expected);
 

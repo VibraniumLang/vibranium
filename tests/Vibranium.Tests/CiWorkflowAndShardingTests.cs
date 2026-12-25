@@ -18,12 +18,25 @@ public sealed class CiWorkflowAndShardingTests
     [InlineData("0")]
     [InlineData("1")]
     [InlineData("TRUE")]
-    public void NonCiValuesRequireHeavy(string ciValue)
+    public void NonCiValuesUseHeavyWhereItIsOnThePath(string ciValue)
     {
         Assert.False(HeavyGateProcess.IsCiEnvironment(ciValue));
-        var start = HeavyGateProcess.CreateStartInfo("tool", ["arg with spaces", ""], ciValue);
-        Assert.Equal("heavy", start.FileName);
-        Assert.Equal(["tool", "arg with spaces", ""], start.ArgumentList);
+        string directory = Directory.CreateTempSubdirectory("vib-heavy-").FullName;
+        try
+        {
+            var without = HeavyGateProcess.CreateStartInfo("tool", ["arg"], ciValue, directory);
+            Assert.Equal("tool", without.FileName);
+            Assert.Equal(["arg"], without.ArgumentList);
+
+            File.WriteAllText(Path.Combine(directory, "heavy"), "");
+            var start = HeavyGateProcess.CreateStartInfo("tool", ["arg with spaces", ""], ciValue, directory);
+            Assert.Equal("heavy", start.FileName);
+            Assert.Equal(["tool", "arg with spaces", ""], start.ArgumentList);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -42,8 +55,9 @@ public sealed class CiWorkflowAndShardingTests
         bool isCi = Environment.GetEnvironmentVariable("CI") == "true";
         Assert.Equal(isCi, HeavyGateProcess.IsCiEnvironment(null));
         var start = HeavyGateProcess.CreateStartInfo("tool", ["arg"], null);
-        Assert.Equal(isCi ? "tool" : "heavy", start.FileName);
-        Assert.Equal(isCi ? ["arg"] : ["tool", "arg"], start.ArgumentList);
+        bool useHeavy = !isCi && HeavyGateProcess.IsHeavyOnPath();
+        Assert.Equal(useHeavy ? "heavy" : "tool", start.FileName);
+        Assert.Equal(useHeavy ? ["tool", "arg"] : ["arg"], start.ArgumentList);
     }
 
     [Fact]

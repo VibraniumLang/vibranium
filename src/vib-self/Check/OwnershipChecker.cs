@@ -578,7 +578,13 @@ public static class OwnershipChecker
                             }
                             curLin[slid] = 0;
                         }
-                        if (mir.Locals[fn.LocalStart + slid].Mode != PassMode.Out)
+                        // A returned place is read before the exits run. A class owner it goes through stays
+                        // initialized for that read; the escape check refuses the dangling reference (VIB007).
+                        MirLocal exited = mir.Locals[fn.LocalStart + slid];
+                        bool returnedThrough = blk.Term.Kind == MirTermKind.Return && blk.Term.B >= 0 &&
+                            mir.Places[blk.Term.B].LocalId == slid && types.Items[exited.TypeId].Kind == TypeKinds.Class &&
+                            (exited.Flags & (MirLocalFlags.IsRefLocal | MirLocalFlags.IsBorrowedBind)) == 0;
+                        if (exited.Mode != PassMode.Out && !returnedThrough)
                         {
                             SetRuntimeState(slid, InitUninit, in slots, ref curInit);
                         }
@@ -1544,6 +1550,11 @@ public static class OwnershipChecker
             {
                 bool mut = loc.Mode == PassMode.Ref || loc.Mode == PassMode.Out || loc.Mode == PassMode.ThisMut || types.IsExclusiveView(loc.TypeId);
                 _ = AddBlockLoanUnique(0, i, new Loan(LoanKinds.Place, i, -1, -1, mut ? 1 : 0), ref blockLoanHead, ref blockLoanTail, ref blockInLoans);
+                // Only a by-value parameter can be re-pointed, which drops the loan on its own place.
+                if (loc.Mode == PassMode.ByValue)
+                {
+                    _ = AddBlockLoanUnique(0, i, new Loan(LoanKinds.Place, OriginRoot(i), -1, -1, mut ? 1 : 0), ref blockLoanHead, ref blockLoanTail, ref blockInLoans);
+                }
             }
         }
 
@@ -1577,6 +1588,18 @@ public static class OwnershipChecker
             TransferBorrowBlock(b, emitDiags: true, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveOut, ref curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref dummyChanged, in names, ref wholeRefReturns, ref rejectedMoves, ref diags);
         }
     }
+
+    // Where a by-value view parameter came from: the caller's storage that it views on entry. A loan on the parameter's own
+    // place says only that a value was derived through that variable, and an assignment to the variable drops it. The origin
+    // is an owner of its own, outside the function, so it travels with the value through every reborrow, call and
+    // assignment, and only a parameter given another value loses it. Its root is an ID below every local's, so a use
+    // that indexes the locals by a loan's root must tell the two apart (Stage-0's Loan.ForParameterOrigin).
+    private static int OriginRoot(int parameterId) => -2 - parameterId;
+
+    private static bool IsOriginRoot(int rootLocalId) => rootLocalId <= -2;
+
+    // The local that a place loan's root names: the parameter for an origin, else the root itself.
+    private static int NamedLocal(int rootLocalId) => IsOriginRoot(rootLocalId) ? -2 - rootLocalId : rootLocalId;
 
     private static void PreScanPatternBindingMutations(
         in MirFunc fn,
@@ -2154,6 +2177,7 @@ public static class OwnershipChecker
             {
                 if (term.B >= 0)
                 {
+                    CheckPatternRebind(term.B, tTok, emitDiags, in isBorrowCarrier, in curLoans, in liveSlice, ref diags);
                     RemoveCarrierEntries(term.B, stripPlaceRootToo: true, ref curLoans, stripStepCursorToo: true);
                 }
                 var someLoans = new Vec<Loan>(4);
@@ -2186,6 +2210,8 @@ public static class OwnershipChecker
 
             case MirTermKind.MatchResult:
             {
+                CheckPatternRebind(term.B, tTok, emitDiags, in isBorrowCarrier, in curLoans, in liveSlice, ref diags);
+                CheckPatternRebind(term.D, tTok, emitDiags, in isBorrowCarrier, in curLoans, in liveSlice, ref diags);
                 var rLoans = new Vec<Loan>(4);
                 if ((term.Flags & 1) != 0)
                 {
@@ -2296,6 +2322,36 @@ public static class OwnershipChecker
         return result;
     }
 
+    // The temp that holds a call argument, or -1 when the argument names a place that outlives the call.
+    private static int CallArgTemp(in MirCallArg argument, bool classOwner, in MirFunc fn, in MirModuleArena mir)
+    {
+        int placeId = argument.OperandOrPlaceId;
+        if (argument.Mode == PassMode.ByValue ||
+            ((argument.Mode == PassMode.ThisShared || argument.Mode == PassMode.ThisMut) && classOwner))
+        {
+            MirOperand operand = mir.Operands[placeId];
+            if (operand.Kind != MirOpKinds.CopyOrMove) return -1;
+            placeId = operand.PlaceOrLitIdx;
+        }
+        int localId = mir.Places[placeId].LocalId;
+        return (mir.Locals[fn.LocalStart + localId].Flags & MirLocalFlags.IsTemp) != 0 ? localId : -1;
+    }
+
+    private static bool ConflictsWithSiblingArgs(
+        int placeId,
+        bool isExclusive,
+        int destCarrier,
+        Token tok,
+        in MirFunc fn,
+        in MirModuleArena mir,
+        in Vec<CarrierLoan> curLoans,
+        in Vec<byte> siblingLive)
+    {
+        var found = new DiagnosticBag(0);
+        CheckBorrowCreationConflicts(placeId, isExclusive, destCarrier, tok, true, in fn, in mir, in curLoans, in siblingLive, ref found);
+        return found.Items.Count > 0;
+    }
+
     private static void HandleCallBorrows(
         in MirInst inst,
         bool isTwoPhase,
@@ -2343,6 +2399,7 @@ public static class OwnershipChecker
                 MarkPlaceRead(argument.OperandOrPlaceId, in mir, ref activationLive);
         }
 
+        int siblingConflictTok = -1;
         for (int a = 0; a < inst.C; a++)
         {
             MirCallArg ca = mir.CallArgs[inst.B + a];
@@ -2388,11 +2445,33 @@ public static class OwnershipChecker
                 MirOperand cop = mir.Operands[ca.OperandOrPlaceId];
                 bool isSpanReborrow = types.Items[cop.TypeId].Kind == TypeKinds.Span;
                 argIsExclusive = types.IsExclusiveView(cop.TypeId);
+                // The temps of later arguments are not borrows that outlive the call. A conflict with one is the overlap
+                // CheckPairwiseCallOverlap reports as VIB002, and is VIB003 only if that says nothing.
+                var siblingLive = new Vec<byte>();
+                for (int j = a + 1; emitDiags && j < inst.C; j++)
+                {
+                    MirCallArg later = mir.CallArgs[inst.B + j];
+                    int temp = CallArgTemp(in later, IsClassOwnerFunc(inst.A, in mir), in fn, in mir);
+                    if (temp < 0 || (isSpanReborrow && liveAfter[temp] == 0)) continue;
+                    if (siblingLive.Count == 0) siblingLive.Resize(fn.LocalCount, 0);
+                    siblingLive[temp] = 1;
+                }
                 if (isSpanReborrow && cop.Kind == MirOpKinds.CopyOrMove)
                 {
                     // Reborrowing Span<T> as a Span<T> call argument freezes parent Span<T> and conflicts with active sub-slices!
                     CheckMutableSpanTake(cop.PlaceOrLitIdx, cop.TypeId, argTok, emitDiags, in fn, in types, in mir, ref diags);
-                    CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags);
+                    if (siblingLive.Count == 0)
+                    {
+                        CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags);
+                    }
+                    else
+                    {
+                        var outerLive = new Vec<byte>(fn.LocalCount);
+                        for (int l = 0; l < fn.LocalCount; l++) outerLive.Push(siblingLive[l] != 0 ? (byte)0 : liveAfter[l]);
+                        CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in outerLive, ref diags);
+                        if (ConflictsWithSiblingArgs(cop.PlaceOrLitIdx, true, destCarrier, argTok, in fn, in mir, in curLoans, in siblingLive))
+                            siblingConflictTok = ca.TokIdx;
+                    }
                     ComputeLoansForPlaceBorrow(cop.PlaceOrLitIdx, isMut: true, in curLoans, in mir, ref thisArgLoans);
                 }
                 else
@@ -2409,6 +2488,16 @@ public static class OwnershipChecker
                     }
                     CheckAndRecordCallActivationMove(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags,
                         in fn, in ast, in ta, in names, in types, in mir, in curLoans, in activationLive.Bits, ref rejectedMoves, ref diags);
+                    // Only a shared read defers to the pairwise check; a move under a sibling's borrow stays VIB003.
+                    if (siblingLive.Count > 0 && cop.Kind == MirOpKinds.CopyOrMove && types.IsCopy(cop.TypeId, in ast))
+                    {
+                        for (int l = 0; l < fn.LocalCount; l++)
+                        {
+                            if (siblingLive[l] != 0) remLive.Set(l, false);
+                        }
+                        if (ConflictsWithSiblingArgs(cop.PlaceOrLitIdx, false, destCarrier, ta.Tokens[cop.TokIdx], in fn, in mir, in curLoans, in siblingLive))
+                            siblingConflictTok = cop.TokIdx;
+                    }
                     CheckAndCollectOperandLoansEx(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in remLive.Bits, ref thisArgLoans, in names, ref rejectedMoves, ref diags);
                 }
             }
@@ -2541,7 +2630,10 @@ public static class OwnershipChecker
         _ = isTwoPhase;
         if (emitDiags)
         {
+            int beforeOverlap = diags.Items.Count;
             CheckPairwiseCallOverlap(in argPool, in argSummaries, in mir, in ta, ref diags);
+            if (siblingConflictTok >= 0 && diags.Items.Count == beforeOverlap)
+                diags.ReportTok(VibCodes.ConflictActiveBorrow, ta.Tokens[siblingConflictTok], "Borrow conflicts with an active borrow."u8);
         }
 
         if (inst.RefDestLocalId >= 0)
@@ -3088,7 +3180,7 @@ public static class OwnershipChecker
                 rejectedMoves.Set(opId, rejectedOwner + 1);
             }
             else if (rejectedMoves.Get(opId) <= 0 &&
-                CheckWriteOrMoveConflicts(plId, isMove: true, excludedCarrier, tok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: false))
+                CheckWriteOrMoveConflicts(plId, isMove: true, excludedCarrier, tok, emitDiags, in fn, in types, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: false))
             {
                 rejectedMoves.Set(opId, -(pl.LocalId + 1));
             }
@@ -3101,7 +3193,16 @@ public static class OwnershipChecker
 
         if (pl.ProjCount == 0)
         {
-            CopyLoansOfCarrier(pl.LocalId, in curLoans, ref outLoans);
+            MirLocal operandLocal = mir.Locals[fn.LocalStart + pl.LocalId];
+            bool movesParameter = isMove && (operandLocal.Flags & MirLocalFlags.IsParam) != 0 && operandLocal.Mode == PassMode.ByValue;
+            for (int i = 0; i < curLoans.Count; i++)
+            {
+                CarrierLoan held = curLoans[i];
+                if (held.CarrierId != pl.LocalId || held.LoanVal.Kind == LoanKinds.RefAccessPath) continue;
+                // A value moved out of a view parameter no longer borrows the parameter's place, only its origin.
+                if (movesParameter && held.LoanVal.Kind == LoanKinds.Place && held.LoanVal.RootLocalId == pl.LocalId) continue;
+                AddLoanUnique(held.LoanVal, ref outLoans);
+            }
         }
         else if (types.IsView(op.TypeId))
         {
@@ -3158,12 +3259,15 @@ public static class OwnershipChecker
         bool throughShared = IsMutatingThroughShared(destPlaceId, isMethodOrRef: false, in fn, in types, in mir);
         if (emitDiags && throughShared)
         {
-            diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot mutate through a shared borrow."u8);
+            if (dpl.ProjCount == 0 && (mir.Locals[fn.LocalStart + dpl.LocalId].Flags & MirLocalFlags.IsBorrowedBind) != 0)
+                diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot reassign a pattern binding that borrows from its scrutinee."u8);
+            else
+                diags.ReportTok(VibCodes.MutateSharedBorrow, tok, "Cannot mutate through a shared borrow."u8);
         }
 
         int excluded = dpl.ProjCount == 0 ? dpl.LocalId : -1;
         bool rejectedSharedAddress = throughShared || HasRejectedSharedMutationAddress(destPlaceId, in fn, in mir, in curLoans);
-        _ = CheckWriteOrMoveConflicts(destPlaceId, isMove: false, excluded, tok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: rejectedSharedAddress);
+        _ = CheckWriteOrMoveConflicts(destPlaceId, isMove: false, excluded, tok, emitDiags, in fn, in types, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: rejectedSharedAddress);
         if (dpl.ProjCount > 0 && mir.Projs[dpl.ProjStart].Kind == MirProjKinds.Deref)
         {
             ActivateCarrierLoans(dpl.LocalId, ref curLoans);
@@ -3275,13 +3379,15 @@ public static class OwnershipChecker
         }
     }
 
+    // The parameter that an origin names is an ancestor, also after its value was moved out of it: a cursor stepped back
+    // into the parameter was borrowed through the value's new holder.
     private static bool IsAncestorCarrier(int childCarrierId, int candidateAncId, in Vec<CarrierLoan> curLoans)
     {
         if (childCarrierId == candidateAncId) return true;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
-            if (cl.CarrierId != childCarrierId || cl.LoanVal.RootLocalId != candidateAncId) continue;
+            if (cl.CarrierId != childCarrierId || NamedLocal(cl.LoanVal.RootLocalId) != candidateAncId) continue;
             // StackSpan names an allocation, and the diagnostic markers do not record ancestry.
             int kind = cl.LoanVal.Kind;
             if (kind == LoanKinds.Place || kind == LoanKinds.StepCursor ||
@@ -3304,7 +3410,7 @@ public static class OwnershipChecker
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
-            if (cl.CarrierId != childCarrierId || cl.LoanVal.RootLocalId != candidateAncId) continue;
+            if (cl.CarrierId != childCarrierId || NamedLocal(cl.LoanVal.RootLocalId) != candidateAncId) continue;
             if (cl.LoanVal.Kind == LoanKinds.SnapshotOrigin || cl.LoanVal.Kind == LoanKinds.StepCursor ||
                 (cl.LoanVal.Kind == LoanKinds.Place && cl.LoanVal.IsMut != 0))
             {
@@ -3470,7 +3576,7 @@ public static class OwnershipChecker
                 if (moving.Kind == LoanKinds.Place &&
                     LoansOverlap(in moving, in loan, in mir))
                 {
-                    overlappingOwner = moving.RootLocalId;
+                    overlappingOwner = NamedLocal(moving.RootLocalId);
                     break;
                 }
             }
@@ -3637,6 +3743,7 @@ public static class OwnershipChecker
         Token tok,
         bool emitDiags,
         in MirFunc fn,
+        in TypeTable types,
         in MirModuleArena mir,
         in Vec<CarrierLoan> curLoans,
         in Vec<byte> liveAfter,
@@ -3648,10 +3755,11 @@ public static class OwnershipChecker
         bool writesWholeLocal = tpl.ProjCount == 0;
 
         MirLocal rootLoc = mir.Locals[fn.LocalStart + tpl.LocalId];
+        // Also one that holds no loan now, because its value was moved out or it views static data.
         bool isRebindingViewParam = !isMove && writesWholeLocal &&
             (rootLoc.Flags & MirLocalFlags.IsParam) != 0 &&
             rootLoc.Mode == PassMode.ByValue &&
-            HasAnyCarrierLoan(tpl.LocalId, in curLoans);
+            types.IsView(rootLoc.TypeId);
 
         var derefTargetLoans = new Vec<Loan>(4);
         bool throughCarrier = !isMove && tpl.ProjCount > 0 && (mir.Projs[tpl.ProjStart].Kind == MirProjKinds.Deref || HasAnyCarrierLoan(tpl.LocalId, in curLoans));
@@ -3817,6 +3925,29 @@ public static class OwnershipChecker
         }
     }
 
+    // A match that binds an owned payload overwrites the local and drops what it held. Every edge out of the
+    // binding's scope ends it first, so a live borrow of it here is a write to borrowed storage (VIB003), never a
+    // loan to drop silently. A binding that itself borrows owns nothing.
+    private static void CheckPatternRebind(
+        int bindLocal,
+        Token tok,
+        bool emitDiags,
+        in Vec<byte> isBorrowCarrier,
+        in Vec<CarrierLoan> curLoans,
+        in Vec<byte> liveAfter,
+        ref DiagnosticBag diags)
+    {
+        if (!emitDiags || bindLocal < 0 || isBorrowCarrier[bindLocal] != 0) return;
+        for (int i = 0; i < curLoans.Count; i++)
+        {
+            CarrierLoan cl = curLoans[i];
+            if (cl.CarrierId == bindLocal || liveAfter[cl.CarrierId] == 0) continue;
+            if (cl.LoanVal.Kind != LoanKinds.Place || cl.LoanVal.RootLocalId != bindLocal) continue;
+            diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot rebind a pattern variable while it is borrowed."u8);
+            return;
+        }
+    }
+
     private static void CheckScopeExitConflicts(
         int exitingLocalId,
         bool returningBorrow,
@@ -3878,7 +4009,7 @@ public static class OwnershipChecker
         for (int i = 0; i < rhsLoans.Count; i++)
         {
             Loan ln = rhsLoans[i];
-            if (ln.Kind != LoanKinds.Place) continue;
+            if (ln.Kind != LoanKinds.Place || IsOriginRoot(ln.RootLocalId)) continue;
             MirLocal rootLoc = mir.Locals[fn.LocalStart + ln.RootLocalId];
             if ((rootLoc.Flags & MirLocalFlags.IsTemp) != 0 &&
                 (rootLoc.Flags & MirLocalFlags.IsParam) == 0 &&
@@ -3924,9 +4055,13 @@ public static class OwnershipChecker
             }
             if (ln.Kind != LoanKinds.Place) continue;
 
-            MirLocal root = mir.Locals[fn.LocalStart + ln.RootLocalId];
-            if ((root.Flags & MirLocalFlags.IsParam) == 0 &&
-                isBorrowCarrier[ln.RootLocalId] != 0 &&
+            // A loan on a borrow carrier is a relay: a value derived through the carrier also holds what the carrier held then.
+            // For a by-value view parameter that is its own origin, or that of the value it was given since.
+            int rootId = NamedLocal(ln.RootLocalId);
+            MirLocal root = mir.Locals[fn.LocalStart + rootId];
+            if (!IsOriginRoot(ln.RootLocalId) &&
+                ((root.Flags & MirLocalFlags.IsParam) == 0 || root.Mode == PassMode.ByValue) &&
+                isBorrowCarrier[rootId] != 0 &&
                 !(returnsByRef && fi.ReturnTypeId == root.TypeId && (root.Flags & MirLocalFlags.IsRefLocal) == 0))
             {
                 continue;
@@ -3958,7 +4093,8 @@ public static class OwnershipChecker
                 diags.ReportTok(VibCodes.Unsupported, tok, "Cannot ref-assign stack-backed storage to an unscoped 'ref' or 'in' parameter."u8);
                 return;
             }
-            if (ln.Kind != LoanKinds.Place) continue;
+            // This is C#'s declaration rule on the named source; what the reference may outlive is checked at each return.
+            if (ln.Kind != LoanKinds.Place || IsOriginRoot(ln.RootLocalId)) continue;
 
             MirLocal root = mir.Locals[fn.LocalStart + ln.RootLocalId];
             if (types.Items[root.TypeId].Kind == TypeKinds.Class) continue;

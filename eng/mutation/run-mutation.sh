@@ -8,8 +8,8 @@
 #                                                              (default: safety-relevant defect keys; marks P0 on a memory error)
 #   run-mutation.sh check FILE                                 SDK errors, cut forms and frontend verdicts for one program
 #   run-mutation.sh self-test                                  the tool's own assertions
-# Resource gate: on a shared developer machine every build and run goes through `heavy` (one slot for the whole
-# script) and exit 75 from heavy is passed on, never bypassed. A CI runner (CI=true) has no heavy and runs directly.
+# Resource gate: where `heavy` is on the PATH, every build and run goes through it (one slot for the whole script)
+# and exit 75 from heavy is passed on, never bypassed. Elsewhere, and on a CI runner (CI=true), they run directly.
 # campaign, ci and check ask self only to `check`; asan mode builds and runs selected self accepts (needs clang-18).
 # --self PATH picks the self compiler: vib-self.dll (default, run under dotnet) or a native executable such as
 # bootstrap's vib-stage2 (run directly).
@@ -19,8 +19,7 @@
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd -- "$script_dir/../.." && pwd)
-if [ -z "${HEAVY_HELD:-}" ] && [ "${CI:-}" != "true" ]; then
-  command -v heavy >/dev/null || { echo 'heavy is required outside CI; refusing an ungated build or campaign.' >&2; exit 75; }
+if [ -z "${HEAVY_HELD:-}" ] && [ "${CI:-}" != "true" ] && command -v heavy >/dev/null; then
   exec heavy "$script_dir/run-mutation.sh" "$@"
 fi
 # Stage0 copies every platform reference (about 64 MB) into malloc'd memory per program. A fixed mmap threshold gives each

@@ -7,6 +7,22 @@ using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
 using Vibranium.Frontend.Roslyn;
 
+if (args.Length > 0 && args[0] is "--help" or "-h" or "help")
+{
+    PrintUsage();
+    return 0;
+}
+if (args.Length > 0 && args[0] is "--version" or "version")
+{
+    Console.WriteLine("vib 0.2.0");
+    return 0;
+}
+if (args.Length > 0 && args[0] is not ("check" or "emit-ll" or "emit-llvm" or "build" or "run"))
+{
+    Console.Error.WriteLine($"vib: unknown command '{args[0]}'");
+    PrintUsage();
+    return 2;
+}
 if (args.Length < 2)
 {
     PrintUsage();
@@ -48,6 +64,9 @@ for (int i = 1; i < args.Length; i++)
         case "--sysroot" when i + 1 < args.Length:
             sysrootPath = args[++i];
             break;
+        case "-o" or "--emit-ll" or "--cc" or "--sysroot":
+            Console.Error.WriteLine($"vib: missing argument after '{args[i]}'");
+            return 2;
         case "-O0":
             optLevel = 0;
             break;
@@ -85,13 +104,64 @@ if (inputPaths.Count == 0)
     PrintUsage();
     return 2;
 }
+if (emitLlPath is not null && command != "build")
+{
+    Console.Error.WriteLine("vib: --emit-ll only applies to 'build' (for the IR alone, use 'emit-ll -o out.ll')");
+    return 2;
+}
 
 try
 {
+    if (emitLlPath is not null && outputPath is not null && NameTheSameFile(outputPath, emitLlPath))
+    {
+        Console.Error.WriteLine($"vib: --emit-ll names the same file as the output binary: '{emitLlPath}'");
+        return 2;
+    }
+
+    var inputFiles = new List<string>(inputPaths);
     var compilation = VibraniumCompilerDriver.CreateCompilationFromPaths(
         inputPaths,
         includeStd: includeStd,
-        sysroot: sysrootPath);
+        sysroot: sysrootPath,
+        inputFiles: inputFiles);
+
+    // An output that is one of the inputs would destroy it, so it is refused before any work.
+    if (command != "check")
+    {
+        foreach (var tree in compilation.SyntaxTrees)
+        {
+            inputFiles.Add(tree.FilePath);
+        }
+        foreach (string directory in inputPaths)
+        {
+            if (Directory.Exists(directory))
+            {
+                inputFiles.AddRange(Directory.EnumerateFiles(directory, "*.csproj", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                }));
+            }
+        }
+        foreach (string? output in new[] { outputPath, emitLlPath })
+        {
+            if (output is null)
+            {
+                continue;
+            }
+            int compared = CompareWithInputs(output, inputFiles);
+            if (compared == 3)
+            {
+                Console.Error.WriteLine($"vib: output path '{output}' is one of the program's inputs");
+                return 2;
+            }
+            if (compared != 0)
+            {
+                Console.Error.WriteLine($"vib error: could not compare output path '{output}' with the program's inputs");
+                return 1;
+            }
+        }
+    }
 
     if (command == "check")
     {
@@ -265,7 +335,36 @@ static bool IsReplaceable(string path) =>
     (!File.Exists(path) && !Directory.Exists(path)) ||
     Process.Run("/usr/bin/test", new[] { "-f", Path.GetFullPath(path) }).ExitCode == 0;
 
+// The same file where both exist, else the same name in the same directory.
+static bool NameTheSameFile(string first, string second) =>
+    Process.Run("/bin/sh", new[]
+    {
+        "-c",
+        "[ \"$1\" = \"$2\" ] && exit 3; [ \"$1\" -ef \"$2\" ] && exit 3; case $1 in */*) a=${1%/*}/ ;; *) a=./ ;; esac; case $2 in */*) b=${2%/*}/ ;; *) b=./ ;; esac; [ \"${1##*/}\" = \"${2##*/}\" ] && [ \"$a\" -ef \"$b\" ] && exit 3; exit 0",
+        "sh",
+        Path.GetFullPath(first),
+        Path.GetFullPath(second),
+    }).ExitCode == 3;
+
+// `-ef` compares the files themselves, links followed, so any spelling of an input is caught. A directory input
+// also stands for the project file and manifest in it. Exit 3 is a match, 0 none, anything else a failure.
+static int CompareWithInputs(string output, List<string> inputFiles)
+{
+    var arguments = new List<string>
+    {
+        "-c",
+        "out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; if [ -d \"$f\" ]; then for p in \"$f\"/*.csproj \"$f\"/vib.manifest; do [ \"$out\" -ef \"$p\" ] && exit 3; done; fi; done; exit 0",
+        "sh",
+        Path.GetFullPath(output),
+    };
+    foreach (string file in inputFiles)
+    {
+        arguments.Add(Path.GetFullPath(file));
+    }
+    return Process.Run("/bin/sh", arguments.ToArray()).ExitCode;
+}
+
 static void PrintUsage()
 {
-    Console.Error.WriteLine("Usage: vib <check|emit-ll|build|run> <path...> [-o output] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]");
+    Console.Error.WriteLine("Usage: vib <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]");
 }

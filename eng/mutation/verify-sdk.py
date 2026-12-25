@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-check minimized CS error sets with real, resource-gated SDK app builds."""
+"""Cross-check minimized CS error sets with real SDK app builds."""
 import argparse
 import json
 import os
@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import xml.sax.saxutils
 
@@ -16,11 +15,8 @@ parser.add_argument("--root", required=True, type=Path)
 parser.add_argument("--results", required=True, type=Path)
 parser.add_argument("--ids", nargs="*")
 args = parser.parse_args()
-is_ci = os.environ.get("CI") == "true"
-if not is_ci and not shutil.which("heavy"):
-    print("heavy is required outside CI; refusing an ungated build", file=sys.stderr)
-    raise SystemExit(75)
-build_command = ["dotnet", "build"] if is_ci else ["heavy", "dotnet", "build"]
+use_heavy = os.environ.get("CI") != "true" and shutil.which("heavy")
+build_command = ["heavy", "dotnet", "build"] if use_heavy else ["dotnet", "build"]
 root = args.root.resolve()
 results = args.results.resolve()
 selected = sorted((results / "repros").glob("*.json"))

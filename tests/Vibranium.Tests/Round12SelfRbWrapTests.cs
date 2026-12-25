@@ -20,8 +20,6 @@ public sealed class Round12SelfRbWrapTests
     // - a91-t04: Stage-0 reports {VIB003}. Self reports VIB003 and also VIB005: the arm `var z` binds the whole OptionRef scrutinee,
     //   and vib-self rebuilds an owning Option from the borrowed payload binding (EmitWholeUnionArmTest), which moves a non-Copy
     //   payload out of a borrowed place. Fixing that changes the whole-union arm lowering, not one line, so it stays known.
-    // - a91-k34 (control): Stage-0 accepts all three by-value rebinding statements. Self has a false reject, VIB003, that
-    //   predates this change (no switch guard is involved, so N91 does not touch it).
     // - a116-q3-01 (control): Stage-0 reports {VIB002,VIB003}; self defers sibling preparation overlaps to the pairwise
     //   call check and rejects with {VIB002}. Changing that deferral for all `out` pairs would also change straight-line calls.
     // - a116-x03 (control): Stage-0 reports {VIB000,VIB003,VIB006}. Self reports only VIB000, a subset cut on the row.
@@ -35,7 +33,6 @@ public sealed class Round12SelfRbWrapTests
     private static readonly (string Shape, string Ids)[] Overrides =
     [
         ("a91-t04-optref-var-arm", "VIB003,VIB005"),
-        ("a91-k34-L7-operand-then-rebind", "VIB003"),
         ("a116-q3-01-outvar-out-tail-cond", "VIB002"),
         ("a116-x03-linear-cond-assign", "VIB000"),
         (RoSliceReinit, ""),
@@ -222,7 +219,8 @@ public sealed class Round12SelfRbWrapTests
     [Theory]
     [MemberData(nameof(SelfControlRows))]
     public void SelfControlRow_HasExpectedIds(string shape, string source, string ids) =>
-        SelfRefCycleParity.AssertSelfIds(shape, source, ids);
+        SelfRefCycleParity.AssertSelfIds(shape, source, ids,
+            expectedStdout: shape == "a91-k34-L7-operand-then-rebind" ? "10201\n" : null);
 
     // Self-only rows (the Stage-0 pins are deferred to a Stage-0 test PR): valid programs that must stay accepted.
     // N116 stops recording an out reservation as a two-phase one, so none of these may become a false reject:

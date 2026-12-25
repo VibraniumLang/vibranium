@@ -2134,8 +2134,23 @@ internal sealed partial class CfgMirLowerer
             return;
         }
 
-        EmitDiag(VibraniumDiagnosticIds.Unsupported, $"Collection expression for '{targetMirType}' is not supported in Vibranium.", span);
+        EmitDiag(VibraniumDiagnosticIds.Unsupported, "Collection expressions are only supported for Vec<T>, Span<T>, and ReadOnlySpan<T> in Vibranium.", span);
     }
+
+    private static string ExternalCallWayOut(IMethodSymbol method) => (method.ContainingType.Name, method.Name) switch
+    {
+        ("Int32" or "Int64" or "Boolean", "ToString") => " Append the value to a StringBuf instead.",
+        ("Math", "Max") => " Write 'a > b ? a : b' instead.",
+        ("Math", "Min") => " Write 'a < b ? a : b' instead.",
+        _ => "",
+    };
+
+    private static string PrintWayOut(ITypeSymbol argument) => argument.SpecialType switch
+    {
+        SpecialType.System_Double or SpecialType.System_Single => " Print an integer made from it, such as '(long)value'.",
+        SpecialType.System_Char => " Print its code with '(int)c', or use a string.",
+        _ => "",
+    };
 
     private MirRvalue LowerCollectionExpressionRvalue(
         ICollectionExpressionOperation colExpr,
@@ -2805,7 +2820,7 @@ internal sealed partial class CfgMirLowerer
 
         if (owner is not null && !IsInCompilationOrVibraniumStd(owner.ContainingAssembly))
         {
-            EmitDiag(VibraniumDiagnosticIds.Unsupported, $"External call '{owner.Name}.{method.Name}' is not supported in Vibranium.", span);
+            EmitDiag(VibraniumDiagnosticIds.Unsupported, $"External call '{owner.Name}.{method.Name}' is not supported in Vibranium.{ExternalCallWayOut(method)}", span);
             return null;
         }
 
@@ -3041,7 +3056,7 @@ internal sealed partial class CfgMirLowerer
 
                 EmitDiag(
                     VibraniumDiagnosticIds.Unsupported,
-                    $"Overload '{owner.Name}.{method.Name}({argTypeSym.ToDisplayString()})' is not supported in Vibranium.",
+                    $"Overload '{owner.Name}.{method.Name}({argTypeSym.ToDisplayString()})' is not supported in Vibranium.{PrintWayOut(argTypeSym)}",
                     span);
                 return;
         }

@@ -4,20 +4,23 @@
 > The compiler builds, passes its test suite and compiles itself, but known bugs remain, including rare
 > programs that are accepted although they are unsafe or that give a wrong result. Do not rely on the
 > safety guarantees described below until v0.2 is published. Linux x86_64 only.
+> See [Known issues](docs/KNOWN-ISSUES.md).
 
 **Write pure C# 15. Debug on `.NET 11`. Ship zero-GC, Rust-safe `LLVM 18` native binaries.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Language: C# 15 / .NET 11](https://img.shields.io/badge/C%23%2015-.NET%2011.0-512BD4.svg)](docs/SPEC.md)
 [![Backend: LLVM 18 -O3](https://img.shields.io/badge/backend-LLVM%2018%20--O3-262D3A.svg)](#one-source-file-two-execution-worlds)
-[![Self-Hosted: 48.6k LOC](https://img.shields.io/badge/self--hosted-48.6k%20LOC-success.svg)](#100-self-hosted-in-pure-vibranium-486k-loc)
+[![Self-Hosted](https://img.shields.io/badge/self--hosted-pure%20Vibranium-success.svg)](#100-self-hosted-in-pure-vibranium)
 [![Formal Proofs: Lean 4 (0 sorry)](https://img.shields.io/badge/Lean%204-0%20sorry-blueviolet.svg)](#mechanized-lean-4-soundness--equivalence-proofs)
 
 | **`2.21 ms`** | **`18.6 KB`** | **`1.4 MB`** | **`0`** |
 | :---: | :---: | :---: | :---: |
 | `samples/demo` check (`vib-stage2`) | stripped `-O3` ELF (`samples/benchmark`) | peak RSS (`samples/benchmark`) | native GC/CLR · `null` · `sorry` |
 
-*Native compute on par with Rust (`154.3 ms` vs. `152.7 ms` median) · `0.81 ms` `samples/demo` startup + run (vs. `34.44 ms` on `.NET 11`) · `48.6k`-LOC self-hosted compiler · `19/19` Lean 4 Core-MIR proof jobs, `0 sorry`.*
+*Native compute on par with Rust (`154.3 ms` vs. `152.7 ms` median) · `0.81 ms` `samples/demo` startup + run (vs. `34.44 ms` on `.NET 11`) · self-hosted compiler · Lean 4 Core-MIR proofs, `0 sorry`.*
+
+*All times, sizes and memory figures on this page are [historical measurements](#measured-4-way-benchmarks) of development snapshots, not of this revision.*
 
 **Vibranium** is a strict, null-free, ownership- and borrow-checked systems language embedded directly inside **100% valid base C# 15 (`.NET 11`)**. Edit, refactor, step-debug, and run `dotnet test` in Rider, Visual Studio, or VS Code with live red-squiggle borrow diagnostics — then compile the **exact same `.cs` source**, unmodified, into a standalone zero-GC native binary (`18.6–22.8 KB` stripped ELF across the repository samples) with Rust-class compute speed and Lean 4 memory-safety and CLR↔LLVM equivalence proofs mechanized for the Core MIR model.
 
@@ -105,7 +108,7 @@ Vibranium eliminates the trade-off between high-velocity managed tooling and sta
 LLMs frequently trip over Rust's lifetime sigils (`'a`), borrow-checker edge cases, and unfamiliar crate APIs — yet in standard C#, Python, or Go, hallucinated `null`s, aliased mutations, and leaked handles slip straight into production. Vibranium bridges both worlds:
 
 - **Zero-Ceremony `.NET` Muscle Memory:** Humans and coding agents already know `Vec<T>.Add`, `File.ReadAllText`, `WriteLine`, `StartsWith`, `Trim`, `int.TryParse`, `Span<T>`, `using var`, and `foreach`. Plain `"..."` string literals work everywhere with no `"..."u8` suffix needed and no `'a` lifetime annotations.
-- **Millisecond Deterministic Feedback Loops:** Self-hosted native `vib-stage2` runs full type, Polonius NLL borrow, move, and resource-linearity verification in **`2.21 ms`** on `samples/demo` and **`2.53 ms`** vs. `rustc --emit=metadata`'s **`37.08 ms`** on the same benchmark program (`samples/benchmark`, **`14.7×` faster**). Agents can generate → check → fix in milliseconds while human reviewers see the exact same squiggles in their IDE.
+- **Millisecond Deterministic Feedback Loops:** Self-hosted native `vib-stage2` runs full type, Polonius NLL borrow, move, and resource-linearity verification in **`2.21 ms`** on `samples/demo` and **`2.53 ms`** vs. `rustc --emit=metadata`'s **`37.08 ms`** on the same benchmark program (`samples/benchmark`), both measured on an earlier snapshot. Agents can generate → check → fix in milliseconds while human reviewers see the same diagnostics in their IDE.
 - **The Bugs That Actually Ship Become Compile Errors (`VIB000`–`VIB008`):** Null dereferences (`VIB008`), use-after-move (`VIB001`), overlapping mutable borrows (`VIB002`), buffer/cursor invalidation (`VIB003`), mutation through shared views (`VIB004`), escaping stack borrows (`VIB007`), and leaked file/socket handles (`VIB006`) are rejected at compile time.
 - **Fails Closed (`VIB000`):** Anything outside the verified deterministic subset (exceptions, inheritance, reflection, hidden boxing, closures, `unsafe`) is rejected immediately with `VIB000` — generated code cannot silently wander into unchecked territory.
 
@@ -138,7 +141,7 @@ Primitives and all-`Copy` structs copy implicitly; heap classes (`class Node`) a
 
 #### When Code Is Buggy, the Compiler Says No
 
-`Vibranium.Analyzer` (live in your IDE) and Stage-0 `vib check` print identical diagnostics; the self-hosted native `vib-stage2` (~2 ms) reports the same codes on the same lines:
+`Vibranium.Analyzer` (live in your IDE) and Stage-0 `vib check` report the same codes; Stage-0 prints:
 
 ```csharp
 Vec<int> scores = [90, 85];
@@ -163,6 +166,8 @@ Program.cs(3,1): error VIB003: Cannot borrow 'scores' immutably while borrowed b
 Program.cs(8,11): error VIB001: Use of moved value 'a'.
 Program.cs(12,8): error VIB006: Linear IDisposable resource 'log' must be bound with 'using var' or moved/disposed on all paths.
 ```
+
+The paths above are shortened: `vib` prints each file's full path, and `vib-stage2` prints a file as you typed it, or joined to the manifest's directory.
 
 ### 3. Exact-Once Linear `IDisposable` Handles (`VIB006`)
 Unlike garbage-collected C# (where omitting `using` leaks OS descriptors until finalization) or Rust (where `std::mem::forget` is safe), Vibranium treats every `class R : IDisposable` (`File`, `TcpListener`, `TcpStream`) — plus L1 fallible wrappers `Option<R>` and `Result<R, E>` — as **statically linear**:
@@ -196,7 +201,7 @@ return 0;
 
 ## Measured 4-Way Benchmarks
 
-The timings below are historical measurements from development snapshots on the stated machine and toolchains, not measurements of every subsequent compiler revision. In particular, the self-compile timings do not describe the current source-line count or bootstrap hash. Rerun the benchmark scripts to measure the current tree on your machine.
+The timings below are historical measurements from development snapshots on the stated machine and toolchains, not measurements of every subsequent compiler revision. In particular, the self-compile timings do not describe the current compiler source. Rerun the benchmark scripts to measure the current tree on your machine.
 
 Vibranium native binaries achieve **Rust-class compute speed and competitive network throughput** at **~16–18× smaller stripped binary sizes** than Rust and **~30–55× lower peak memory** than `.NET 11`. Measured on Linux `x86_64` (WSL2), `.NET 11.0.100`, `LLVM 18 -O3`, and `Rust 1.99 -O3` with byte-for-byte output verification.
 
@@ -229,9 +234,9 @@ Single-threaded HTTP/1.1 server built on `Vibranium.Std` (`TcpListener`, `TcpStr
 
 ---
 
-## 100% Self-Hosted in Pure Vibranium (`48.6k` LOC)
+## 100% Self-Hosted in Pure Vibranium
 
-Vibranium compiles itself with zero Roslyn and zero authored C. `src/vib-self/` (`48.6k` LOC — `48,579` lines of pure, zero-GC Vibranium built solely on `Vibranium` core types and `Vibranium.Std`) implements the lexer, recursive-descent parser for Vibranium's C# 15 subset, generic monomorphizer, CFG MIR lowerer, Polonius NLL borrow & L1 linear `IDisposable` solver (`VIB000`–`VIB008`), and textual LLVM 18 IR emitter.
+Vibranium compiles itself with zero Roslyn and zero authored C. `src/vib-self/` (pure, zero-GC Vibranium built solely on `Vibranium` core types and `Vibranium.Std`) implements the lexer, recursive-descent parser for Vibranium's C# 15 subset, generic monomorphizer, CFG MIR lowerer, Polonius NLL borrow & L1 linear `IDisposable` solver (`VIB000`–`VIB008`), and textual LLVM 18 IR emitter.
 
 Running `./eng/bootstrap/bootstrap.sh` verifies a **bit-for-bit Triple-Identity Fixed Point** plus out-of-tree path-independence reproducibility:
 - `managed.ll` — emitted by `.NET 11` `vib-self.dll`
@@ -239,9 +244,9 @@ Running `./eng/bootstrap/bootstrap.sh` verifies a **bit-for-bit Triple-Identity 
 - `stage2.ll` — emitted by self-compiled standalone native `vib-stage2`
 - `repro.ll` — emitted by `vib-stage2` from an out-of-tree copy in a distinct temporary path
 
-`managed.ll`, `stage1.ll`, and `stage2.ll` pass `opt-18 -passes=verify` and all four LLVM IR artifacts generated from that compiler source tree match bit-for-bit (`SHA256 = c6fe6cc933d144f219c72e87599c788c136e36d8d99e784b5d7e5bd205911ef7`), while `readelf` confirms that the standalone native compiler binaries `vib-stage1` and `vib-stage2`, the native demo, and dynamic floating-point remainder programs built by every compiler at `-O0` and `-O3` declare **exactly one dependency, system `libc.so.6`** (no `libm`, `coreclr`, `hostfxr`, `stdc++`, or `gcc_s`).
+`managed.ll`, `stage1.ll`, and `stage2.ll` pass `opt-18 -passes=verify` and all four LLVM IR artifacts generated from that compiler source tree match bit-for-bit, while `readelf` confirms that the standalone native compiler binaries `vib-stage1` and `vib-stage2`, the native demo, and dynamic floating-point remainder programs built by every compiler at `-O0` and `-O3` declare **exactly one dependency, system `libc.so.6`** (no `libm`, `coreclr`, `hostfxr`, `stdc++`, or `gcc_s`).
 
-### Headline Compile-Speed Comparison (median of 5 runs)
+### Headline Compile-Speed Comparison (historical, median of 5 runs)
 
 | Workload | Toolchain | Median Time |
 | :--- | :--- | ---: |
@@ -253,7 +258,7 @@ Running `./eng/bootstrap/bootstrap.sh` verifies a **bit-for-bit Triple-Identity 
 | `samples/benchmark` full `-O3` native binary build | `rustc 1.99 -O` | `258.43 ms` |
 
 <details>
-<summary><strong>Full 13-Row Bootstrap & Self-Compile Benchmark Table (<code>./eng/bootstrap/bootstrap.sh</code>)</strong></summary>
+<summary><strong>Full 13-Row Bootstrap & Self-Compile Benchmark Table, historical (<code>./eng/bootstrap/bootstrap.sh</code>)</strong></summary>
 
 <br>
 
@@ -279,7 +284,7 @@ Running `./eng/bootstrap/bootstrap.sh` verifies a **bit-for-bit Triple-Identity 
 
 ## Mechanized Lean 4 Soundness & Equivalence Proofs
 
-Why trust that running under `.NET 11` GC during development and deterministic `free` on `LLVM 18` in production will behave identically? Alongside **2,447 automated xUnit tests** (covering `.NET 11` ↔ `LLVM 18 -O3` + AddressSanitizer/LeakSanitizer differential execution, `Vibranium.Std`, `vib-self` self-hosting, and `Vibranium.Analyzer` diagnostic parity) and a differential conformance fuzzer that compares Roslyn, the Analyzer and both compilers on generated programs ([`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)), `formal/` (`VibraniumFormal`, Lean 4 `v4.35.0`, **`19/19` build jobs**, **zero `sorry`**, **zero custom axioms**) mechanizes the idealized **Core Vibranium MIR calculus**, its flow-sensitive NLL borrow & linearity checker, and its dual operational semantics:
+Why trust that running under `.NET 11` GC during development and deterministic `free` on `LLVM 18` in production will behave identically? Alongside automated xUnit tests (covering `.NET 11` ↔ `LLVM 18 -O3` + AddressSanitizer/LeakSanitizer differential execution, `Vibranium.Std`, `vib-self` self-hosting, and `Vibranium.Analyzer` diagnostic parity) and a differential conformance fuzzer that compares Roslyn, the Analyzer and both compilers on generated programs ([`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)), `formal/` (`VibraniumFormal`, Lean 4 `v4.35.0`, **zero `sorry`**, **zero custom axioms**) mechanizes the idealized **Core Vibranium MIR calculus**, its flow-sensitive NLL borrow & linearity checker, and its dual operational semantics:
 
 | Machine-Checked Theorem (`formal/`) | What It Mathematically Proves Over Core MIR |
 | :--- | :--- |
@@ -297,7 +302,9 @@ The [invalid-program mutation oracle](docs/MUTATION.md) separately tests how `vi
 
 ### Prerequisites (Linux `x86_64` / WSL2)
 - **`.NET 11.0.100` SDK** (pinned in `global.json`)
-- **LLVM 18 / Clang 18** (`clang-18`, `opt-18`, and `libclang-rt-18-dev` for ASan/LSan verification)
+- **LLVM 18 / Clang 18**: the packages `clang-18`, `llvm-18` (for `opt-18`) and `libclang-rt-18-dev` (for ASan/LSan)
+- **glibc 2.33 or newer**, for native programs that use `Vibranium.Std`
+- **`binutils`** (`readelf`, `nm`) for the bootstrap, and **`python3`** for the tests and the bootstrap's benchmark
 - **Lean 4 (`v4.35.0`)** via `elan` *(optional — only needed to re-verify `formal/`)*
 
 ### Build, Check & Run Across Both Worlds
@@ -306,7 +313,7 @@ The [invalid-program mutation oracle](docs/MUTATION.md) separately tests how `vi
 # 1. Build the compiler, IDE analyzer, standard library, CLI, samples, and tests (0 warnings, 0 errors)
 dotnet build --disable-build-servers Vibranium.slnx
 
-# 2. Run all 2,447 automated tests (.NET 11 <-> LLVM 18 + ASan/LSan, Std, vib-self & Analyzer parity)
+# 2. Run all automated tests (.NET 11 <-> LLVM 18 + ASan/LSan, Std, vib-self & Analyzer parity)
 dotnet test --disable-build-servers Vibranium.slnx --no-build
 
 # 3. Type-check & borrow-check a Vibranium program via the Stage-0 CLI
@@ -320,14 +327,98 @@ dotnet run --project samples/demo/Demo.csproj --no-build   # same source on .NET
 # 5. Inspect verified textual LLVM 18 IR directly
 dotnet run --project src/vib/vib.csproj --no-build -- emit-ll samples/demo/Program.cs -o ./demo.ll
 
-# 6. Build vib-stage1 & vib-stage2 and verify the 48.6k-LOC Triple-Identity fixed point
-./eng/bootstrap/bootstrap.sh
+# 6. Build vib-stage1 & vib-stage2, verify the Triple-Identity fixed point and keep the binaries
+OUT_DIR=./artifacts/bootstrap ./eng/bootstrap/bootstrap.sh --skip-benchmark
+./artifacts/bootstrap/vib-stage2 build samples/demo/Program.cs --sysroot src -o ./demo-stage2
+./demo-stage2
 
-# 7. (Optional) Re-check all mechanized Lean 4 proofs from scratch (~8s, 19 jobs, 0 sorry)
+# 7. (Optional) Re-check all mechanized Lean 4 proofs from scratch (0 sorry)
 cd formal && lake build && lake exe vibranium-formal-verify
 ```
 
-CLI synopsis: `vib <check|emit-ll|build|run> <path...> [-o output] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]`
+Without `OUT_DIR` the bootstrap deletes what it built. Without `--skip-benchmark` it also times the compilers, which takes several minutes more.
+
+### Calling `vib` and `vib-stage2`
+
+After steps 1 and 6, run this in the repository root to call both compilers from any directory:
+
+```bash
+export VIBRANIUM="$PWD"
+vib() { dotnet "$VIBRANIUM/src/vib/bin/Debug/net11.0/vib.dll" "$@"; }
+vib-stage2() { "$VIBRANIUM/artifacts/bootstrap/vib-stage2" "$@"; }
+```
+
+Outside the repository, `vib-stage2` needs `--sysroot "$VIBRANIUM/src"`.
+
+### Command Line
+
+```text
+vib        <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]
+vib-stage2 <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--no-std] [-- args...]
+```
+
+| | `vib` | `vib-stage2` |
+| :--- | :--- | :--- |
+| Default optimisation | `-O3` | `-O2` |
+| `build` without `-o` | a new file in the temporary directory; the path is printed | a file in the current directory, named as below |
+| `--shared-noalias` | yes | no |
+
+`vib-stage2` names the binary after the first input, without `.cs`, `.csproj` or `.manifest`. For `vib.manifest` or a directory it takes the directory's name. It adds `.out` if a directory already has that name. An existing file of that name is replaced, as `cc` replaces it. Neither compiler writes an output over one of the program's own input files.
+
+`--emit-ll` also writes the IR during `build`; no other command takes it.
+
+A program reads its command-line arguments with `Env.Args()`: top-level statements have no `args`, and `Main` takes no parameters.
+
+Exit codes: `0` success (`run` returns the program's own code); `1` the program is rejected or a step failed; `2` a usage error, including an output that is an input; `101` `vib-stage2` reached an [implementation limit](docs/SPEC.md#55-implementation-limits). When clang fails, `vib-stage2` returns clang's exit code and `vib` returns `1`.
+
+### Inputs: Files, Directories, Projects and Manifests
+
+| Input | `vib` compiles | `vib-stage2` compiles |
+| :--- | :--- | :--- |
+| `.cs` files | those files and `Vibranium.Std` | those files and `Vibranium.Std` |
+| A manifest (`vib.manifest` or `*.manifest`), or a directory with a `vib.manifest`, alone | what the manifest lists | what the manifest lists and `Vibranium.Std` |
+| A `.csproj` with a `vib.manifest` beside it, alone | what the manifest lists and `Vibranium.Std` | what the manifest lists and `Vibranium.Std` |
+| A directory or `.csproj` without a `vib.manifest` | every `*.cs` below the directory and `Vibranium.Std`, without `bin/` and `obj/` of that directory and of projects below it | nothing: it refuses, because it cannot list a directory |
+
+`Vibranium.Core` is always there, and `--no-std` leaves `Vibranium.Std` out. Neither compiler reads anything from the `.csproj` itself.
+
+A manifest is a text file with one directive per line. Empty lines and lines that start with `#` are ignored. Paths are relative to the manifest's directory.
+
+```text
+# vib.manifest, in a directory beside the repository's
+unit app
+use ../vibranium/src/Vibranium.Std
+source Program.cs
+source Shapes/Circle.cs
+```
+
+- `unit app`: the kind of unit. Your own units are `app`; `core` and `std` are reserved for the `--sysroot` manifests.
+- `source <file>`: one C# file of the program.
+- `use <directory or .manifest file>`: also take another unit's sources. A directory means its `vib.manifest`.
+
+For a manifest input, `vib` adds `Vibranium.Std` only through a `use` line like the one above. `vib-stage2` adds it by itself. Where the line is there, `vib-stage2` needs a `--sysroot` that spells the same path: here `--sysroot ../vibranium/src`, run in the manifest's directory.
+
+### Your Own Project
+
+A project outside the repository imports `Vibranium.App.props` and references the two libraries and the Analyzer. With the repository cloned next to your project's directory, `App/App.csproj` is:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <Import Project="../vibranium/Vibranium.App.props" />
+  <ItemGroup>
+    <ProjectReference Include="../vibranium/src/Vibranium.Core/Vibranium.Core.csproj" />
+    <ProjectReference Include="../vibranium/src/Vibranium.Std/Vibranium.Std.csproj" />
+    <ProjectReference Include="../vibranium/src/Vibranium.Analyzer/Vibranium.Analyzer.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>
+```
+
+Keep the `<Import>` below your own properties: `App.props` turns `ImplicitUsings` off, and a property set after the import wins and brings back `System.IO.File`, which clashes with `Vibranium.Std.File`. `dotnet run` runs the program on .NET; `vib build Program.cs -o app` compiles it natively.
 
 ---
 
@@ -349,18 +440,20 @@ CLI synopsis: `vib <check|emit-ll|build|run> <path...> [-o output] [-O0..-O3] [-
 
 ---
 
-## Current `v0.2` Scope & Roadmap (`v0.3` – `v0.6+`)
+## Current `v0.2` Scope & Roadmap
 
-**What ships in `v0.2` today:** Ownership, Polonius NLL borrow, and L1 linear `IDisposable` verification; dual `.NET 11` + `LLVM 18` **Linux `x86_64`** native compilation; live Roslyn IDE analyzer; zero-C `Vibranium.Std` (UTF-8, `StringBuf`, `IntMap`/`StrMap`, `File`/`Fs`, `Env`, `Process`, `TcpListener`/`TcpStream`); 1-line `IsErr(out var ok, out var err)` / `IsNone(out var val)` out-guards; and the `48.6k`-LOC self-hosted native compiler. `v0.2` intentionally excludes OOP inheritance, exceptions, closures, string interpolation (`$"..."`), multi-threading, and `async`/`await` (`VIB000`).
+**What ships in `v0.2` today:** Ownership, Polonius NLL borrow, and L1 linear `IDisposable` verification; dual `.NET 11` + `LLVM 18` **Linux `x86_64`** native compilation; live Roslyn IDE analyzer; zero-C `Vibranium.Std` (UTF-8, `StringBuf`, `IntMap`/`StrMap`, `File`/`Fs`, `Env`, `Process`, `TcpListener`/`TcpStream`); 1-line `IsErr(out var ok, out var err)` / `IsNone(out var val)` out-guards; and the self-hosted native compiler. `v0.2` intentionally excludes OOP inheritance, exceptions, closures, string interpolation (`$"..."`), multi-threading, and `async`/`await` (`VIB000`).
 
-See [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/SPEC.md` §7](docs/SPEC.md) for planned post-`v0.2` releases *(syntax and size targets below reflect planned `v0.3+` design goals)*:
+[`docs/SPEC.md`](docs/SPEC.md) defines the subset, [`docs/ROADMAP.md`](docs/ROADMAP.md) lists what v0.2 defers and why, and [`docs/ROADMAP-PROPOSAL.md`](docs/ROADMAP-PROPOSAL.md) is the plan to a stable 1.0:
 
 | Release | Planned Milestones |
 | :--- | :--- |
-| **`v0.3` — Ergonomics & Iterators** | `$"..."` zero-GC `[InterpolatedStringHandler]` · `out err` guard reuse · `ref StringBuf` chaining · user `ref struct` views (`Split`) · `Vib.Iter` value-struct pipelines · buffered `StdinReader` & DNS · IDE quick-fixes |
-| **`v0.4` — Cross-Platform & `wasm32`** | Porting the 17 `Vibranium.Std.Sys` leaves to Linux `aarch64` · macOS (`libSystem` Mach-O) · Windows (Win32 + `ucrtbase` `.exe`) · `wasm32` (target: `~10–25 KB` `.wasm`) |
-| **`v0.5` — Zero-GC `async` / `await`** | `.NET 11` Runtime Async ↔ LLVM 18 Switched-Resume Coroutines (`CoroElide` HALO frame elision) · `io_uring` / `kqueue` / `IOCP` / JS `Promise` reactors · linear cancellation safety |
-| **`v0.6+` — Full-Stack Ecosystem** | `Vib.Ui` (WASM `Signal<T>` UI, target: `~15 KB`, zero Virtual DOM) · `Vib.Web` (`in`/`ref` state → reader/writer locks) · `Vib.Sql` (compile-time `$"""SELECT ..."""`, zero-GC ORM & linear `VIB006` transactions) |
+| **`v0.3` — Toolchain** | `vib install` / `run` / `watch` / `build` · NuGet packages · one bounded build cache · compile-time budgets · `$"..."` and `out err` guard reuse if they fit |
+| **`v0.4` — Abstraction** | traits · collections of owned values · user unions · function values · string formatting |
+| **`v0.5` — Resources** | types that own resources · shared state · FFI packages · code generators · borrowing closures · Linux `aarch64` |
+| **`v0.6` — Browser target** | `wasm32` · host imports and exports |
+| **`v0.7`–`v0.9`** | threads, dynamic dispatch and contained panics · `async`/`await` · interop and numerics |
+| **`v1.0`, then `1.1`** | stabilisation · then macOS and Windows |
 
 ---
 
@@ -378,14 +471,14 @@ Vibranium.slnx (.NET 11.0.100 / C# 15 + LLVM 18 — 15 Projects, Zero Authored C
 │   ├── Vibranium.Analyzer/       # Live IDE/MSBuild Roslyn DiagnosticAnalyzer (VIB000–VIB008)
 │   ├── Vibranium.Backend.Llvm/   # Pure textual LLVM 18 emitter (O(1)-stack iterative drop glue + noalias SIMD)
 │   ├── vib/                      # Stage-0 Roslyn CLI driver (vib check | emit-ll | build | run)
-│   └── vib-self/                 # 48.6k-LOC self-hosted pure-Vibranium native compiler (vib-stage1 / vib-stage2)
+│   └── vib-self/                 # Self-hosted pure-Vibranium native compiler (vib-stage1 / vib-stage2)
 ├── eng/conformance/              # Differential conformance fuzzer (docs/CONFORMANCE.md)
 ├── eng/mutation/                 # Invalid-program mutation oracle (docs/MUTATION.md)
 ├── eng/bootstrap/bootstrap.sh    # Triple-Identity fixed-point verifier (managed.ll == stage1.ll == stage2.ll == repro.ll)
 ├── formal/                       # Mechanized Lean 4 (v4.35.0) soundness & CLR↔LLVM bisimulation proofs (0 sorry)
 ├── samples/                      # Showcase demo, negative safety cases (bad/), 4-way compute & HTTP/1.1 benchmarks
-├── tests/Vibranium.Tests/        # 2,447 automated tests (.NET 11 <-> LLVM 18 -O3 + ASan/LSan, Std, vib-self & Analyzer parity)
-└── docs/                         # Language specification (docs/SPEC.md), roadmap (docs/ROADMAP.md) & research notes
+├── tests/Vibranium.Tests/        # Automated tests (.NET 11 <-> LLVM 18 -O3 + ASan/LSan, Std, vib-self & Analyzer parity)
+└── docs/                         # Language specification (docs/SPEC.md), known issues, roadmap (docs/ROADMAP.md) & research notes
 ```
 
 ---
