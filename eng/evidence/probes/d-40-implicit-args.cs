@@ -1,1 +1,0 @@
-Console.WriteLine(args.Length);
