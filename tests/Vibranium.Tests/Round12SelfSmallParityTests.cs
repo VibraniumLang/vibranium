@@ -210,6 +210,7 @@ public sealed class Round12SelfSmallParityTests
     [InlineData("VIB003", "var s = Some(5);\nref readonly int r = ref G(in s).Value;\ns = Some(6);\nWriteLine(r);\nstatic ref readonly Some<int> G(in Some<int> w) => ref w;\n")]
     [InlineData("VIB003", "Option<Some<int>> o = Some(Some(3));\nref readonly int r = ref o.UnwrapMut().Value;\no = None;\nWriteLine(r);\n")]
     [InlineData("VIB007", "var h = new H();\nWriteLine(F(h));\nstatic ref readonly int F(H h) => ref h.W.Value;\nsealed class H { public Some<int> W = Some(1); }\n")]
+    [InlineData("VIB007", "WriteLine(F(new H()));\nstatic ref int F(H h) => ref h.N;\nsealed class H { public int N; }\n")]
     [InlineData("VIB007", "ref readonly int r = ref F().W.Value;\nWriteLine(r);\nstatic H F() => new H();\nsealed class H { public Some<int> W = Some(1); }\n")]
     public Task APayloadReferenceKeepsItsWrapperBorrowed(string id, string source) =>
         Round12RuleWitness.RejectAsync(source, id, exact: true);
