@@ -2241,7 +2241,7 @@ public static class Parser
             ParamDecl pd = ast.Params[ctor.ParamStart + p];
             // A member of the type hides the parameter in every member body.
             if (DeclBinder.FindOwnerMember(pd.NameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone ||
-                !IsPrimaryParamCapturedInInstanceMembers(in pd, in td, in ast, in names, ref shadowed))
+                !IsPrimaryParamCapturedInInstanceMembers(in pd, in td, declId, in ast, in names, ref shadowed))
             {
                 continue;
             }
@@ -2274,6 +2274,7 @@ public static class Parser
     private static bool IsPrimaryParamCapturedInInstanceMembers(
         in ParamDecl param,
         in TypeDecl owner,
+        int declId,
         in AstArena ast,
         in Interner names,
         ref Vec<int> shadowed)
@@ -2281,6 +2282,8 @@ public static class Parser
         AstNode paramType = ast.Nodes[param.TypeNode];
         bool namesItsType = paramType.Kind == AstKind.TypeNamed && paramType.A == param.NameId && paramType.C == 0 &&
             ast.TypeRefs[paramType.D].PrefixNsId < 0 && NamesOneType(param.NameId, in ast);
+        // The type that asks, for a parameter named like its own type; otherwise -1.
+        int colorColorCaller = namesItsType ? declId : -1;
         for (int f = 0; f < owner.FuncCount; f++)
         {
             FuncDecl fd = ast.Funcs[owner.FuncStart + f];
@@ -2297,7 +2300,7 @@ public static class Parser
             {
                 shadowed.Push(ast.Extra[fd.TypeParamStart + t]);
             }
-            if (AstSubtreeCapturesIdent(fd.BodyNode, param.NameId, namesItsType, in ast, in names, ref shadowed))
+            if (AstSubtreeCapturesIdent(fd.BodyNode, param.NameId, colorColorCaller, in ast, in names, ref shadowed))
             {
                 return true;
             }
@@ -2307,7 +2310,7 @@ public static class Parser
 
     // C#'s Color Color rule: in `Color.X`, where the parameter `Color` has the type `Color`, a static
     // member or nested type X reads the type and leaves the parameter alone.
-    private static bool IsStaticMemberOfTypeNamed(int typeNameId, int memberNameId, in AstArena ast, in Interner names)
+    private static bool IsStaticMemberOfTypeNamed(int typeNameId, int memberNameId, int callerDeclId, in AstArena ast, in Interner names)
     {
         bool found = false;
         for (int t = 0; t < ast.Types.Count; t++)
@@ -2318,7 +2321,7 @@ public static class Parser
             {
                 continue;
             }
-            if (DeclBinder.HasInstanceMember(memberNameId, t, in ast, in names)) return false;
+            if (DeclBinder.HasInstanceMember(memberNameId, t, callerDeclId, in ast, in names, false)) return false;
             found = true;
         }
         return found;
@@ -2372,7 +2375,7 @@ public static class Parser
         }
     }
 
-    private static bool AstSubtreeCapturesIdent(int nodeId, int targetNameId, bool namesItsType, in AstArena ast, in Interner names, ref Vec<int> shadowed)
+    private static bool AstSubtreeCapturesIdent(int nodeId, int targetNameId, int colorColorCaller, in AstArena ast, in Interner names, ref Vec<int> shadowed)
     {
         if (nodeId < 0) return false;
         AstNode n = ast.Nodes[nodeId];
@@ -2385,58 +2388,58 @@ public static class Parser
             case AstKind.ExprMember:
             {
                 AstNode receiver = ast.Nodes[n.A];
-                if (namesItsType && receiver.Kind == AstKind.ExprIdent && receiver.A == targetNameId &&
-                    IsStaticMemberOfTypeNamed(targetNameId, n.B, in ast, in names))
+                if (colorColorCaller >= 0 && receiver.Kind == AstKind.ExprIdent && receiver.A == targetNameId &&
+                    IsStaticMemberOfTypeNamed(targetNameId, n.B, colorColorCaller, in ast, in names))
                 {
                     return false;
                 }
-                return AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             }
 
             case AstKind.ExprIndex:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
-                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 }
                 return false;
             }
 
             case AstKind.ExprRange:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprBinary:
             case AstKind.ExprAssign:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprUnary:
             case AstKind.ExprCast:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprFromEnd:
             case AstKind.StmtExpr:
             case AstKind.StmtReturn:
             case AstKind.StmtUncheckedBlock:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprCond:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprCall:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
                     if (ca.C == -2)
                     {
-                        if (AstSubtreeCapturesIdent(ca.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                        if (AstSubtreeCapturesIdent(ca.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                     }
                     else if (ca.C != -3 && ca.D >= 0)
                     {
@@ -2451,7 +2454,7 @@ public static class Parser
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode ca = ast.Nodes[ast.Extra[n.B + i]];
-                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                    if (ca.C == -2 && AstSubtreeCapturesIdent(ca.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                     if (ca.C != -2 && ca.C != -3 && ca.D >= 0) shadowed.Push(ca.D);
                 }
                 return false;
@@ -2461,40 +2464,40 @@ public static class Parser
             {
                 for (int i = 0; i < n.B; i++)
                 {
-                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 }
                 return false;
             }
 
             case AstKind.ExprIsPattern:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
-                if (AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 CollectPatternBindings(n.B, in ast, ref shadowed);
                 return false;
             }
 
             case AstKind.PatConst:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             case AstKind.PatRel:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             case AstKind.PatNot:
-                return AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
             case AstKind.PatLogic:
-                return AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                       AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                return AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                       AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
 
             case AstKind.ExprSwitch:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode arm = ast.Nodes[ast.Extra[n.B + i]];
                     int mark = shadowed.Count;
-                    if (AstSubtreeCapturesIdent(arm.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                    if (AstSubtreeCapturesIdent(arm.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                     CollectPatternBindings(arm.A, in ast, ref shadowed);
-                    if (arm.C >= 0 && AstSubtreeCapturesIdent(arm.C, targetNameId, namesItsType, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
-                    if (AstSubtreeCapturesIdent(arm.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                    if (arm.C >= 0 && AstSubtreeCapturesIdent(arm.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                    if (AstSubtreeCapturesIdent(arm.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                     shadowed.Truncate(mark);
                 }
                 return false;
@@ -2502,7 +2505,7 @@ public static class Parser
 
             case AstKind.StmtVarDecl:
             {
-                if (n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 shadowed.Push(n.A);
                 return false;
             }
@@ -2511,7 +2514,7 @@ public static class Parser
             {
                 for (int i = 0; i < n.B; i++)
                 {
-                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 }
                 return false;
             }
@@ -2522,7 +2525,7 @@ public static class Parser
                 for (int i = 0; i < n.D; i++) shadowed.Push(ast.Funcs[ast.Extra[n.C + i]].NameId);
                 for (int i = 0; i < n.B; i++)
                 {
-                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, namesItsType, in ast, in names, ref shadowed))
+                    if (AstSubtreeCapturesIdent(ast.Extra[n.A + i], targetNameId, colorColorCaller, in ast, in names, ref shadowed))
                     {
                         shadowed.Truncate(mark);
                         return true;
@@ -2534,14 +2537,14 @@ public static class Parser
 
             case AstKind.StmtIf:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 // Condition declarations are scoped to the containing block, not the
                 // true arm. Each arm's own declarations must still stay in that arm.
                 int conditionEnd = shadowed.Count;
-                bool trueCaptures = AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                bool trueCaptures = AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
                 shadowed.Truncate(conditionEnd);
                 if (trueCaptures) return true;
-                bool falseCaptures = n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                bool falseCaptures = n.C >= 0 && AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
                 shadowed.Truncate(conditionEnd);
                 return falseCaptures;
             }
@@ -2550,8 +2553,8 @@ public static class Parser
             case AstKind.StmtDoWhile:
             {
                 int mark = shadowed.Count;
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed))
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed))
                 {
                     shadowed.Truncate(mark);
                     return true;
@@ -2563,10 +2566,10 @@ public static class Parser
             case AstKind.StmtFor:
             {
                 int mark = shadowed.Count;
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.B, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed) ||
-                    AstSubtreeCapturesIdent(n.D, targetNameId, namesItsType, in ast, in names, ref shadowed))
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed) ||
+                    AstSubtreeCapturesIdent(n.D, targetNameId, colorColorCaller, in ast, in names, ref shadowed))
                 {
                     shadowed.Truncate(mark);
                     return true;
@@ -2578,16 +2581,16 @@ public static class Parser
             case AstKind.StmtForeach:
             {
                 int mark = shadowed.Count;
-                if (AstSubtreeCapturesIdent(n.C, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.C, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 shadowed.Push(n.A);
-                bool hit = AstSubtreeCapturesIdent(n.D, targetNameId, namesItsType, in ast, in names, ref shadowed);
+                bool hit = AstSubtreeCapturesIdent(n.D, targetNameId, colorColorCaller, in ast, in names, ref shadowed);
                 shadowed.Truncate(mark);
                 return hit;
             }
 
             case AstKind.StmtSwitch:
             {
-                if (AstSubtreeCapturesIdent(n.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) return true;
+                if (AstSubtreeCapturesIdent(n.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) return true;
                 for (int i = 0; i < n.C; i++)
                 {
                     AstNode sec = ast.Nodes[ast.Extra[n.B + i]];
@@ -2600,15 +2603,15 @@ public static class Parser
                             AstNode lbl = ast.Nodes[lblId];
                             if (lbl.A >= 0)
                             {
-                                if (AstSubtreeCapturesIdent(lbl.A, targetNameId, namesItsType, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                                if (AstSubtreeCapturesIdent(lbl.A, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                                 CollectPatternBindings(lbl.A, in ast, ref shadowed);
                             }
-                            if (lbl.B >= 0 && AstSubtreeCapturesIdent(lbl.B, targetNameId, namesItsType, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                            if (lbl.B >= 0 && AstSubtreeCapturesIdent(lbl.B, targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                         }
                     }
                     for (int st = 0; st < sec.D; st++)
                     {
-                        if (AstSubtreeCapturesIdent(ast.Extra[sec.C + st], targetNameId, namesItsType, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
+                        if (AstSubtreeCapturesIdent(ast.Extra[sec.C + st], targetNameId, colorColorCaller, in ast, in names, ref shadowed)) { shadowed.Truncate(mark); return true; }
                     }
                     shadowed.Truncate(mark);
                 }

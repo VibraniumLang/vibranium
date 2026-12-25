@@ -8783,11 +8783,17 @@ public static class FuncLowerer
     // means the type. Anything else, an extension method included, is called on the value.
     private static bool NamesStaticMember(int nameId, int declId, int callerOwner, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
-        // Without a member name, as in a type test, the name stays the type.
-        if (nameId < 0) return true;
         if (DeclBinder.FindOwnerMember(nameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone)
-            return !DeclBinder.HasInstanceMember(nameId, declId, callerOwner, in ast, in names, in bctx);
+            return !DeclBinder.HasInstanceMember(nameId, declId, callerOwner, in ast, in names, bctx.CompilingStdItself);
         return ast.GenericNestedTypes.Get(AstArena.NestedTypeKey(declId, nameId)).IsSome;
+    }
+
+    // A value of a keyword type, `int Int32`, is read as its System name only for a static member of it.
+    private static bool IsPrimitiveStaticMember(ReadOnlySpan<byte> typeName, int memberNameId, in Interner names, in BinderCtx bctx)
+    {
+        ReadOnlySpan<byte> member = names.Text(memberNameId);
+        return memberNameId == bctx.IdTryParse || (Bytes.Eq(member, "Empty"u8) && Bytes.Eq(typeName, "String"u8)) ||
+            DeclBinder.TryEvalBuiltinNumericConstMember(typeName, member, out _, out _, out _);
     }
 
     private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1);
@@ -8946,7 +8952,7 @@ public static class FuncLowerer
             }
             if (DeclBinder.TryMapSystemPrimTypeName(names.Text(n.A), out int sysPrimTid) && sysPrimTid == shadowVarTid)
             {
-                if (!(shadowVarTid == TypeIds.Str && (memberHintNameId == bctx.IdAsUtf8 || memberHintNameId == bctx.IdLines || Bytes.Eq(names.Text(memberHintNameId), "Length"u8))))
+                if (IsPrimitiveStaticMember(names.Text(n.A), memberHintNameId, in names, in bctx))
                 {
                     declId = -1;
                     concreteTypeId = shadowVarTid;
@@ -8968,6 +8974,8 @@ public static class FuncLowerer
             {
                 int namesake = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
                 if (namesake >= 0 && !NamesStaticMember(memberHintNameId, namesake, curOwner, in ast, in names, in bctx)) return false;
+                if (namesake < 0 && DeclBinder.TryMapSystemPrimTypeName(names.Text(n.A), out _) &&
+                    !IsPrimitiveStaticMember(names.Text(n.A), memberHintNameId, in names, in bctx)) return false;
             }
         }
 

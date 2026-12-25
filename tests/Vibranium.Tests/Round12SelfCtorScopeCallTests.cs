@@ -119,14 +119,23 @@ public sealed class Round12SelfCtorScopeCallTests
             public class Color { public static class Box<T> { public static int N() => 5; } }
             public class H { Color Color = new Color(); public int R() => Color.Box<int>.N(); }
             """, "5\n"];
+        yield return ["captured-parameter-named-like-its-type-passes-over-an-unreachable-overload", """
+            WriteLine(new P(new Color()).R());
+            public class Color { public static int Make() => 1; private int Make(int x) => x; }
+            public class P(Color Color) { public int R() => Color.Make(); }
+            """, "1\n"];
+        yield return ["keyword-typed-value-takes-its-instance-members", """
+            WriteLine(new Token("abc").Size());
+            WriteLine(new A(4).R());
+            WriteLine(new B().R());
+            WriteLine(C.R());
+            public static class Ext { public static int Twice(this int x) => x * 2; }
+            public class Token(string text) { public string String => text; public int Size() => String.AsUtf8().Length; }
+            public class A(int seed) { public int Int32 => seed; public int R() => Int32.Twice(); }
+            public class B { public int Int32 = 5; public int R() => Int32.Twice(); }
+            public static class C { const string String = "hey"; public static int R() => String.Length; }
+            """, "3\n8\n10\n3\n"];
     }
-
-    [Fact]
-    public void TypeTestOfAValueNamedLikeItsTypeIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-type-test", """
-        WriteLine(new P().F());
-        public enum Color { Red }
-        public class P { public Color Color; public int F() { Color c = Color; return c is Color ? 1 : 2; } }
-        """, "VIB000");
 
     [Theory]
     [MemberData(nameof(Accepted))]
