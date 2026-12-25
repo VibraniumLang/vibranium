@@ -78,6 +78,7 @@ public sealed class CiWorkflowAndShardingTests
             .SelectMany(file => Classes(file.Text))
             .ToArray();
         Assert.Contains("Round12SelfN139N138RejectTests", native);
+        Assert.Contains("Round12LimitBodyCheckTests", native);
         Assert.All(native, name => Assert.Contains(listed, prefix => name.StartsWith(prefix, StringComparison.Ordinal)));
         string[] all = files.SelectMany(file => Classes(file.Text)).ToArray();
         Assert.All(listed, prefix => Assert.Contains(all, name => name.StartsWith(prefix, StringComparison.Ordinal)));
