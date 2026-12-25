@@ -55,10 +55,11 @@ public sealed class CiWorkflowAndShardingTests
         string[] classes = Directory.GetFiles(Path.Combine(RepoRoot(), "tests", "Vibranium.Tests"), "Round12*.cs")
             .Where(path => Path.GetFileName(path) != "Round12RuleWitnessTests.cs")
             .Select(File.ReadAllText)
-            .Where(text => Regex.IsMatch(text, @"RuleWitness\.AssertSelfNative\(|SelfRefCycleParity\.\w+\(|GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)"))
+            .Where(text => Regex.IsMatch(text, @"RuleWitness\.AssertSelfNative\(|SelfRefCycleParity\.\w+\(|Round12Limit\.CheckRows\(|GetEnvironmentVariable\(""VIBRANIUM_TEST_STAGE2""\)"))
             .SelectMany(text => Regex.Matches(text, @"(?m)^public sealed class (\w+Tests)\b").Select(m => m.Groups[1].Value))
             .ToArray();
         Assert.Contains("Round12SelfN139N138RejectTests", classes);
+        Assert.Contains("Round12LimitBodyCheckTests", classes);
         Assert.All(classes, name => Assert.Contains(listed, prefix => name.StartsWith(prefix, StringComparison.Ordinal)));
     }
 

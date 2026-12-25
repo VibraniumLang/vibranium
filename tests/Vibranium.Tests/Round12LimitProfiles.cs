@@ -26,27 +26,29 @@ internal static class Round12LimitProfiles
         ["row1-blocks-64"] = new(Blocks, BlocksCensus, "2\n"),
         ["row1-calls-64"] = new(Calls, CallsCensus, "1\n"),
         ["row1-guarded-switches-64"] = new(GuardedSwitches, GuardedSwitchesCensus, "True\n"),
+        ["row1-ifs-64"] = new(Ifs, IfsCensus, "65\n"),
         ["row2-else-if-100"] = new(ElseIf, ElseIfCensus, "100\n"),
-        ["row3-sum-500"] = new(() => Flat("int", " + ", "1"), root => FlatCensus(root, SyntaxKind.AddExpression), "500\n"),
-        ["row3-and-500"] = new(() => Flat("bool", " && ", "true"), root => FlatCensus(root, SyntaxKind.LogicalAndExpression), "True\n"),
+        ["row3-sum-500"] = new(Sum, root => FlatCensus(root, SyntaxKind.AddExpression), "500\n"),
+        ["row3-and-500"] = new(Conjunction, ConjunctionCensus, "1\n"),
         ["row4-switch-statement-1000"] = new(SwitchStatement, SwitchStatementCensus, "1\n"),
         ["row4-switch-expression-1000"] = new(SwitchExpression, SwitchExpressionCensus, "1\n"),
-        ["row5-statements-10000"] = new(Statements, StatementsCensus, "10000\n"),
+        ["row5-statements-10000"] = new(() => Statements("x += 1;"), root => StatementsCensus(root, operators: false), "10000\n"),
+        ["row5-operator-statements-10000"] = new(() => Statements("x += (x ^ 5) * 3 + 1;"), root => StatementsCensus(root, operators: true), OperatorStatementsOutput()),
         ["row6-locals-10000"] = new(Locals, LocalsCensus, "1\n"),
         ["row7-repoints-2-owners"] = new(TwoOwnerRepoints, root => RepointCensus(root, statements: 2004, locals: 3, owners: 2), "1000\n"),
         ["row7-repoints-90-owners"] = new(ManyOwnerRepoints, root => RepointCensus(root, statements: 2092, locals: 91, owners: 90), "1000\n"),
         ["row8-ref-locals-100"] = new(RefLocals, root => BorrowCensus(root, refs: 100, views: 0), "100\n"),
         ["row8-view-locals-100"] = new(ViewLocals, root => BorrowCensus(root, refs: 0, views: 100), "300\n"),
-        ["row9-parameters-255-positional"] = new(() => Parameters(named: false), root => ParametersCensus(root, named: false), "256\n"),
-        ["row9-parameters-255-named"] = new(() => Parameters(named: true), root => ParametersCensus(root, named: true), "256\n"),
+        ["row9-parameters-255-positional"] = new(() => Parameters(named: false), root => ParametersCensus(root, named: false), WeightedSumOutput()),
+        ["row9-parameters-255-named"] = new(() => Parameters(named: true), root => ParametersCensus(root, named: true), WeightedSumOutput()),
         ["row10-consts-10000"] = new(() => Members(methods: false), root => MembersCensus(root, methods: false), "9999\n"),
         ["row10-methods-10000"] = new(() => Members(methods: true), root => MembersCensus(root, methods: true), "9999\n"),
-        ["row11-generic-16"] = new(() => Generic(16), root => GenericCensus(root, 16), "0\n"),
+        ["row11-generic-16"] = new(() => TaggedGeneric(16), root => GenericCensus(root, 16), Lines(100, Enumerable.Range(1, 16))),
         // One level past row 11: every compiler must reject it, so it has no expected output.
         ["row11-generic-17"] = new(() => Generic(17), root => GenericCensus(root, 17), ""),
-        ["row12-struct-depth-64"] = new(DeepStruct, root => StructCensus(root, "S63", depth: 64, leaves: 1), "0\n"),
-        ["row12-leaf-fields-1000-flat"] = new(WideStruct, root => StructCensus(root, "Wide", depth: 1, leaves: 1000), "0\n"),
-        ["row12-leaf-fields-10x100"] = new(TenByHundred, root => StructCensus(root, "Outer", depth: 2, leaves: 1000), "0\n"),
+        ["row12-struct-depth-64"] = new(DeepStruct, root => StructCensus(root, "S63", depth: 64, leaves: 64), Lines(100, Enumerable.Range(1, 63).Reverse())),
+        ["row12-leaf-fields-1000-flat"] = new(WideStruct, root => StructCensus(root, "Wide", depth: 1, leaves: 1000), "500500\n"),
+        ["row12-leaf-fields-10x100"] = new(TenByHundred, root => StructCensus(root, "Outer", depth: 2, leaves: 1000), "500500\n"),
         ["row13-local-functions-100"] = new(LocalFunctions, LocalFunctionsCensus, "101\n"),
     };
 
@@ -142,6 +144,24 @@ internal static class Round12LimitProfiles
         return actual.ToString();
     }
 
+    // Each condition holds only if every `if` around it has run its increment.
+    private static string Ifs()
+    {
+        var sb = new StringBuilder("WriteLine(F(1));\nstatic int F(int x)\n{\n");
+        for (int i = 0; i < 64; i++) sb.AppendLine($"if (x > {i})\n{{\nx += 1;");
+        for (int i = 0; i < 64; i++) sb.AppendLine("}");
+        sb.AppendLine("return x;\n}");
+        return sb.ToString();
+    }
+
+    private static string IfsCensus(CompilationUnitSyntax root)
+    {
+        var body = Function(root, "F");
+        var actual = (Depth: Depth(body, n => n is IfStatementSyntax), Ifs: Count<IfStatementSyntax>(body));
+        Assert.Equal((64, 64), actual);
+        return actual.ToString();
+    }
+
     // ---- row 2: 100 `else if` links --------------------------------------------------------------------------------
 
     private static string ElseIf()
@@ -164,8 +184,22 @@ internal static class Round12LimitProfiles
 
     // ---- row 3: 500 operands in one flat expression ----------------------------------------------------------------
 
-    private static string Flat(string type, string op, string argument) =>
-        $"WriteLine(F({argument}));\nstatic {type} F({type} x) => {string.Join(op, Enumerable.Repeat("x", 500))};\n";
+    private static string Sum() =>
+        $"WriteLine(F(1));\nstatic int F(int x) => {string.Join(" + ", Enumerable.Repeat("x", 500))};\n";
+
+    // F is true for none of 0..499 and true for 500, so dropping any one operand makes the count 2.
+    private static string Conjunction() =>
+        "int count = 0;\nfor (int i = 0; i <= 500; i++)\n{\nif (F(i)) count += 1;\n}\nWriteLine(count);\n"
+        + $"static bool F(int x) => {string.Join(" && ", Enumerable.Range(0, 500).Select(i => $"x != {i}"))};\n";
+
+    private static string ConjunctionCensus(CompilationUnitSyntax root)
+    {
+        string flat = FlatCensus(root, SyntaxKind.LogicalAndExpression);
+        int distinct = Function(root, "F").DescendantNodes().Where(n => n.IsKind(SyntaxKind.NotEqualsExpression))
+            .Select(n => n.ToString()).Distinct().Count();
+        Assert.Equal(500, distinct);
+        return $"{flat}, distinct comparisons = {distinct}";
+    }
 
     private static string FlatCensus(CompilationUnitSyntax root, SyntaxKind kind)
     {
@@ -212,19 +246,29 @@ internal static class Round12LimitProfiles
 
     // ---- rows 5 and 6: 10,000 statements, 10,000 locals in one function --------------------------------------------
 
-    private static string Statements()
+    private static string Statements(string statement)
     {
         var sb = new StringBuilder("WriteLine(F(1));\nstatic int F(int x)\n{\n");
-        for (int i = 0; i < 9999; i++) sb.AppendLine("x += 1;");
+        for (int i = 0; i < 9999; i++) sb.AppendLine(statement);
         sb.AppendLine("return x;\n}");
         return sb.ToString();
     }
 
-    private static string StatementsCensus(CompilationUnitSyntax root)
+    private static string OperatorStatementsOutput()
+    {
+        int x = 1;
+        for (int i = 0; i < 9999; i++) x = unchecked(x + ((x ^ 5) * 3 + 1));
+        return $"{x}\n";
+    }
+
+    private static string StatementsCensus(CompilationUnitSyntax root, bool operators)
     {
         var body = Function(root, "F");
-        var actual = (Statements: CountStatements(body), Locals: CountLocals(body));
-        Assert.Equal((10000, 0), actual);
+        var actual = (Statements: CountStatements(body), Locals: CountLocals(body),
+            Xors: body.DescendantNodes().Count(n => n.IsKind(SyntaxKind.ExclusiveOrExpression)),
+            Products: body.DescendantNodes().Count(n => n.IsKind(SyntaxKind.MultiplyExpression)));
+        int each = operators ? 9999 : 0;
+        Assert.Equal((10000, 0, each, each), actual);
         return actual.ToString();
     }
 
@@ -315,8 +359,12 @@ internal static class Round12LimitProfiles
     {
         string arguments = string.Join(", ", Enumerable.Range(0, 255).Select(i => named ? $"p{i}: {i + 1}" : $"{i + 1}"));
         string parameters = string.Join(", ", Enumerable.Range(0, 255).Select(i => $"int p{i}"));
-        return $"WriteLine(F({arguments}));\nstatic int F({parameters}) => p0 + p254;\n";
+        string weighted = string.Join(" + ", Enumerable.Range(0, 255).Select(i => $"p{i} * {i + 1}"));
+        return $"WriteLine(F({arguments}));\nstatic int F({parameters}) => {weighted};\n";
     }
+
+    // Each argument i + 1 times its weight i + 1.
+    private static string WeightedSumOutput() => $"{Enumerable.Range(1, 255).Sum(i => i * i)}\n";
 
     private static string ParametersCensus(CompilationUnitSyntax root, bool named)
     {
@@ -325,8 +373,9 @@ internal static class Round12LimitProfiles
             .Single(i => i.Expression is IdentifierNameSyntax { Identifier.ValueText: "F" });
         var arguments = call.ArgumentList.Arguments;
         var actual = (Parameters: function.ParameterList.Parameters.Count, Arguments: arguments.Count,
-            Named: arguments.Count(a => a.NameColon is not null));
-        Assert.Equal((255, 255, named ? 255 : 0), actual);
+            Named: arguments.Count(a => a.NameColon is not null),
+            Used: function.ExpressionBody!.DescendantNodes().OfType<IdentifierNameSyntax>().Select(n => n.Identifier.ValueText).Distinct().Count());
+        Assert.Equal((255, 255, named ? 255 : 0, 255), actual);
         if (named)
         {
             Assert.Equal(function.ParameterList.Parameters.Select(p => p.Identifier.ValueText),
@@ -362,34 +411,59 @@ internal static class Round12LimitProfiles
 
     private static string Generic(int depth)
     {
+        string path = Repeat(".Value", depth);
+        return $"{Boxed(depth)} b = default;\nWriteLine(b{path});\npublic struct Box<T> {{ public T Value; }}\n";
+    }
+
+    // A tag at every level and the innermost value, all distinct and none zero.
+    private static string TaggedGeneric(int depth)
+    {
+        var sb = new StringBuilder($"{Boxed(depth)} b = default;\n");
+        for (int i = 0; i < depth; i++) sb.AppendLine($"b{Repeat(".Value", i)}.Tag = {i + 1};");
+        string leaf = "b" + Repeat(".Value", depth);
+        sb.AppendLine($"{leaf} = 100;\nWriteLine({leaf});");
+        for (int i = 0; i < depth; i++) sb.AppendLine($"WriteLine(b{Repeat(".Value", i)}.Tag);");
+        sb.AppendLine("public struct Box<T> { public int Tag; public T Value; }");
+        return sb.ToString();
+    }
+
+    private static string Boxed(int depth)
+    {
         string type = "int";
         for (int i = 0; i < depth; i++) type = $"Box<{type}>";
-        string path = string.Concat(Enumerable.Repeat(".Value", depth));
-        return $"{type} b = default;\nWriteLine(b{path});\npublic struct Box<T> {{ public T Value; }}\n";
+        return type;
     }
+
+    private static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+
+    private static string Lines(int first, IEnumerable<int> rest) => string.Concat(rest.Prepend(first).Select(n => $"{n}\n"));
 
     private static string GenericCensus(CompilationUnitSyntax root, int depth)
     {
-        var actual = (Depth: Depth(root, n => n is GenericNameSyntax), Reads: Count<MemberAccessExpressionSyntax>(root));
+        var actual = (Depth: Depth(root, n => n is GenericNameSyntax), Reads: Depth(root, n => n is MemberAccessExpressionSyntax));
         Assert.Equal((depth, depth), actual);
         return actual.ToString();
     }
 
     // ---- row 12: struct depth 64; 1,000 flattened leaf fields ------------------------------------------------------
 
+    // S0 holds V; every level above it holds a Tag and the level below.
     private static string DeepStruct()
     {
-        var sb = new StringBuilder("S63 s = default;\nWriteLine(s");
-        for (int i = 0; i < 63; i++) sb.Append(".Inner");
-        sb.AppendLine(".V);");
+        var sb = new StringBuilder("S63 s = default;\n");
+        for (int i = 0; i < 63; i++) sb.AppendLine($"s{Repeat(".Inner", i)}.Tag = {63 - i};");
+        string leaf = "s" + Repeat(".Inner", 63) + ".V";
+        sb.AppendLine($"{leaf} = 100;\nWriteLine({leaf});");
+        for (int i = 0; i < 63; i++) sb.AppendLine($"WriteLine(s{Repeat(".Inner", i)}.Tag);");
         sb.AppendLine("public struct S0 { public int V; }");
-        for (int i = 1; i < 64; i++) sb.AppendLine($"public struct S{i} {{ public S{i - 1} Inner; }}");
+        for (int i = 1; i < 64; i++) sb.AppendLine($"public struct S{i} {{ public int Tag; public S{i - 1} Inner; }}");
         return sb.ToString();
     }
 
     private static string WideStruct()
     {
-        var sb = new StringBuilder("Wide s = default;\nWriteLine(s.F999);\npublic struct Wide\n{\n");
+        var sb = LeafSum("Wide", Enumerable.Range(0, 1000).Select(i => $"s.F{i}"));
+        sb.AppendLine("public struct Wide\n{");
         for (int i = 0; i < 1000; i++) sb.AppendLine($"public int F{i};");
         sb.AppendLine("}");
         return sb.ToString();
@@ -397,12 +471,25 @@ internal static class Round12LimitProfiles
 
     private static string TenByHundred()
     {
-        var sb = new StringBuilder("Outer s = default;\nWriteLine(s.G9.F99);\npublic struct Inner\n{\n");
+        var sb = LeafSum("Outer", Enumerable.Range(0, 1000).Select(i => $"s.G{i / 100}.F{i % 100}"));
+        sb.AppendLine("public struct Inner\n{");
         for (int i = 0; i < 100; i++) sb.AppendLine($"public int F{i};");
         sb.AppendLine("}\npublic struct Outer\n{");
         for (int i = 0; i < 10; i++) sb.AppendLine($"public Inner G{i};");
         sb.AppendLine("}");
         return sb.ToString();
+    }
+
+    // Writes 1..1000 to the leaves and then adds them up, one statement each, so two leaves that share storage show.
+    private static StringBuilder LeafSum(string type, IEnumerable<string> leaves)
+    {
+        var sb = new StringBuilder($"{type} s = default;\n");
+        int value = 0;
+        foreach (string leaf in leaves) sb.AppendLine($"{leaf} = {++value};");
+        sb.AppendLine("int sum = 0;");
+        foreach (string leaf in leaves) sb.AppendLine($"sum += {leaf};");
+        sb.AppendLine("WriteLine(sum);");
+        return sb;
     }
 
     // Walks the by-value layout of `name` with an explicit stack: struct levels on the deepest path and leaf occurrences.

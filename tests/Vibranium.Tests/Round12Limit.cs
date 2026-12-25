@@ -2,17 +2,29 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace Vibranium.Tests;
 
+[CollectionDefinition(Round12Limit.TimedChecks, DisableParallelization = true)]
+public sealed class Round12LimitTimedCheckCollection
+{
+}
+
 // Runs the Round12LimitProfiles programs. Every compiler runs in its own child process, so a stack overflow or a hang
 // is a failure of one row that names the profile, the compiler and what happened, and never takes the test host down.
-// VIBRANIUM_TEST_STAGE2 adds the bootstrapped native compiler to the check rows.
+// With VIBRANIUM_TEST_STAGE2 set, as in the native CI step, every row runs only the bootstrapped native compiler: the
+// shards run the managed ones.
 internal static class Round12Limit
 {
+    // The collection of the timed check classes. They run one row at a time, with no other test beside them.
+    internal const string TimedChecks = "Round12LimitTimedChecks";
+
+    private const string AnalyzerDone = "phase: Analyzer done at ";
+
     // Check deadlines: part of what is measured.
     private static readonly TimeSpan Stage0Deadline = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan SelfDeadline = TimeSpan.FromSeconds(60);
@@ -63,12 +75,10 @@ internal static class Round12Limit
     internal static TheoryData<string, string> CheckRows(params string[] profiles)
     {
         var rows = new TheoryData<string, string>();
+        string[] compilers = Stage2 is null ? ["vib", "analyzer", "vib-self"] : ["vib-stage2"];
         foreach (string profile in profiles)
         {
-            rows.Add(profile, "vib");
-            rows.Add(profile, "analyzer");
-            rows.Add(profile, "vib-self");
-            if (Stage2 is not null) rows.Add(profile, "vib-stage2");
+            foreach (string compiler in compilers) rows.Add(profile, compiler);
         }
         return rows;
     }
@@ -80,24 +90,31 @@ internal static class Round12Limit
             var step = CheckStep(compiler, path);
             string line = Report(output, profile, $"{compiler} check", step, counts);
             // The Analyzer child prints its phase marks on stdout; the compilers print nothing on success.
-            bool quiet = step.Err.Length == 0 && (compiler == "analyzer" || step.Out.Length == 0);
+            bool quiet = step.Err.Length == 0 && (compiler == "analyzer"
+                ? step.Out.Contains(AnalyzerDone, StringComparison.Ordinal)
+                : step.Out.Length == 0);
             Assert.True(step.Succeeded && quiet, $"{line}\nExpected exit 0 and no diagnostics.\n{step.Command}\n{step.Streams}");
         });
 
-    // Reject row: a diagnostic within the deadline, not a crash and not a hang.
+    // Reject row: that diagnostic and no other within the deadline, not a crash and not a hang.
     internal static void Reject(ITestOutputHelper output, string profile, string compiler, string message) =>
         InTemp(profile, (temp, path, counts, _) =>
         {
             var step = CheckStep(compiler, path);
             string line = Report(output, profile, $"{compiler} check (must reject)", step, counts);
-            string text = step.Out + step.Err;
-            Assert.True(!step.TimedOut && step.Exit == 1 && text.Contains("VIB000", StringComparison.Ordinal)
-                && text.Contains(message, StringComparison.Ordinal),
-                $"{line}\nExpected exit 1 and VIB000 with '{message}'.\n{step.Command}\n{step.Streams}");
+            var reported = $"{step.Out}\n{step.Err}".Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(text => !text.StartsWith("phase:", StringComparison.Ordinal))
+                .ToArray();
+            bool only = reported.Length > 0 && reported.All(text =>
+                text.Contains("VIB000", StringComparison.Ordinal) && text.Contains(message, StringComparison.Ordinal));
+            bool finished = compiler != "analyzer" || step.Out.Contains(AnalyzerDone, StringComparison.Ordinal);
+            Assert.True(!step.TimedOut && step.Exit == 1 && only && finished,
+                $"{line}\nExpected exit 1 and only VIB000 with '{message}'.\n{step.Command}\n{step.Streams}");
         });
 
     // Execution row: the .NET run and the Stage-0 and vib-self native binaries all print the expected output. All three
-    // run even when an earlier one fails, so that one failure does not hide the others.
+    // run even when an earlier one fails, so that one failure does not hide the others. In the native step it is the
+    // vib-stage2 binary alone.
     internal static void Execute(ITestOutputHelper output, string profile) =>
         InTemp(profile, (temp, path, counts, expected) =>
         {
@@ -106,7 +123,7 @@ internal static class Round12Limit
 
             Step Measure(string name, TimeSpan deadline, string command, params string[] args)
             {
-                var step = Run(deadline, command, args);
+                var step = Run(deadline, temp, command, args);
                 lines.AppendLine(Report(output, profile, name, step, counts));
                 return step;
             }
@@ -127,17 +144,19 @@ internal static class Round12Limit
 
             string? managed = null;
             string dll = Path.Combine(temp, "Program.dll");
-            if (Built(".NET compile", Measure(".NET compile", BuildDeadline, Dotnet,
+            if (Stage2 is null && Built(".NET compile", Measure(".NET compile", BuildDeadline, Dotnet,
                 Tool, "limits-emit", path, dll, "--repo", Root, "--config", Configuration)))
             {
                 managed = Produce(".NET run", Measure(".NET run", RunDeadline, Dotnet, dll));
             }
 
-            foreach (string compiler in new[] { "vib", "vib-self" })
+            string[] compilers = Stage2 is null ? ["vib", "vib-self"] : ["vib-stage2"];
+            foreach (string compiler in compilers)
             {
                 string binary = Path.Combine(temp, compiler + ".bin");
-                if (!Built($"{compiler} build", Measure($"{compiler} build", BuildDeadline, Dotnet,
-                    CompilerDll(compiler), "build", path, "--sysroot", Src, "-o", binary)))
+                var (command, prefix) = Compiler(compiler);
+                if (!Built($"{compiler} build", Measure($"{compiler} build", BuildDeadline, command,
+                    [.. prefix, "build", path, "--sysroot", Src, "-o", binary])))
                 {
                     continue;
                 }
@@ -154,8 +173,8 @@ internal static class Round12Limit
     private static void InTemp(string profile, Action<string, string, string, string> body)
     {
         var (source, counts, expected) = Round12LimitProfiles.Create(profile);
-        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r12-limit-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(temp);
+        // Also the children's TMPDIR, so it is kept short: .NET puts Unix sockets there, and their paths are limited.
+        string temp = Directory.CreateTempSubdirectory("vib-r12-").FullName;
         try
         {
             string path = Path.Combine(temp, "Program.cs");
@@ -164,23 +183,38 @@ internal static class Round12Limit
         }
         finally
         {
-            Directory.Delete(temp, recursive: true);
+            // Best effort: a failed deletion must not replace the row's own failure.
+            try
+            {
+                Directory.Delete(temp, recursive: true);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+            }
         }
     }
 
-    private static string CompilerDll(string name) => name == "vib" ? Vib : Round11AuditAssertions.SelfCompiler;
-
-    private static Step CheckStep(string compiler, string path) => compiler switch
+    private static (string Command, string[] Prefix) Compiler(string name) => name switch
     {
-        "vib" => Run(Stage0Deadline, Dotnet, Vib, "check", path, "--sysroot", Src),
-        "analyzer" => Run(Stage0Deadline, Dotnet, Tool, "limits-analyzer", path, "--repo", Root, "--config", Configuration),
-        "vib-self" => Run(SelfDeadline, Dotnet, Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", Src),
-        "vib-stage2" => Run(SelfDeadline, Stage2!, "check", path, "--sysroot", Src),
-        _ => throw new ArgumentOutOfRangeException(nameof(compiler), compiler, null),
+        "vib" => (Dotnet, [Vib]),
+        "vib-self" => (Dotnet, [Round11AuditAssertions.SelfCompiler]),
+        "vib-stage2" => (Stage2!, []),
+        _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
     };
 
+    private static Step CheckStep(string compiler, string path)
+    {
+        string temp = Path.GetDirectoryName(path)!;
+        if (compiler == "analyzer")
+        {
+            return Run(Stage0Deadline, temp, Dotnet, Tool, "limits-analyzer", path, "--repo", Root, "--config", Configuration);
+        }
+        var (command, prefix) = Compiler(compiler);
+        return Run(compiler == "vib" ? Stage0Deadline : SelfDeadline, temp, command, [.. prefix, "check", path, "--sysroot", Src]);
+    }
+
     // Synchronous on purpose: an await could resume late behind other tests and inflate the measured time.
-    private static Step Run(TimeSpan deadline, string command, params string[] args)
+    private static Step Run(TimeSpan deadline, string temp, string command, params string[] args)
     {
         var start = new ProcessStartInfo(command)
         {
@@ -189,6 +223,7 @@ internal static class Round12Limit
             UseShellExecute = false,
         };
         foreach (string arg in args) start.ArgumentList.Add(arg);
+        start.Environment["TMPDIR"] = temp;
         var clock = Stopwatch.StartNew();
         using var process = Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEndAsync();
