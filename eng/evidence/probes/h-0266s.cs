@@ -1,0 +1,3 @@
+short s = 1;
+s = s + 1;
+WriteLine(s);
