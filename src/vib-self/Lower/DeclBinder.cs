@@ -7808,6 +7808,7 @@ public static class DeclBinder
         // 2. Check explicit parameterless int/void Main in App units. A Main
         // in a generic type, or in a type nested in one, is not a candidate.
         int invalidMainToken = -1;
+        bool invalidMainHasParameters = false;
         int entryFuncId = -1;
         for (int t = 0; t < ast.Types.Count; t++)
         {
@@ -7832,6 +7833,7 @@ public static class DeclBinder
                         continue;
                     }
                     invalidMainToken = fd.TokIdx;
+                    invalidMainHasParameters = fd.ParamCount != 0;
                 }
             }
         }
@@ -7839,7 +7841,12 @@ public static class DeclBinder
         if (entryFuncId >= 0)
             return EnsureFuncInstance(entryFuncId, -1, empty.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
         if (invalidMainToken >= 0)
-            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[invalidMainToken], "The entry point must be parameterless static void Main() or static int Main() (CS0028)."u8);
+        {
+            if (invalidMainHasParameters)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[invalidMainToken], "'args' and parameters of Main are not supported in Vibranium; read the program's arguments with Env.Args()."u8);
+            else
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[invalidMainToken], "The entry point must be parameterless static void Main() or static int Main() (CS0028)."u8);
+        }
         return -1;
     }
 

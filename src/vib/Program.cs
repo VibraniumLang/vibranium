@@ -303,13 +303,14 @@ static bool IsReplaceable(string path) =>
     (!File.Exists(path) && !Directory.Exists(path)) ||
     Process.Run("/usr/bin/test", new[] { "-f", Path.GetFullPath(path) }).ExitCode == 0;
 
-// `-ef` compares the files themselves, links followed, so any spelling of an input is caught.
+// `-ef` compares the files themselves, links followed, so any spelling of an input is caught. A directory input
+// also stands for the project file and manifest in it.
 static bool IsInput(string output, List<string> inputFiles)
 {
     var arguments = new List<string>
     {
         "-c",
-        "out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; done; exit 0",
+        "out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; if [ -d \"$f\" ]; then for p in \"$f\"/*.csproj \"$f\"/vib.manifest; do [ \"$out\" -ef \"$p\" ] && exit 3; done; fi; done; exit 0",
         "sh",
         Path.GetFullPath(output),
     };

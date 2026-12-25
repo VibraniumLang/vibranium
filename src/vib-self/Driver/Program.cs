@@ -593,8 +593,8 @@ static void AppendLastName(ReadOnlySpan<byte> answer, ref StringBuf outName)
     outName.Append(text.Slice(slash + 1, length - slash - 1));
 }
 
-// Whether writing `output` would write one of the files read, however either is spelled: the shell's `-ef`
-// compares the files themselves, links followed.
+// Whether writing `output` would write one of the inputs, however either is spelled: the shell's `-ef` compares
+// the files themselves, links followed. A directory input also stands for the project file and manifest in it.
 static bool IsInput(
     ReadOnlySpan<byte> output,
     in Vec<ByteSlice> inputs,
@@ -607,12 +607,14 @@ static bool IsInput(
     if (!PathText.Normalize(output, ref path)) return false;
     var same = new Command("/bin/sh"u8);
     same.Arg("-c"u8);
-    same.Arg("out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; done; exit 0"u8);
+    same.Arg("out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; if [ -d \"$f\" ]; then for p in \"$f\"/*.csproj \"$f\"/vib.manifest; do [ \"$out\" -ef \"$p\" ] && exit 3; done; fi; done; exit 0"u8);
     same.Arg("sh"u8);
     same.Arg(path.AsUtf8());
     for (int k = 0; k < inputs.Count; k++)
     {
+        // A directory written with a trailing `/` cannot be normalized and goes as it is.
         if (PathText.Normalize(cliPool.Get(inputs[k]), ref path)) same.Arg(path.AsUtf8());
+        else same.Arg(cliPool.Get(inputs[k]));
     }
     for (int k = 0; k < sources.Files.Count; k++) same.Arg(sources.GetPath(k));
     for (int k = 0; k < bundle.ReadFiles.Count; k++) same.Arg(bundle.ReadPool.Get(bundle.ReadFiles[k]));

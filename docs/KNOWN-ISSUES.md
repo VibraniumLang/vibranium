@@ -18,6 +18,15 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 - **One project per program.** A type from another project that you reference is `VIB000`, because the Analyzer sees it as an external type. Keep a program's sources in one project.
 - **An Analyzer that cannot load.** If a file that `Vibranium.Analyzer` depends on is missing or does not load, the C# compiler reports only the warning `AD0001`, and no Vibranium rule is checked. A project that imports `Vibranium.App.props` fails the build on it; in any other project, treat `AD0001` as an error. `vib check` does not depend on the Analyzer.
 
+## Compile errors
+
+- **Errors come in stages.** `vib-stage2` stops after a stage that fails, so more errors can appear once you fix the first ones.
+- **Where `vib-stage2` points.** For an error on a member access or a call, it points at the `.` or `(` after the expression, where `vib` points at the start of the expression. Its "Use of moved value." does not name the variable.
+
+## Missing from the library
+
+- **Printing a `double`.** v0.2 cannot print a `double` or a `float`: neither `WriteLine` nor `StringBuf.Append` takes one. Print integers made from it, such as `(long)value`, or `(long)(value * 1000)` for three decimals as one number.
+
 ## Changes that are lost
 
 - **Changing a payload through `.Value` or `.Error`.** On a `Some<T>`, `Ok<T>` or `Err<E>` whose payload is a struct of your own or a `Vibranium.Std` struct such as `StringBuf`, calling a method that is not `readonly` on the payload (`some.Value.Bump()`), or on a struct field of it (`some.Value.Items.Add(1)`), works on a copy, so the change is lost. Every compiler accepts this, although [§3.1](SPEC.md#31-receiver-mutability-defensive-copy-ban--body-verification-vib004) of the specification says `VIB004`; only a change of a `Vec<T>` payload itself (`some.Value.Add(1)`) gets it. Change a local and wrap it again: `var c = some.Value; c.Bump(); some = Some(c);`. For a payload that owns memory, such as a `StringBuf`, `.Value` also consumes the wrapper ([§3.5](SPEC.md#35-fail-closed-vibraniumcore--span-intrinsic-contract-vib000-vib001-vib005-vib006)), so the call is its last use: using the wrapper again is `VIB001`.
@@ -53,5 +62,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | Moving the payload that an unguarded arm of a `switch` on a call result binds, when a later arm tests or binds the result again and §3.4 of the specification therefore makes the binding a borrow (`Make() switch { Some<Vec<int>>(var v) => Take(v), NoneType => 0, var x => x.IsSome ? 1 : 2 }`) | `VIB005` | accepted |
 | In a generic method, re-pointing `ro` to something reached through `r` and then writing to `r`, after `ref Pair r = ref Choose<T>(ref p, in ro);` with `[return: LifetimeOf("s", "r")]` on the generic `Choose` | accepted | `VIB003` |
 | A user-defined `operator +=` on a field of a call result with a conditional right side (`Make().A += c ? 1 : 2`) | `VIB005` | accepted |
+| Calling a `[Mut]` method on a `readonly` field of class type | `VIB004` | accepted; the change is made, as in .NET |
+| A `switch` expression over a value read through the `ref` indexer of a struct payload (`h.Value[0] switch { ... }`). Read it into a local first | `VIB004` | accepted |
 
 When both compilers reject a program, one of them can report an extra ID.

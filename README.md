@@ -365,6 +365,8 @@ vib-stage2 <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-
 
 `vib-stage2` names the binary after the first input, without `.cs`, `.csproj` or `.manifest`. For `vib.manifest` or a directory it takes the directory's name. It adds `.out` if a directory already has that name. Neither compiler writes an output over one of the program's own input files.
 
+A program reads its command-line arguments with `Env.Args()`: top-level statements have no `args`, and `Main` takes no parameters.
+
 Exit codes: `0` success (`run` returns the program's own code); `1` the program is rejected or a step failed; `2` a usage error, including an output that is an input; `101` `vib-stage2` reached an [implementation limit](docs/SPEC.md#55-implementation-limits). When clang fails, `vib-stage2` returns clang's exit code and `vib` returns `1`.
 
 ### Inputs: Files, Directories, Projects and Manifests

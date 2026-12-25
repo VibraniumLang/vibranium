@@ -12314,7 +12314,7 @@ public static class FuncLowerer
         int recvType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         if (recvType == TypeIds.Str && Bytes.Eq(names.Text(n.B), "Length"u8))
         {
-            diags.ReportTok(VibCodes.Unsupported, tok, "'string.Length' is banned in Vibranium."u8);
+            diags.ReportTok(VibCodes.Unsupported, tok, "'string.Length' is banned in Vibranium; use '.AsUtf8().Length' for the length in bytes."u8);
             return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.I32, tokIdx));
         }
 
@@ -12686,7 +12686,7 @@ public static class FuncLowerer
                     {
                         return cOp;
                     }
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported 'Console' member or overload in Vibranium."u8);
+                    diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported 'Console' member or overload in Vibranium; Write and WriteLine take text, integers and bool."u8);
                     return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
                 }
 
@@ -18094,7 +18094,10 @@ public static class FuncLowerer
 
         if (lType == TypeIds.Str || rType == TypeIds.Str)
         {
-            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "String operators are banned in Vibranium."u8);
+            if (isEquality)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "String operators are banned in Vibranium; compare with '.AsUtf8().SequenceEqual(...)'."u8);
+            else
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "String operators are banned in Vibranium."u8);
             return mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx));
         }
 

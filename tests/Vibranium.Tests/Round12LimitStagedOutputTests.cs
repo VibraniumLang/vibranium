@@ -188,6 +188,9 @@ public sealed class Round12LimitStagedOutputTests
                 ["build", "vib.manifest", "-o", "lib/vib.manifest"],
                 ["emit-ll", "vib.manifest", "-o", "lib/Lib.cs"],
                 ["build", ".", "-o", "vib.manifest"],
+                ["build", ".", "-o", "App.csproj"],
+                ["emit-ll", "./", "-o", "App.csproj"],
+                ["build", ".", "-o", "app", "--emit-ll", "App.csproj"],
                 ["build", "App.csproj", "-o", "App.csproj"],
             ];
             // Only vib-self names the binary after the input, here the input's own name.

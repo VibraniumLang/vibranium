@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Vibranium.Cli;
+using Vibranium.Frontend.Roslyn;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -33,6 +34,39 @@ public sealed class FirstUseTests
                 .Order(StringComparer.Ordinal)
                 .ToArray();
             Assert.Equal(["App/Program.cs", "Lib/obj/Kept.cs"], sources);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("WriteLine(\"abc\".Length);\n", "use '.AsUtf8().Length'", true)]
+    [InlineData("var s = \"x\";\nif (s == \"x\") WriteLine(1);\n", "compare with '.AsUtf8().SequenceEqual(...)'", true)]
+    [InlineData("int n = 3;\nWriteLine(n.ToString());\n", "Append the value to a StringBuf", false)]
+    [InlineData("WriteLine(Math.Max(1, 2));\n", "'a > b ? a : b'", false)]
+    [InlineData("Console.WriteLine(1.5);\n", "such as '(long)value'", false)]
+    [InlineData("Console.WriteLine('c');\n", "'(int)c'", false)]
+    [InlineData("int[] a = [1, 2];\n", "only supported for Vec<T>", false)]
+    public void AFirstMistakeIsToldTheWayOut(string source, string wayOut, bool alsoSelfHosted)
+    {
+        string temp = Directory.CreateTempSubdirectory("vib-first-use-").FullName;
+        try
+        {
+            string path = Path.Combine(temp, "Program.cs");
+            File.WriteAllText(path, source);
+            string src = Path.Combine(Round11AuditAssertions.RepoRoot, "src");
+            var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, sysroot: src);
+            string[] messages = VibraniumFrontend.CompileAndCheck(compilation).Diagnostics.Select(d => d.Message).ToArray();
+            Assert.Contains(messages, message => message.Contains(wayOut, StringComparison.Ordinal));
+            Assert.DoesNotContain(messages, message => message.Contains("Type {", StringComparison.Ordinal));
+            if (alsoSelfHosted)
+            {
+                var self = Round11AuditAssertions.Run(
+                    Round11AuditAssertions.DotnetExe, Round11AuditAssertions.SelfCompiler, "check", path, "--sysroot", src);
+                Assert.Contains(wayOut, self.Err, StringComparison.Ordinal);
+            }
         }
         finally
         {
