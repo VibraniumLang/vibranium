@@ -400,6 +400,16 @@ public static class BorrowAndMoveAnalyzer
         public Loan AsActivated() =>
             IsTwoPhaseReserved ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, isTwoPhaseReserved: false, isExactReferent: IsExactReferent) : this;
 
+        // Where a by-value view parameter came from: the caller's storage that it views on entry. A loan on the parameter's own
+        // place says only that a value was derived through that variable, and an assignment to the variable drops it. The origin
+        // is an owner of its own, outside the function, so it travels with the value through every reborrow, call and
+        // assignment, and only a parameter given another value loses it. Its root is an ID below every local's.
+        public static Loan ForParameterOrigin(int parameterId, bool isExclusive) =>
+            ForPlace(new PlacePath(-2 - parameterId, Array.Empty<PathSegment>()), isExclusive);
+
+        // The parameter whose origin this loan is on, or -1.
+        public int OriginParameterId => Kind == LoanKind.PlaceBorrow && CursorOrStackLocalId <= -2 ? -2 - CursorOrStackLocalId : -1;
+
         // N141: the same loan without permission to narrow its path through the carrier.
         public Loan AsPrefix() =>
             IsExactReferent ? new Loan(Kind, Path, CursorOrStackLocalId, IsExclusive, IsTwoPhaseReserved, isExactReferent: false) : this;
@@ -2271,7 +2281,11 @@ public static class BorrowAndMoveAnalyzer
                         _module.IsExclusiveView(local.Type);
                     // N141: not an exact referent (the default): the path is the parameter local, `p`, with no segments, while
                     // `*p` is `p.*`; fields taken through it keep it whole instead of extending it.
-                    initial.SetLoans(i, new[] { Loan.ForPlace(PlacePath.FromPlace(MirPlace.Local(i)), isExclusive) });
+                    var ownPlace = Loan.ForPlace(PlacePath.FromPlace(MirPlace.Local(i)), isExclusive);
+                    // Only a by-value parameter can be re-pointed, which drops the loan on its own place.
+                    initial.SetLoans(i, local.PassKind == MirPassKind.ByValue
+                        ? new[] { ownPlace, Loan.ForParameterOrigin(i, isExclusive) }
+                        : new[] { ownPlace });
                 }
             }
 
@@ -3214,6 +3228,12 @@ public static class BorrowAndMoveAnalyzer
             if (cm.Place.LocalId >= 0 && cm.Place.LocalId < _localCount && _isBorrowCarrier[cm.Place.LocalId])
             {
                 result.UnionWith(prov.GetLoans(cm.Place.LocalId));
+                if (isMove && cm.Place.Projections.Count == 0 &&
+                    _fn.Locals[cm.Place.LocalId] is { IsParam: true, PassKind: MirPassKind.ByValue })
+                {
+                    // A value moved out of a view parameter no longer borrows the parameter's place, only its origin.
+                    result.RemoveWhere(l => l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == cm.Place.LocalId);
+                }
             }
 
             return result;
@@ -4085,8 +4105,17 @@ public static class BorrowAndMoveAnalyzer
                     return;
                 }
 
-                int rootId = loan.CursorOrStackLocalId;
+                int originId = loan.OriginParameterId;
+                int rootId = originId >= 0 ? originId : loan.CursorOrStackLocalId;
                 if (rootId < 0 || rootId >= _localCount)
+                {
+                    continue;
+                }
+
+                // A by-value view parameter is a relay too: a value derived through it also holds what the parameter held then,
+                // its own origin or that of the value it was given since.
+                if (originId < 0 && loan.Kind == LoanKind.PlaceBorrow && _isBorrowCarrier[rootId] &&
+                    _fn.Locals[rootId] is { IsParam: true, PassKind: MirPassKind.ByValue })
                 {
                     continue;
                 }

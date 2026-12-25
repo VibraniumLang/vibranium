@@ -1550,6 +1550,11 @@ public static class OwnershipChecker
             {
                 bool mut = loc.Mode == PassMode.Ref || loc.Mode == PassMode.Out || loc.Mode == PassMode.ThisMut || types.IsExclusiveView(loc.TypeId);
                 _ = AddBlockLoanUnique(0, i, new Loan(LoanKinds.Place, i, -1, -1, mut ? 1 : 0), ref blockLoanHead, ref blockLoanTail, ref blockInLoans);
+                // Only a by-value parameter can be re-pointed, which drops the loan on its own place.
+                if (loc.Mode == PassMode.ByValue)
+                {
+                    _ = AddBlockLoanUnique(0, i, new Loan(LoanKinds.Place, OriginRoot(i), -1, -1, mut ? 1 : 0), ref blockLoanHead, ref blockLoanTail, ref blockInLoans);
+                }
             }
         }
 
@@ -1583,6 +1588,18 @@ public static class OwnershipChecker
             TransferBorrowBlock(b, emitDiags: true, in fn, in ast, in ta, in types, in mir, in isBorrowCarrier, in isPatternMutated, in stackAllocationOwners, in liveOut, ref curLoans, ref blockState, ref blockLoanHead, ref blockLoanTail, ref blockInLoans, ref dummyChanged, in names, ref wholeRefReturns, ref rejectedMoves, ref diags);
         }
     }
+
+    // Where a by-value view parameter came from: the caller's storage that it views on entry. A loan on the parameter's own
+    // place says only that a value was derived through that variable, and an assignment to the variable drops it. The origin
+    // is an owner of its own, outside the function, so it travels with the value through every reborrow, call and
+    // assignment, and only a parameter given another value loses it. Its root is an ID below every local's, so a use
+    // that indexes the locals by a loan's root must tell the two apart (Stage-0's Loan.ForParameterOrigin).
+    private static int OriginRoot(int parameterId) => -2 - parameterId;
+
+    private static bool IsOriginRoot(int rootLocalId) => rootLocalId <= -2;
+
+    // The local that a place loan's root names: the parameter for an origin, else the root itself.
+    private static int NamedLocal(int rootLocalId) => IsOriginRoot(rootLocalId) ? -2 - rootLocalId : rootLocalId;
 
     private static void PreScanPatternBindingMutations(
         in MirFunc fn,
@@ -3094,7 +3111,7 @@ public static class OwnershipChecker
                 rejectedMoves.Set(opId, rejectedOwner + 1);
             }
             else if (rejectedMoves.Get(opId) <= 0 &&
-                CheckWriteOrMoveConflicts(plId, isMove: true, excludedCarrier, tok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: false))
+                CheckWriteOrMoveConflicts(plId, isMove: true, excludedCarrier, tok, emitDiags, in fn, in types, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: false))
             {
                 rejectedMoves.Set(opId, -(pl.LocalId + 1));
             }
@@ -3107,7 +3124,16 @@ public static class OwnershipChecker
 
         if (pl.ProjCount == 0)
         {
-            CopyLoansOfCarrier(pl.LocalId, in curLoans, ref outLoans);
+            MirLocal operandLocal = mir.Locals[fn.LocalStart + pl.LocalId];
+            bool movesParameter = isMove && (operandLocal.Flags & MirLocalFlags.IsParam) != 0 && operandLocal.Mode == PassMode.ByValue;
+            for (int i = 0; i < curLoans.Count; i++)
+            {
+                CarrierLoan held = curLoans[i];
+                if (held.CarrierId != pl.LocalId || held.LoanVal.Kind == LoanKinds.RefAccessPath) continue;
+                // A value moved out of a view parameter no longer borrows the parameter's place, only its origin.
+                if (movesParameter && held.LoanVal.Kind == LoanKinds.Place && held.LoanVal.RootLocalId == pl.LocalId) continue;
+                AddLoanUnique(held.LoanVal, ref outLoans);
+            }
         }
         else if (types.IsView(op.TypeId))
         {
@@ -3172,7 +3198,7 @@ public static class OwnershipChecker
 
         int excluded = dpl.ProjCount == 0 ? dpl.LocalId : -1;
         bool rejectedSharedAddress = throughShared || HasRejectedSharedMutationAddress(destPlaceId, in fn, in mir, in curLoans);
-        _ = CheckWriteOrMoveConflicts(destPlaceId, isMove: false, excluded, tok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: rejectedSharedAddress);
+        _ = CheckWriteOrMoveConflicts(destPlaceId, isMove: false, excluded, tok, emitDiags, in fn, in types, in mir, in curLoans, in liveAfter, ref diags, ignoreGuardLoan: rejectedSharedAddress);
         if (dpl.ProjCount > 0 && mir.Projs[dpl.ProjStart].Kind == MirProjKinds.Deref)
         {
             ActivateCarrierLoans(dpl.LocalId, ref curLoans);
@@ -3479,7 +3505,7 @@ public static class OwnershipChecker
                 if (moving.Kind == LoanKinds.Place &&
                     LoansOverlap(in moving, in loan, in mir))
                 {
-                    overlappingOwner = moving.RootLocalId;
+                    overlappingOwner = NamedLocal(moving.RootLocalId);
                     break;
                 }
             }
@@ -3646,6 +3672,7 @@ public static class OwnershipChecker
         Token tok,
         bool emitDiags,
         in MirFunc fn,
+        in TypeTable types,
         in MirModuleArena mir,
         in Vec<CarrierLoan> curLoans,
         in Vec<byte> liveAfter,
@@ -3657,10 +3684,11 @@ public static class OwnershipChecker
         bool writesWholeLocal = tpl.ProjCount == 0;
 
         MirLocal rootLoc = mir.Locals[fn.LocalStart + tpl.LocalId];
+        // Also one that holds no loan now, because its value was moved out or it views static data.
         bool isRebindingViewParam = !isMove && writesWholeLocal &&
             (rootLoc.Flags & MirLocalFlags.IsParam) != 0 &&
             rootLoc.Mode == PassMode.ByValue &&
-            HasAnyCarrierLoan(tpl.LocalId, in curLoans);
+            types.IsView(rootLoc.TypeId);
 
         var derefTargetLoans = new Vec<Loan>(4);
         bool throughCarrier = !isMove && tpl.ProjCount > 0 && (mir.Projs[tpl.ProjStart].Kind == MirProjKinds.Deref || HasAnyCarrierLoan(tpl.LocalId, in curLoans));
@@ -3887,7 +3915,7 @@ public static class OwnershipChecker
         for (int i = 0; i < rhsLoans.Count; i++)
         {
             Loan ln = rhsLoans[i];
-            if (ln.Kind != LoanKinds.Place) continue;
+            if (ln.Kind != LoanKinds.Place || IsOriginRoot(ln.RootLocalId)) continue;
             MirLocal rootLoc = mir.Locals[fn.LocalStart + ln.RootLocalId];
             if ((rootLoc.Flags & MirLocalFlags.IsTemp) != 0 &&
                 (rootLoc.Flags & MirLocalFlags.IsParam) == 0 &&
@@ -3933,9 +3961,13 @@ public static class OwnershipChecker
             }
             if (ln.Kind != LoanKinds.Place) continue;
 
-            MirLocal root = mir.Locals[fn.LocalStart + ln.RootLocalId];
-            if ((root.Flags & MirLocalFlags.IsParam) == 0 &&
-                isBorrowCarrier[ln.RootLocalId] != 0 &&
+            // A loan on a borrow carrier is a relay: a value derived through the carrier also holds what the carrier held then.
+            // For a by-value view parameter that is its own origin, or that of the value it was given since.
+            int rootId = NamedLocal(ln.RootLocalId);
+            MirLocal root = mir.Locals[fn.LocalStart + rootId];
+            if (!IsOriginRoot(ln.RootLocalId) &&
+                ((root.Flags & MirLocalFlags.IsParam) == 0 || root.Mode == PassMode.ByValue) &&
+                isBorrowCarrier[rootId] != 0 &&
                 !(returnsByRef && fi.ReturnTypeId == root.TypeId && (root.Flags & MirLocalFlags.IsRefLocal) == 0))
             {
                 continue;
@@ -3967,7 +3999,8 @@ public static class OwnershipChecker
                 diags.ReportTok(VibCodes.Unsupported, tok, "Cannot ref-assign stack-backed storage to an unscoped 'ref' or 'in' parameter."u8);
                 return;
             }
-            if (ln.Kind != LoanKinds.Place) continue;
+            // This is C#'s declaration rule on the named source; what the reference may outlive is checked at each return.
+            if (ln.Kind != LoanKinds.Place || IsOriginRoot(ln.RootLocalId)) continue;
 
             MirLocal root = mir.Locals[fn.LocalStart + ln.RootLocalId];
             if (types.Items[root.TypeId].Kind == TypeKinds.Class) continue;
