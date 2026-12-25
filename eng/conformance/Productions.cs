@@ -27,6 +27,10 @@ internal enum Anchor
     // every profile (release-7.1): switch statements and expressions over Option/Result mixing the union cases with
     // whole-union labels (`not`, `or`, `var`, guards); appended last so the numbering of the other anchors is unchanged
     UnionSwitch,
+
+    // every profile: whole families of growth, bounds, argument overlap, shared-place writes and linear exit paths
+    // (appended last so the numbering of the other anchors is unchanged)
+    Growth, Bounds, Overlap, SharedWrite, LinearExit,
 }
 
 internal delegate List<Stmt> Inner();
@@ -35,13 +39,14 @@ internal sealed partial class Gen
 {
     /// <summary>
     /// The default profile's anchors, in their original order. Release-7.1 appends <c>UnionSwitch</c> (switches over
-    /// Option/Result with whole-union labels); this changed the default schedule and every profile's stream once.
+    /// Option/Result with whole-union labels); this changed the default schedule and every profile's stream once, as did the
+    /// five family anchors after it.
     /// </summary>
     public static readonly Anchor[] DefaultAnchors =
     [
         Anchor.SwitchStmt, Anchor.SwitchExpr, Anchor.OutArg, Anchor.Underscore, Anchor.Const, Anchor.LocalFunc, Anchor.StructInit, Anchor.RefParams,
         Anchor.Collection, Anchor.CondArg, Anchor.Loop, Anchor.Using, Anchor.OptionResult, Anchor.Panic, Anchor.Arith, Anchor.PatternVar, Anchor.ClassInstance, Anchor.Banned,
-        Anchor.UnionSwitch,
+        Anchor.UnionSwitch, Anchor.Growth, Anchor.Bounds, Anchor.Overlap, Anchor.SharedWrite, Anchor.LinearExit,
     ];
 
     /// <summary>Anchors added by the extended profile (Span slicing, Option slots, [Mut] receivers, UTF-8 views, Std calls).</summary>
@@ -116,6 +121,11 @@ internal sealed partial class Gen
         Anchor.DeclCuts => PDeclCuts(inner),
         Anchor.ViewMove => PViewMove(inner),
         Anchor.UnionSwitch => PUnionSwitch(inner),
+        Anchor.Growth => PGrowth(inner),
+        Anchor.Bounds => PBounds(inner),
+        Anchor.Overlap => POverlap(inner),
+        Anchor.SharedWrite => PSharedWrite(inner),
+        Anchor.LinearExit => PLinearExit(inner),
         Anchor.SndSpan or Anchor.SndSlice or Anchor.SndView or Anchor.SndRefLocal or Anchor.SndOptRef or Anchor.SndOptMut or Anchor.SndRecv => PSnd(a, inner),
         _ => throw new InvalidOperationException(),
     };

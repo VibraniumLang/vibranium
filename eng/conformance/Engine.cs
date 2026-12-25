@@ -16,7 +16,7 @@ internal sealed record Disagreement(string Kind, string Frontends, string Ids, s
 }
 
 /// <summary>Which execution legs to run for a program.</summary>
-internal enum ExecPlan { None, O0, O0AndO3Asan, AsanO0AndO3 }
+internal enum ExecPlan { None, O0, O0AndO3Asan, AsanO0AndO3, AsanO0 }
 
 /// <summary>All oracle outputs for one program.</summary>
 internal sealed class Outcome
@@ -535,7 +535,7 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
         {
             o.Disagreements.Add(new("managed-crash", "managed", "exit" + managed.Exit, Norm(managed.Stderr.Split('\n')[0])));
         }
-        var legs = plan == ExecPlan.AsanO0AndO3
+        var legs = plan is ExecPlan.AsanO0AndO3 or ExecPlan.AsanO0
             ? new List<(string Name, bool Asan, int Opt, bool IsSelf)> { ("stage0-O0-asan", true, 0, false), ("self-O0-asan", true, 0, true) }
             : [("stage0-O0", false, 0, false), ("self-O0", false, 0, true)];
         if (plan is ExecPlan.O0AndO3Asan or ExecPlan.AsanO0AndO3)
