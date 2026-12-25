@@ -64,6 +64,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | In a generic method, re-pointing `ro` to something reached through `r` and then writing to `r`, after `ref Pair r = ref Choose<T>(ref p, in ro);` with `[return: LifetimeOf("s", "r")]` on the generic `Choose` | accepted | `VIB003` |
 | A user-defined `operator +=` on a field of a call result with a conditional right side (`Make().A += c ? 1 : 2`) | `VIB005` | accepted |
 | A `switch` expression over a value read through the `ref` indexer of a struct payload (`h.Value[0] switch { ... }`). Read it into a local first | `VIB004` | accepted |
+| A local `OptionMut` cursor that keeps its head while it steps on and then reads the head (`var cur = list.AsMut(); OptionMut<Node> head = cur; if (head is not Some<Node>(var n)) return; cur = n.Next.AsMut(); WriteLine(n.V);`) | `VIB003` | accepted |
 | `await` as the name of a local, parameter or member outside async code, which C# allows. `vib-stage2` keeps `await` reserved, so choose another name | accepted | `VIB000` |
 
 When both compilers reject a program, one of them can report an extra ID.
