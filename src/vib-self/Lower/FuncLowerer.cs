@@ -8755,15 +8755,13 @@ public static class FuncLowerer
 
     // In `Color.X`, where a value `Color` has the type `Color`, only a static member or nested type X
     // means the type. Anything else, an extension method included, is called on the value.
-    private static bool NamesStaticMember(int nameId, int declId, in AstArena ast, in Interner names)
+    private static bool NamesStaticMember(int nameId, int declId, int callerOwner, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
+        // Without a member name, as in a type test, the name stays the type.
+        if (nameId < 0) return true;
         if (DeclBinder.FindOwnerMember(nameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone)
-            return !DeclBinder.HasInstanceMember(nameId, declId, in ast, in names);
-        for (int t = 0; t < ast.Types.Count; t++)
-        {
-            if (ast.Types[t].OwnerDeclId == declId && ast.Types[t].NameId == nameId) return true;
-        }
-        return false;
+            return !DeclBinder.HasInstanceMember(nameId, declId, callerOwner, in ast, in names, in bctx);
+        return ast.GenericNestedTypes.Get(AstArena.NestedTypeKey(declId, nameId)).IsSome;
     }
 
     private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1);
@@ -8913,7 +8911,7 @@ public static class FuncLowerer
             if ((svti.Kind == TypeKinds.Enum || svti.Kind == TypeKinds.Struct || svti.Kind == TypeKinds.Class) && svti.C == 0)
             {
                 int candDecl = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (candDecl >= 0 && candDecl == svti.A && NamesStaticMember(memberHintNameId, candDecl, in ast, in names))
+                if (candDecl >= 0 && candDecl == svti.A && NamesStaticMember(memberHintNameId, candDecl, curOwner, in ast, in names, in bctx))
                 {
                     declId = candDecl;
                     concreteTypeId = shadowVarTid;
@@ -8938,10 +8936,12 @@ public static class FuncLowerer
         if (selected >= 0)
         {
             if (DeclBinder.ValueHidesTypeName(n.A, selected, in ast, in names, in bctx)) return false;
-            if (memberHintNameId >= 0 && DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind == DeclBinder.MemberProperty)
+            // A property or constant declared with its own type's name is that type only for a static member.
+            int kind = DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind;
+            if (memberHintNameId >= 0 && (kind == DeclBinder.MemberProperty || kind == DeclBinder.MemberField))
             {
                 int namesake = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (namesake >= 0 && !NamesStaticMember(memberHintNameId, namesake, in ast, in names)) return false;
+                if (namesake >= 0 && !NamesStaticMember(memberHintNameId, namesake, curOwner, in ast, in names, in bctx)) return false;
             }
         }
 

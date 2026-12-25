@@ -6653,10 +6653,26 @@ public static class DeclBinder
         return -1;
     }
 
-    public static bool HasInstanceMember(int nameId, int declId, in AstArena ast, in Interner names)
+    public static bool HasInstanceMember(int nameId, int declId, int callerOwnerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
-        int kind = FindOwnerMember(nameId, declId, DeclFlags.Static, 0, in ast, in names).Kind;
-        return kind == MemberField || kind == MemberProperty || kind == MemberMethod;
+        TypeDecl owner = ast.Types[declId];
+        for (int f = 0; f < owner.FieldCount; f++)
+        {
+            FieldDecl fld = ast.Fields[owner.FieldStart + f];
+            if (fld.NameId == nameId && (fld.Flags & (DeclFlags.Static | DeclFlags.IsCapturedPrimaryParam)) == 0 &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fld.Flags, in ast, in bctx)) return true;
+        }
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        int skip = DeclFlags.Static | DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
+        for (int m = 0; m < owner.FuncCount; m++)
+        {
+            FuncDecl fd = ast.Funcs[owner.FuncStart + m];
+            if ((fd.Flags & skip) != 0) continue;
+            int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
+            if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text) &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fd.Flags, in ast, in bctx)) return true;
+        }
+        return false;
     }
 
     // In `Name.X`, a field, property or primary parameter called Name is a value and not the type Name,

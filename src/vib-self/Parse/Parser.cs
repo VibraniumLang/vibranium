@@ -139,7 +139,11 @@ public static class Parser
         for (int i = 0; i < ast.Types.Count; i++)
         {
             TypeDecl td = ast.Types[i];
-            if (td.TypeParamCount != 0) continue;
+            if (td.TypeParamCount != 0)
+            {
+                if (td.OwnerDeclId >= 0) ast.GenericNestedTypes.Set(AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId), i);
+                continue;
+            }
             if (td.OwnerDeclId >= 0)
             {
                 long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
