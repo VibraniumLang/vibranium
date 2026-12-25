@@ -2638,7 +2638,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 ## §5 MIR drop elaboration, LLVM 18 lowering and runtime parity
 
 ### R5.1-target — v0.2 supports Linux x86_64 only
-- Quote (§5.1): v0.2 supports Linux x86_64 only. Linux aarch64 and other native targets are planned for v0.4 and are not implemented in v0.2.
+- Quote (§5.1): v0.2 supports Linux x86_64 only. Linux aarch64 is planned for v0.5 (see [ROADMAP-PROPOSAL.md](ROADMAP-PROPOSAL.md)); it and other native targets are not implemented in v0.2.
 - Kind: prose
 - Reason: Target statement; the test suite runs only on Linux x86_64 and there is no other target to reject.
 

@@ -262,7 +262,7 @@ Property patterns are not supported in Vibranium v0.2; Option and Result cases a
 | `Stdio` | `Stdio.WriteOut(ReadOnlySpan<byte> \| string)`, `Stdio.WriteErr(ReadOnlySpan<byte> \| string)` | `shared` byte-slice / `string` read; writes exact raw UTF-8 bytes to `stdout` (`fd 1`) or `stderr` (`fd 2`). | — |
 | `Prelude` / `Io` | `Write(ReadOnlySpan<byte>)`, `WriteLine(ReadOnlySpan<byte>)` | `shared` byte-slice read; writes raw UTF-8 bytes to `stdout` (plus `'\n'` for `WriteLine`). | — |
 | `Prelude` / `Io` / `System.Console` | `Write(...)`, `WriteLine(...)`, `WriteLine()` (`sbyte`, `byte`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `bool`, `string`) | `shared`/`Copy` value read; invariant ASCII decimal for signed/unsigned integers, `"True"`/`"False"` for `bool`, UTF-8 `string`, `'\n'`. | — |
-| `BCL Aliases (with Std)` | `MemoryExtensions.{SequenceEqual, StartsWith, EndsWith, IndexOf, LastIndexOf, Contains}<byte>`, `int.TryParse` / `long.TryParse(ReadOnlySpan<byte> \| string, out ...)` | Aliased when `Vibranium.Std` is referenced (`VIB000` under `--no-std`) to `ByteSpanExtensions.*` and `Bytes.TryParseInt32`/`TryParseInt64`. | — |
+| `BCL Aliases (with Std)` | `MemoryExtensions.{SequenceEqual, StartsWith, EndsWith, IndexOf, LastIndexOf, Contains}<byte>`, `int.TryParse` / `long.TryParse(ReadOnlySpan<byte> \| string, out ...)` | `LastIndexOf<byte>` exists only for a single `byte`: `span.LastIndexOf(": "u8)` is `VIB000`. Aliased when `Vibranium.Std` is referenced (`VIB000` under `--no-std`) to `ByteSpanExtensions.*` and `Bytes.TryParseInt32`/`TryParseInt64`. | — |
 | `VibraniumRuntime` | `Panic(string message)` | Reads `string`; diverges (`[DoesNotReturn]`), flushes `stdout`, writes UTF-8 panic to `stderr`, exits `101`. | `<message>` |
 
 #### Consuming & Branch-Sensitive Guard Rules
@@ -349,7 +349,7 @@ These implementation invariants are validated by source-diagnostic and managed/n
 ## 5. MIR Drop Elaboration, LLVM 18 Lowering & Runtime Parity
 
 ### 5.1 Target ABI, Layouts & Iterative Self-Recursive Drop
-- **64-Bit Target:** v0.2 supports Linux `x86_64` only. Linux `aarch64` and other native targets are planned for v0.4 and are not implemented in v0.2.
+- **64-Bit Target:** v0.2 supports Linux `x86_64` only. Linux `aarch64` is planned for v0.5 (see [`ROADMAP-PROPOSAL.md`](ROADMAP-PROPOSAL.md)); it and other native targets are not implemented in v0.2.
 - **Heap Allocation & Drop:** `class` instances allocate via `malloc(max(1, byte_size))` (`NULL` panics with `"out of memory"`). Dropping a `class` drops its `!Copy` fields and calls `free(ptr)`.
 - **Bounded-Stack Iterative Worklist Drop:** For all heap `class` graphs (single-child linked lists, multi-child trees such as `TreeNode`, and struct/union-wrapped recursive types), `vib` emits a **bounded-stack iterative worklist drop** (`[64 x { ptr, ptr }]` inline stack fast-path spilling to `malloc`/`realloc` when active frontier depth exceeds 64), reclaiming arbitrarily deep graphs in $O(1)$ C call-stack frames.
 - **Spans & Loops:** Never emit LLVM `nonnull` or `dereferenceable` attributes on `Span<T>` / `ReadOnlySpan<T>` data pointers (empty spans may carry null or dangling pointers). Never emit LLVM `mustprogress` on loops (side-effect-free infinite loops are defined non-termination in C#, not UB).

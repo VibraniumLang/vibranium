@@ -481,7 +481,7 @@ public sealed class Round12SelfX3Tests
             WriteLine(test);
             enum E { Neg = -1, Zero = 0, Pos = int.MaxValue }
             """, "False\n"];
-        // x3b-top-using-static (Opus P1-2)
+        // x3b-top-using-static
         yield return ["""
             using static C;
             int a = 1; int b = 2; ref int r = ref P(ref a, ref b); r = 9; WriteLine(a);
@@ -547,37 +547,37 @@ public sealed class Round12SelfX3Tests
                 }
             }
             """, "9\n"];
-        // x3c-opus-enum-in-pctor-class (Opus R2-1 witness 1)
+        // x3c enum in a primary-constructor class
         yield return ["""
             WriteLine((int)C.E.B + new C(5).V);
             sealed class C(int A) { const int A = 1; public int V = A; public enum E { X = 1, B = A + 1 } }
             """, "7\n"];
-        // x3c-opus-pctor-param-and-const (Opus R2-1 witness 2)
+        // x3c primary-constructor parameter and const
         yield return ["""
             WriteLine(new C(4).V); int a = 1; int b = 2; ref int r = ref C.P(ref a, ref b); r = 9; WriteLine(a);
             sealed class C(int K) { const string K = "x"; public int V = K; [return: LifetimeOf(K)] public static ref int P(ref int x, ref int y) => ref x; }
             """, "4\n9\n"];
-        // x3c-opus-struct-member (Opus R2-1 witness 3)
+        // x3c struct member
         yield return ["""
             int a = 1; int b = 2; ref int r = ref S.P(ref a, ref b); r = 9; WriteLine(a + new S(2).V);
             struct S(int K) { const string K = "x"; public int V = K; [return: LifetimeOf(K)] public static ref int P(ref int x, ref int y) => ref x; }
             """, "11\n"];
-        // x3c-opus-struct-member-localfn (Opus R2-1 witness 4)
+        // x3c struct member from a local function
         yield return ["""
             WriteLine(S.Run() + new S(2).V);
             struct S(int K) { const string K = "x"; public int V = K; public static int Run() { int a = 1; int b = 2; ref int r = ref P(ref a, ref b); r = 9; return a; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; } }
             """, "11\n"];
-        // x3c-opus-nested-outer-member (Opus R2-1 witness 5)
+        // x3c member of an outer type
         yield return ["""
             int a = 1; int b = 2; ref int r = ref O.I.P(ref a, ref b); r = 9; WriteLine(a + new O(2).V);
             sealed class O(int K) { const string K = "x"; public int V = K; public static class I { [return: LifetimeOf(K)] public static ref int P(ref int x, ref int y) => ref x; } }
             """, "11\n"];
-        // x3c-opus-case-label (control: const member wins in switch case)
+        // x3c-case-label (control: const member wins in switch case)
         yield return ["""
             WriteLine(C.F(3) + new C(5).V);
             sealed class C(int K) { const int K = 3; public int V = K; public static int F(int x) { switch (x) { case K: return 1; default: return 2; } } }
             """, "6\n"];
-        // x3c-opus-const-local (control: const member wins in local const)
+        // x3c-const-local (control: const member wins in local const)
         yield return ["""
             WriteLine(C.F() + new C(5).V);
             sealed class C(int K) { const int K = 3; public int V = K; public static int F() { const int L = K + 1; return L; } }
@@ -788,32 +788,32 @@ public sealed class Round12SelfX3Tests
                 }
             }
             """, "CS9110", "VIB000"];
-        // x3b-opus-m-local-after-class
+        // x3b-m-local-after-class
         yield return ["""
             WriteLine(C.Run());
             static class C { const string K = "x"; public static int Run() { int a = 1; int b = 2; ref int r = ref P(ref a, ref b); r = 9; return a; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; const string K = "y"; } }
             """, "CS0844", "VIB000"];
-        // x3b-opus-m-nested-block-after-2
+        // x3b-m-nested-block-after-2
         yield return ["""
             WriteLine(C.Run());
             static class C { const string K = "x"; public static int Run() { int a = 1; int b = 2; { ref int r = ref P(ref a, ref b); r = 9; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; } const string K = "y"; return a; } }
             """, "CS0844", "VIB000"];
-        // x3b-opus-m-for-var
+        // x3b-m-for-var
         yield return ["""
             WriteLine(C.Run());
             static class C { const string K = "x"; public static int Run() { int a = 1; int b = 2; for (int K = 0; K < 1; K++) { ref int r = ref P(ref a, ref b); r = 9; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; } return a; } }
             """, "CS1503", "VIB000"];
-        // x3b-opus-foreach-var
+        // x3b-foreach-var
         yield return ["""
             WriteLine(C.Run());
             static class C { const string K = "x"; public static int Run() { int a = 1; int b = 2; Span<int> s = [1]; foreach (var K in s) { ref int r = ref P(ref a, ref b); r = 9; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; } return a; } }
             """, "CS1503", "VIB000"];
-        // x3b-opus-m-out-var
+        // x3b-m-out-var
         yield return ["""
             WriteLine(C.Run());
             static class C { const string K = "x"; public static int Run() { int a = 1; int b = 2; bool ok = int.TryParse("5", out int K); ref int r = ref P(ref a, ref b); r = 9; return a + K - 5; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; } }
             """, "CS1503", "VIB000"];
-        // x3b-opus-m-param-named-K
+        // x3b-m-param-named-K
         yield return ["""
             WriteLine(C.Run(0));
             static class C { const string K = "x"; public static int Run(int K) { int a = 1; int b = 2; ref int r = ref P(ref a, ref b); r = 9; return a + K; [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x; } }
@@ -937,12 +937,12 @@ public sealed class Round12SelfX3Tests
             [return: LifetimeOf(K)] static ref int P(ref int x, ref int y) => ref x;
             static class C { private const string K = "x"; }
             """, "CS0122", "VIB000"];
-        // x3c-opus-const-field-init (primary-ctor param wins in own const initializer)
+        // x3c-const-field-init (primary-ctor param wins in own const initializer)
         yield return ["""
             WriteLine(C.J + new C(5).V);
             sealed class C(int K) { const int K = 3; public const int J = K + 1; public int V = K; }
             """, "CS9105", "VIB000"];
-        // x3c-opus-pctor-param-outer-const (primary-ctor param shadows outer type const when own type has no member)
+        // x3c-pctor-param-outer-const (primary-ctor param shadows outer type const when own type has no member)
         yield return ["""
             int a = 1; int b = 2; ref int r = ref O.I.P(ref a, ref b); r = 9; WriteLine(a + new O.I(3).V);
             static class O { const string K = "x"; public sealed class I(int K) { public int V = K; [return: LifetimeOf(K)] public static ref int P(ref int x, ref int y) => ref x; } }

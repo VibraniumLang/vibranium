@@ -2,7 +2,7 @@
 
 This page lists what can surprise you when you use v0.2, and what to do about it. [`SPEC.md`](SPEC.md) defines the language, and [`ROADMAP.md`](ROADMAP.md) lists the features v0.2 leaves out on purpose.
 
-`vib` is the Stage-0 compiler. `vib-stage2` is the self-hosted compiler. Please report any program that a compiler accepts and that then gives a wrong result, any `Internal compiler error` message, and any `panic:` from `vib-stage2` itself that is not an implementation limit.
+`vib` is the Stage-0 compiler. `vib-stage2` is the self-hosted compiler. Please report any program that a compiler accepts and that then gives a wrong result, any `Internal compiler error` message, and any `panic:` from `vib-stage2` itself that is not an implementation limit. Report them in the [issue tracker](https://github.com/VibraniumLang/vibranium/issues).
 
 ## Building and running
 
@@ -20,7 +20,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 
 ## Changes that are lost
 
-- **Changing a payload through `.Value` or `.Error`.** On a `Some<T>`, `Ok<T>` or `Err<E>` whose payload is a struct of your own or a `Vibranium.Std` struct such as `StringBuf`, calling a method that is not `readonly` on the payload (`some.Value.Bump()`), or on a struct field of it (`some.Value.Items.Add(1)`), works on a copy, so the change is lost. Every compiler accepts this, although [§3.1](SPEC.md#31-receiver-mutability-defensive-copy-ban--body-verification-vib004) of the specification says `VIB004`; only a change of a `Vec<T>` payload itself (`some.Value.Add(1)`) gets it. Change a local and wrap it again: `var c = some.Value; c.Bump(); some = Some(c);`.
+- **Changing a payload through `.Value` or `.Error`.** On a `Some<T>`, `Ok<T>` or `Err<E>` whose payload is a struct of your own or a `Vibranium.Std` struct such as `StringBuf`, calling a method that is not `readonly` on the payload (`some.Value.Bump()`), or on a struct field of it (`some.Value.Items.Add(1)`), works on a copy, so the change is lost. Every compiler accepts this, although [§3.1](SPEC.md#31-receiver-mutability-defensive-copy-ban--body-verification-vib004) of the specification says `VIB004`; only a change of a `Vec<T>` payload itself (`some.Value.Add(1)`) gets it. Change a local and wrap it again: `var c = some.Value; c.Bump(); some = Some(c);`. For a payload that owns memory, such as a `StringBuf`, `.Value` also consumes the wrapper ([§3.5](SPEC.md#35-fail-closed-vibraniumcore--span-intrinsic-contract-vib000-vib001-vib005-vib006)), so the call is its last use: using the wrapper again is `VIB001`.
 
 ## Safe code that every compiler rejects
 

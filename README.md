@@ -167,6 +167,8 @@ Program.cs(8,11): error VIB001: Use of moved value 'a'.
 Program.cs(12,8): error VIB006: Linear IDisposable resource 'log' must be bound with 'using var' or moved/disposed on all paths.
 ```
 
+The paths above are shortened: `vib` prints each file's full path, and `vib-stage2` prints a file as you typed it, or joined to the manifest's directory.
+
 ### 3. Exact-Once Linear `IDisposable` Handles (`VIB006`)
 Unlike garbage-collected C# (where omitting `using` leaks OS descriptors until finalization) or Rust (where `std::mem::forget` is safe), Vibranium treats every `class R : IDisposable` (`File`, `TcpListener`, `TcpStream`) — plus L1 fallible wrappers `Option<R>` and `Result<R, E>` — as **statically linear**:
 
@@ -300,7 +302,9 @@ The [invalid-program mutation oracle](docs/MUTATION.md) separately tests how `vi
 
 ### Prerequisites (Linux `x86_64` / WSL2)
 - **`.NET 11.0.100` SDK** (pinned in `global.json`)
-- **LLVM 18 / Clang 18** (`clang-18`, `opt-18`, and `libclang-rt-18-dev` for ASan/LSan verification)
+- **LLVM 18 / Clang 18**: the packages `clang-18`, `llvm-18` (for `opt-18`) and `libclang-rt-18-dev` (for ASan/LSan)
+- **glibc 2.33 or newer**, for native programs that use `Vibranium.Std`
+- **`binutils`** (`readelf`, `nm`) for the bootstrap, and **`python3`** for the tests and the bootstrap's benchmark
 - **Lean 4 (`v4.35.0`)** via `elan` *(optional — only needed to re-verify `formal/`)*
 
 ### Build, Check & Run Across Both Worlds
@@ -323,14 +327,94 @@ dotnet run --project samples/demo/Demo.csproj --no-build   # same source on .NET
 # 5. Inspect verified textual LLVM 18 IR directly
 dotnet run --project src/vib/vib.csproj --no-build -- emit-ll samples/demo/Program.cs -o ./demo.ll
 
-# 6. Build vib-stage1 & vib-stage2 and verify the Triple-Identity fixed point
-./eng/bootstrap/bootstrap.sh
+# 6. Build vib-stage1 & vib-stage2, verify the Triple-Identity fixed point and keep the binaries
+OUT_DIR=./artifacts/bootstrap ./eng/bootstrap/bootstrap.sh --skip-benchmark
+./artifacts/bootstrap/vib-stage2 build samples/demo/Program.cs --sysroot src -o ./demo-stage2
+./demo-stage2
 
 # 7. (Optional) Re-check all mechanized Lean 4 proofs from scratch (0 sorry)
 cd formal && lake build && lake exe vibranium-formal-verify
 ```
 
-CLI synopsis: `vib <check|emit-ll|build|run> <path...> [-o output] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]`
+Without `OUT_DIR` the bootstrap deletes what it built. Without `--skip-benchmark` it also times the compilers, which takes several minutes more.
+
+### Calling `vib` and `vib-stage2`
+
+After steps 1 and 6, run this in the repository root to call both compilers from any directory:
+
+```bash
+export VIBRANIUM="$PWD"
+vib() { dotnet "$VIBRANIUM/src/vib/bin/Debug/net11.0/vib.dll" "$@"; }
+vib-stage2() { "$VIBRANIUM/artifacts/bootstrap/vib-stage2" "$@"; }
+```
+
+Outside the repository, `vib-stage2` needs `--sysroot "$VIBRANIUM/src"`.
+
+### Command Line
+
+```text
+vib        <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]
+vib-stage2 <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--no-std] [-- args...]
+```
+
+| | `vib` | `vib-stage2` |
+| :--- | :--- | :--- |
+| Default optimisation | `-O3` | `-O2` |
+| `build` without `-o` | a new file in the temporary directory; the path is printed | a file in the current directory, named as below |
+| `--shared-noalias` | yes | no |
+
+`vib-stage2` names the binary after the first input, without `.cs`, `.csproj` or `.manifest`. For `vib.manifest` or a directory it takes the directory's name. It adds `.out` if a directory already has that name. Neither compiler writes an output over one of the program's own input files.
+
+Exit codes: `0` success (`run` returns the program's own code); `1` the program is rejected or a step failed; `2` a usage error, including an output that is an input; `101` `vib-stage2` reached an [implementation limit](docs/SPEC.md#55-implementation-limits). When clang fails, `vib-stage2` returns clang's exit code and `vib` returns `1`.
+
+### Inputs: Files, Directories, Projects and Manifests
+
+| Input | `vib` compiles | `vib-stage2` compiles |
+| :--- | :--- | :--- |
+| `.cs` files | those files and `Vibranium.Std` | those files and `Vibranium.Std` |
+| A manifest (`vib.manifest` or `*.manifest`), or a directory with a `vib.manifest`, alone | what the manifest lists | what the manifest lists and `Vibranium.Std` |
+| A `.csproj` with a `vib.manifest` beside it, alone | what the manifest lists and `Vibranium.Std` | what the manifest lists and `Vibranium.Std` |
+| A directory or `.csproj` without a `vib.manifest` | every `*.cs` below the directory and `Vibranium.Std`, without `bin/` and `obj/` of that directory and of projects below it | nothing: it refuses, because it cannot list a directory |
+
+`Vibranium.Core` is always there, and `--no-std` leaves `Vibranium.Std` out. Neither compiler reads anything from the `.csproj` itself.
+
+A manifest is a text file with one directive per line. Empty lines and lines that start with `#` are ignored. Paths are relative to the manifest's directory.
+
+```text
+# vib.manifest, in a directory beside the repository's
+unit app
+use ../vibranium/src/Vibranium.Std
+source Program.cs
+source Shapes/Circle.cs
+```
+
+- `unit app`: the kind of unit. Your own units are `app`; `core` and `std` are reserved for the `--sysroot` manifests.
+- `source <file>`: one C# file of the program.
+- `use <directory or .manifest file>`: also take another unit's sources. A directory means its `vib.manifest`.
+
+For a manifest input, `vib` adds `Vibranium.Std` only through a `use` line like the one above. `vib-stage2` adds it by itself. Where the line is there, `vib-stage2` needs a `--sysroot` that spells the same path: here `--sysroot ../vibranium/src`, run in the manifest's directory.
+
+### Your Own Project
+
+A project outside the repository imports `Vibranium.App.props` and references the two libraries and the Analyzer. With the repository cloned next to your project's directory, `App/App.csproj` is:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <Import Project="../vibranium/Vibranium.App.props" />
+  <ItemGroup>
+    <ProjectReference Include="../vibranium/src/Vibranium.Core/Vibranium.Core.csproj" />
+    <ProjectReference Include="../vibranium/src/Vibranium.Std/Vibranium.Std.csproj" />
+    <ProjectReference Include="../vibranium/src/Vibranium.Analyzer/Vibranium.Analyzer.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>
+```
+
+Keep the `<Import>` below your own properties: `App.props` turns `ImplicitUsings` off, and a property set after the import wins and brings back `System.IO.File`, which clashes with `Vibranium.Std.File`. `dotnet run` runs the program on .NET; `vib build Program.cs -o app` compiles it natively.
 
 ---
 

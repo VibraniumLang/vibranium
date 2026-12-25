@@ -7,6 +7,22 @@ using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
 using Vibranium.Frontend.Roslyn;
 
+if (args.Length > 0 && args[0] is "--help" or "-h" or "help")
+{
+    PrintUsage();
+    return 0;
+}
+if (args.Length > 0 && args[0] is "--version" or "version")
+{
+    Console.WriteLine("vib 0.2.0");
+    return 0;
+}
+if (args.Length > 0 && args[0] is not ("check" or "emit-ll" or "emit-llvm" or "build" or "run"))
+{
+    Console.Error.WriteLine($"vib: unknown command '{args[0]}'");
+    PrintUsage();
+    return 2;
+}
 if (args.Length < 2)
 {
     PrintUsage();
@@ -48,6 +64,9 @@ for (int i = 1; i < args.Length; i++)
         case "--sysroot" when i + 1 < args.Length:
             sysrootPath = args[++i];
             break;
+        case "-o" or "--emit-ll" or "--cc" or "--sysroot":
+            Console.Error.WriteLine($"vib: missing argument after '{args[i]}'");
+            return 2;
         case "-O0":
             optLevel = 0;
             break;
@@ -88,10 +107,29 @@ if (inputPaths.Count == 0)
 
 try
 {
+    var inputFiles = new List<string>(inputPaths);
     var compilation = VibraniumCompilerDriver.CreateCompilationFromPaths(
         inputPaths,
         includeStd: includeStd,
-        sysroot: sysrootPath);
+        sysroot: sysrootPath,
+        inputFiles: inputFiles);
+
+    // An output that is one of the inputs would destroy it, so it is refused before any work.
+    if (command != "check")
+    {
+        foreach (var tree in compilation.SyntaxTrees)
+        {
+            inputFiles.Add(tree.FilePath);
+        }
+        foreach (string? output in new[] { outputPath, emitLlPath })
+        {
+            if (output is not null && IsInput(output, inputFiles))
+            {
+                Console.Error.WriteLine($"vib: output path '{output}' is one of the program's inputs");
+                return 2;
+            }
+        }
+    }
 
     if (command == "check")
     {
@@ -265,7 +303,24 @@ static bool IsReplaceable(string path) =>
     (!File.Exists(path) && !Directory.Exists(path)) ||
     Process.Run("/usr/bin/test", new[] { "-f", Path.GetFullPath(path) }).ExitCode == 0;
 
+// `-ef` compares the files themselves, links followed, so any spelling of an input is caught.
+static bool IsInput(string output, List<string> inputFiles)
+{
+    var arguments = new List<string>
+    {
+        "-c",
+        "out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; done; exit 0",
+        "sh",
+        Path.GetFullPath(output),
+    };
+    foreach (string file in inputFiles)
+    {
+        arguments.Add(Path.GetFullPath(file));
+    }
+    return Process.Run("/bin/sh", arguments.ToArray()).ExitCode != 0;
+}
+
 static void PrintUsage()
 {
-    Console.Error.WriteLine("Usage: vib <check|emit-ll|build|run> <path...> [-o output] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]");
+    Console.Error.WriteLine("Usage: vib <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-O0..-O3] [--cc clang] [--sysroot dir] [--asan] [--shared-noalias] [--no-std] [-- args...]");
 }

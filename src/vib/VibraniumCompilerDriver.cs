@@ -53,7 +53,8 @@ public static class VibraniumCompilerDriver
         IReadOnlyList<string> inputPaths,
         string assemblyName = "VibraniumProgram",
         bool includeStd = true,
-        string? sysroot = null)
+        string? sysroot = null,
+        ICollection<string>? inputFiles = null)
     {
         if (inputPaths is null || inputPaths.Count == 0)
         {
@@ -85,7 +86,7 @@ public static class VibraniumCompilerDriver
 
         if (rootManifestPath is not null)
         {
-            return CreateCompilationFromManifest(rootManifestPath, parseOptions, assemblyName, includeStd, sysroot);
+            return CreateCompilationFromManifest(rootManifestPath, parseOptions, assemblyName, includeStd, sysroot, inputFiles);
         }
 
         string? officialStdDir = ResolveVibraniumStdSourceDirectory(firstFullPath, sysroot);
@@ -131,7 +132,7 @@ public static class VibraniumCompilerDriver
             string stdManifest = Path.Combine(officialStdDir, "vib.manifest");
             if (File.Exists(stdManifest))
             {
-                var stdUnits = LoadManifestClosure(stdManifest);
+                var stdUnits = LoadUnits(stdManifest, inputFiles);
                 AddManifestUnitsWithTrust(
                     stdUnits,
                     officialStdDir,
@@ -163,7 +164,7 @@ public static class VibraniumCompilerDriver
                         string projManifest = Path.Combine(projDir, "vib.manifest");
                         if (File.Exists(projManifest))
                         {
-                            var units = LoadManifestClosure(projManifest);
+                            var units = LoadUnits(projManifest, inputFiles);
                             AddManifestUnitsWithTrust(
                                 units,
                                 officialStdDir,
@@ -205,6 +206,23 @@ public static class VibraniumCompilerDriver
             officialStdTrees,
             trustedStdDirectory: officialStdDir);
         return compilation;
+    }
+
+    private static IReadOnlyList<VibraniumManifestUnit> LoadUnits(string manifestPath, ICollection<string>? inputFiles)
+    {
+        var units = LoadManifestClosure(manifestPath);
+        if (inputFiles is not null)
+        {
+            foreach (var unit in units)
+            {
+                inputFiles.Add(unit.ManifestPath);
+                foreach (string fragment in unit.NativeFragments)
+                {
+                    inputFiles.Add(fragment);
+                }
+            }
+        }
+        return units;
     }
 
     public static IReadOnlyList<VibraniumManifestUnit> LoadManifestClosure(string manifestPath)
@@ -345,10 +363,11 @@ public static class VibraniumCompilerDriver
         CSharpParseOptions parseOptions,
         string assemblyName,
         bool includeStd,
-        string? sysroot)
+        string? sysroot,
+        ICollection<string>? inputFiles)
     {
         string? officialStdDir = ResolveVibraniumStdSourceDirectory(rootManifestPath, sysroot);
-        var units = LoadManifestClosure(rootManifestPath);
+        var units = LoadUnits(rootManifestPath, inputFiles);
         var rootUnit = units[units.Count - 1];
         bool isCompilingStdItself =
             string.Equals(rootUnit.UnitKind, "std", StringComparison.Ordinal) &&
@@ -571,6 +590,7 @@ public static class VibraniumCompilerDriver
             {
                 return srcCandidate;
             }
+            throw new InvalidOperationException($"no Vibranium.Std directory under --sysroot '{sysroot}'");
         }
 
         string?[] roots =
@@ -635,14 +655,28 @@ public static class VibraniumCompilerDriver
     {
         foreach (string file in Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
         {
-            string rel = Path.GetRelativePath(dir, file);
-            if (rel.StartsWith("bin" + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-                rel.StartsWith("obj" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            if (IsBuildOutput(dir, Path.GetRelativePath(dir, file)))
             {
                 continue;
             }
             AddSourceFileOnce(file, parseOptions, trees, addedTreesByPath);
         }
+    }
+
+    // `bin` and `obj` of the directory itself, and of every project below it.
+    private static bool IsBuildOutput(string dir, string relativePath)
+    {
+        string[] parts = relativePath.Split(Path.DirectorySeparatorChar);
+        string parent = dir;
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            if (parts[i] is "bin" or "obj" && (i == 0 || Directory.EnumerateFiles(parent, "*.csproj").Any()))
+            {
+                return true;
+            }
+            parent = Path.Combine(parent, parts[i]);
+        }
+        return false;
     }
 
     private static List<MetadataReference> GetPlatformAndCoreReferences()

@@ -108,7 +108,7 @@ Vibranium's OS surface in `Vibranium.Std` goes through **17 `[Native]` leaf func
 | Target Triple | Native Backing | Artifact Profile |
 |---|---|---|
 | `x86_64-pc-linux-gnu` | System `libc.so.6` | ~18–25 KB standalone ELF (shipped in `v0.2`) |
-| `aarch64-unknown-linux-gnu` | System `libc.so.6` | Planned for `v0.4`; no native size measurement yet |
+| `aarch64-unknown-linux-gnu` | System `libc.so.6` | Planned; `v0.5` in [`ROADMAP-PROPOSAL.md`](ROADMAP-PROPOSAL.md). No native size measurement yet |
 | `aarch64-apple-darwin` / `x86_64-apple-darwin` | macOS `libSystem.B.dylib` | Size goal: ~20–28 KB standalone Mach-O binary |
 | `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc` | Win32 (`kernel32`, `ws2_32`) + `ucrtbase.dll` | Size goal: ~22–30 KB standalone `.exe` |
 | `wasm32-unknown-unknown` / `wasm32-wasip2` | LLVM 18 `wasm32` + lightweight bump/free-list allocator + JS host imports | Size goal: **~10–25 KB `.wasm`**; compression and framework comparisons unmeasured |

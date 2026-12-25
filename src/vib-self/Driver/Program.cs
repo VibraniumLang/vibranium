@@ -166,6 +166,16 @@ if (!ManifestLoader.LoadInputs(
     return 1;
 }
 
+// An output that is one of the inputs would destroy it, so it is refused before any work.
+var requested = new StringBuf(128);
+if (hasOutPath) requested.Append(cliPool.Get(outPath));
+else if (mode == 2) DeriveDefaultExePath(cliPool.Get(inputs[0]), ref requested);
+if (mode != 0)
+{
+    if (requested.Length > 0 && IsInput(requested.AsUtf8(), in inputs, in cliPool, in sources, in bundle)) return 2;
+    if (hasEmitLlPath && IsInput(cliPool.Get(emitLlPath), in inputs, in cliPool, in sources, in bundle)) return 2;
+}
+
 // Phase 1: Lexing
 var diags = new DiagnosticBag(32);
 var names = new Interner(512);
@@ -271,16 +281,6 @@ var binPathBuf = new StringBuf(128);
 
 if (mode == 2)
 {
-    var requested = new StringBuf(128);
-    if (hasOutPath)
-    {
-        requested.Append(cliPool.Get(outPath));
-    }
-    else
-    {
-        DeriveDefaultExePath(cliPool.Get(inputs[0]), ref requested);
-    }
-
     // One spelling for the destination check, the private directory and the rename, normalized as `Fs` does it.
     if (!PathText.Normalize(requested.AsUtf8(), ref binPathBuf))
     {
@@ -305,10 +305,22 @@ var stagedBinBuf = new StringBuf(128);
 stagedBinBuf.Append(stageDir.AsUtf8());
 stagedBinBuf.Append("/out.bin"u8);
 
-var resolvedCc = new StringBuf(64);
-ResolveCcExecutable(cliPool.Get(ccPath), ref resolvedCc);
+// A compiler given by name is looked up on the PATH, which `env` does; an absolute path is started as it is.
+ReadOnlySpan<byte> cc = cliPool.Get(ccPath);
+bool searchCc = cc.Length == 0 || cc[0] != (byte)'/';
+var ccProgram = new StringBuf(64);
+if (searchCc) ccProgram.Append("/usr/bin/env"u8);
+else ccProgram.Append(cc);
 
-var clangCmd = new Command(resolvedCc.AsUtf8());
+// Messages name the compiler as it was asked for.
+ReadOnlySpan<byte> ccName = Bytes.Eq(cc, "/usr/bin/clang-18"u8) ? "clang-18"u8 : cc;
+
+var clangCmd = new Command(ccProgram.AsUtf8());
+if (searchCc)
+{
+    clangCmd.Arg("--"u8);
+    clangCmd.Arg(cc);
+}
 clangCmd.Arg("-Wno-override-module"u8);
 clangCmd.Arg(cliPool.Get(optFlag));
 if (asan)
@@ -321,7 +333,7 @@ clangCmd.Arg("-o"u8);
 clangCmd.Arg(stagedBinBuf.AsUtf8());
 
 // Every path from here on reaches the removal of the private directory.
-int status = LinkStaged(llPathBuf.AsUtf8(), irBytes, in clangCmd, stagedBinBuf.AsUtf8());
+int status = LinkStaged(llPathBuf.AsUtf8(), irBytes, in clangCmd, ccName, searchCc, stagedBinBuf.AsUtf8());
 
 if (status == 0 && mode == 2)
 {
@@ -407,7 +419,13 @@ static bool ReserveStageDirectory(ReadOnlySpan<byte> binPath, ref StringBuf stag
 }
 
 // Writes the IR into the private directory and links it there: 0 with a nonempty binary, else clang's status or 1.
-static int LinkStaged(ReadOnlySpan<byte> llPath, ReadOnlySpan<byte> irBytes, in Command clangCmd, ReadOnlySpan<byte> stagedBin)
+static int LinkStaged(
+    ReadOnlySpan<byte> llPath,
+    ReadOnlySpan<byte> irBytes,
+    in Command clangCmd,
+    ReadOnlySpan<byte> cc,
+    bool searchCc,
+    ReadOnlySpan<byte> stagedBin)
 {
     if (Fs.WriteAllBytes(llPath, irBytes).IsErr(out _, out var writeLlErr))
     {
@@ -418,12 +436,25 @@ static int LinkStaged(ReadOnlySpan<byte> llPath, ReadOnlySpan<byte> irBytes, in 
     var clangRes = Process.Run(in clangCmd);
     if (clangRes.IsErr(out int clangRc, out var spawnErr))
     {
-        ReportIoError("failed to invoke clang-18"u8, spawnErr.Error);
+        var invoke = new StringBuf(64);
+        invoke.Append("failed to invoke "u8);
+        invoke.Append(cc);
+        ReportIoError(invoke.AsUtf8(), spawnErr.Error);
+        return 1;
+    }
+    // 127 is `env` saying that it found no such program.
+    if (searchCc && clangRc == 127)
+    {
+        Stdio.WriteErr("vib: failed to invoke "u8);
+        Stdio.WriteErr(cc);
+        Stdio.WriteErr(" (NotFound)\n"u8);
         return 1;
     }
     if (clangRc != 0)
     {
-        Stdio.WriteErr("vib: clang-18 exited with code "u8);
+        Stdio.WriteErr("vib: "u8);
+        Stdio.WriteErr(cc);
+        Stdio.WriteErr(" exited with code "u8);
         var rcBuf = new StringBuf(16);
         rcBuf.AppendInt(clangRc);
         rcBuf.AppendLine();
@@ -432,7 +463,9 @@ static int LinkStaged(ReadOnlySpan<byte> llPath, ReadOnlySpan<byte> irBytes, in 
     }
     if (!TestPath("-s"u8, stagedBin))
     {
-        Stdio.WriteErr("vib: clang-18 exited with code 0 but wrote no binary\n"u8);
+        Stdio.WriteErr("vib: "u8);
+        Stdio.WriteErr(cc);
+        Stdio.WriteErr(" exited with code 0 but wrote no binary\n"u8);
         return 1;
     }
     return 0;
@@ -485,61 +518,109 @@ static bool Succeeds(in Command tool)
     return code == 0;
 }
 
-static void ResolveCcExecutable(ReadOnlySpan<byte> rawCc, ref StringBuf outPath)
-{
-    if (rawCc.Length > 0 && rawCc[0] == (byte)'/')
-    {
-        outPath.Append(rawCc);
-        return;
-    }
-    if (Bytes.Eq(rawCc, "clang-18"u8))
-    {
-        outPath.Append("/usr/bin/clang-18"u8);
-        return;
-    }
-    if (Bytes.Eq(rawCc, "clang"u8))
-    {
-        outPath.Append("/usr/bin/clang"u8);
-        return;
-    }
-    outPath.Append("/usr/bin/"u8);
-    outPath.Append(rawCc);
-}
-
+// The binary is named after the first input: `.cs`, `.manifest` and `.csproj` are dropped, and `vib.manifest` or a
+// directory gives the directory's name. Where that name is a directory, `.out` is added.
 static void DeriveDefaultExePath(ReadOnlySpan<byte> firstInput, ref StringBuf outBin)
 {
-    int slash = -1;
-    for (int k = 0; k < firstInput.Length; k++)
+    int length = firstInput.Length;
+    while (length > 1 && firstInput[length - 1] == (byte)'/') length -= 1;
+    ReadOnlySpan<byte> input = firstInput.Slice(0, length);
+    int slash = Bytes.LastIndexOfByte(input, (byte)'/');
+    ReadOnlySpan<byte> baseName = input.Slice(slash + 1, length - slash - 1);
+    if (Bytes.Eq(baseName, "vib.manifest"u8))
     {
-        if (firstInput[k] == (byte)'/') slash = k;
+        if (slash < 0) AppendDirectoryName("."u8, ref outBin);
+        else AppendDirectoryName(input.Slice(0, slash + 1), ref outBin);
     }
-    ReadOnlySpan<byte> baseName = slash >= 0 ? firstInput.Slice(slash + 1, firstInput.Length - slash - 1) : firstInput;
-    if (Bytes.Eq(baseName, "vib.manifest"u8) && slash > 0)
+    else if (baseName.Length == 0 || Bytes.Eq(baseName, "."u8) || Bytes.Eq(baseName, ".."u8))
     {
-        ReadOnlySpan<byte> parent = firstInput.Slice(0, slash);
-        int pSlash = -1;
-        for (int k = 0; k < parent.Length; k++)
-        {
-            if (parent[k] == (byte)'/') pSlash = k;
-        }
-        baseName = pSlash >= 0 ? parent.Slice(pSlash + 1, parent.Length - pSlash - 1) : parent;
-    }
-    else if (baseName.Length > 3 &&
-             baseName[baseName.Length - 3] == (byte)'.' &&
-             baseName[baseName.Length - 2] == (byte)'c' &&
-             baseName[baseName.Length - 1] == (byte)'s')
-    {
-        baseName = baseName.Slice(0, baseName.Length - 3);
-    }
-
-    if (baseName.Length == 0 || Bytes.Eq(baseName, "."u8))
-    {
-        outBin.Append("a.out"u8);
+        AppendDirectoryName(input, ref outBin);
     }
     else
     {
-        outBin.Append(baseName);
+        outBin.Append(baseName.Slice(0, baseName.Length - SourceSuffixLength(baseName)));
     }
+
+    if (outBin.Length == 0) outBin.Append("a.out"u8);
+    else if (TestPath("-d"u8, outBin.AsUtf8())) outBin.Append(".out"u8);
+}
+
+static int SourceSuffixLength(ReadOnlySpan<byte> name)
+{
+    if (name.Length > 3 && ManifestLoader.EndsWith(name, ".cs"u8)) return 3;
+    if (name.Length > 7 && ManifestLoader.EndsWith(name, ".csproj"u8)) return 7;
+    if (name.Length > 9 && ManifestLoader.EndsWith(name, ".manifest"u8)) return 9;
+    return 0;
+}
+
+// Appends the directory's own name, or nothing where it has none. `.` and `..` don't say it, so the shell is asked,
+// which answers through a file in a private directory.
+static void AppendDirectoryName(ReadOnlySpan<byte> directory, ref StringBuf outName)
+{
+    int length = directory.Length;
+    while (length > 1 && directory[length - 1] == (byte)'/') length -= 1;
+    ReadOnlySpan<byte> trimmed = directory.Slice(0, length);
+    int slash = Bytes.LastIndexOfByte(trimmed, (byte)'/');
+    ReadOnlySpan<byte> last = trimmed.Slice(slash + 1, length - slash - 1);
+    if (!Bytes.Eq(last, "."u8) && !Bytes.Eq(last, ".."u8))
+    {
+        outName.Append(last);
+        return;
+    }
+
+    var scratch = new StringBuf(128);
+    if (!ReserveStageDirectory("/tmp/name"u8, ref scratch)) return;
+    var answer = new StringBuf(128);
+    answer.Append(scratch.AsUtf8());
+    answer.Append("/pwd"u8);
+    var shell = new Command("/bin/sh"u8);
+    shell.Arg("-c"u8);
+    shell.Arg("unset CDPATH; cd -- \"$1\" && pwd -P > \"$2\""u8);
+    shell.Arg("sh"u8);
+    shell.Arg(directory);
+    shell.Arg(answer.AsUtf8());
+    if (Succeeds(in shell)) AppendLastName(answer.AsUtf8(), ref outName);
+    RemoveScratch(scratch.AsUtf8());
+}
+
+static void AppendLastName(ReadOnlySpan<byte> answer, ref StringBuf outName)
+{
+    if (Fs.ReadAllBytes(answer, 8192).IsErr(out var bytes, out _)) return;
+    ReadOnlySpan<byte> text = bytes.AsReadOnlySpan();
+    int length = text.Length;
+    if (length > 0 && text[length - 1] == (byte)'\n') length -= 1;
+    int slash = Bytes.LastIndexOfByte(text.Slice(0, length), (byte)'/');
+    outName.Append(text.Slice(slash + 1, length - slash - 1));
+}
+
+// Whether writing `output` would write one of the files read, however either is spelled: the shell's `-ef`
+// compares the files themselves, links followed.
+static bool IsInput(
+    ReadOnlySpan<byte> output,
+    in Vec<ByteSlice> inputs,
+    in BytePool cliPool,
+    in SourceTable sources,
+    in ManifestBundle bundle)
+{
+    var path = new StringBuf(128);
+    // A path that can't be normalized can't be written either.
+    if (!PathText.Normalize(output, ref path)) return false;
+    var same = new Command("/bin/sh"u8);
+    same.Arg("-c"u8);
+    same.Arg("out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; done; exit 0"u8);
+    same.Arg("sh"u8);
+    same.Arg(path.AsUtf8());
+    for (int k = 0; k < inputs.Count; k++)
+    {
+        if (PathText.Normalize(cliPool.Get(inputs[k]), ref path)) same.Arg(path.AsUtf8());
+    }
+    for (int k = 0; k < sources.Files.Count; k++) same.Arg(sources.GetPath(k));
+    for (int k = 0; k < bundle.ReadFiles.Count; k++) same.Arg(bundle.ReadPool.Get(bundle.ReadFiles[k]));
+    if (Succeeds(in same)) return false;
+    Stdio.WriteErr("vib: output path '"u8);
+    Stdio.WriteErr(output);
+    Stdio.WriteErr("' is one of the program's inputs\n"u8);
+    return true;
 }
 
 static void ApplyAsanAttributes(ReadOnlySpan<byte> src, ref StringBuf dst)
