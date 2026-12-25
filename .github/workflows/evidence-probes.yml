@@ -45,3 +45,30 @@ jobs:
           path: "${{ runner.temp }}/probes"
           if-no-files-found: error
           overwrite: true
+
+  cli:
+    name: Command lines
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Build both compilers
+        run: |
+          set -euo pipefail
+          dotnet build Vibranium.slnx -c Release > /dev/null
+          OUT_DIR="$RUNNER_TEMP/boot" ./eng/bootstrap/bootstrap.sh --skip-benchmark > /dev/null
+
+      - name: Run the command lines
+        run: |
+          set -uo pipefail
+          bash eng/evidence/cli.sh "$PWD" src/vib/bin/Release/net11.0/vib.dll "$RUNNER_TEMP/boot/vib-stage2" 2>&1 | tee "$RUNNER_TEMP/cli.txt"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cli
+          path: "${{ runner.temp }}/cli.txt"
+          if-no-files-found: error
