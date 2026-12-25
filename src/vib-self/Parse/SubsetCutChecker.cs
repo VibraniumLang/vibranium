@@ -129,7 +129,79 @@ public static class SubsetCutChecker
             if (IsConstant(condition, in ast, in ta, in names, in context, ref memo))
                 SubsetCuts.Report(19, ta.Tokens[firstToken], ref diags);
         }
+        if (!diags.HasErrors) CheckDeclarationForms(in ast, in ta, in names, ref diags);
         SubsetCuts.Normalize(ref diags);
+    }
+
+    // A `default` literal, which has a type only where its context supplies one.
+    public static bool IsDefaultLiteral(int expression, in AstArena ast)
+    {
+        while (expression >= 0)
+        {
+            AstNode node = ast.Nodes[expression];
+            if (node.Kind != AstKind.ExprUnary || (TokKind)node.A != TokKind.KwUnchecked)
+                return node.Kind == AstKind.ExprDefault && node.A < 0;
+            expression = node.B;
+        }
+        return false;
+    }
+
+    // C# validity that needs no binding: `void` anywhere but a method's return type, and a
+    // `var` or `default` with nothing to take a type from.
+    private static void CheckDeclarationForms(in AstArena ast, in TokenArena ta, in Interner names, ref DiagnosticBag diags)
+    {
+        var returnType = new Vec<byte>(ast.Nodes.Count);
+        returnType.Resize(ast.Nodes.Count, 0);
+        for (int f = 0; f < ast.Funcs.Count; f++)
+        {
+            FuncDecl function = ast.Funcs[f];
+            if (function.RetTypeNode >= 0 && (function.Flags & (DeclFlags.IsPropGet | DeclFlags.ReturnsByRef)) == 0)
+                returnType[function.RetTypeNode] = 1;
+        }
+        for (int i = 0; i < ast.Nodes.Count; i++)
+        {
+            AstNode node = ast.Nodes[i];
+            bool isVoid = node.Kind == AstKind.TypePrim && (TokKind)node.A == TokKind.KwVoid && returnType[i] == 0;
+            bool noInit = node.Kind == AstKind.StmtVarDecl && node.B < 0 && node.C < 0;
+            if (!isVoid && !noInit && !HasUntypedDefault(in node, in ast, in names)) continue;
+            Token token = ta.Tokens[node.TokIdx];
+            // Core and Std are C#-valid as built, and Core writes `default!`.
+            if (token.SourceId < ast.SourceUnitKinds.Count && ast.SourceUnitKinds[token.SourceId] != UnitKinds.App) continue;
+            if (isVoid)
+                diags.ReportTok(VibCodes.Unsupported, token, "'void' is only valid as a method's return type (CS1547/CS1536/CS0670/CS0547/CS0620)."u8);
+            else if (noInit)
+                diags.ReportTok(VibCodes.Unsupported, token, "An implicitly-typed variable must be initialized (CS0818)."u8);
+            else
+                diags.ReportTok(VibCodes.Unsupported, token, "'default' has no target type here (CS8716/CS8310/CS8315/CS8505)."u8);
+        }
+    }
+
+    private static bool HasUntypedDefault(in AstNode node, in AstArena ast, in Interner names)
+    {
+        if (node.Kind == AstKind.StmtVarDecl) return node.B < 0 && IsDefaultLiteral(node.C, in ast);
+        if (node.Kind == AstKind.StmtSwitch || node.Kind == AstKind.ExprSwitch || node.Kind == AstKind.ExprIsPattern ||
+            node.Kind == AstKind.ExprMember || node.Kind == AstKind.ExprIndex || node.Kind == AstKind.PatConst)
+            return IsDefaultLiteral(node.A, in ast);
+        if (node.Kind == AstKind.StmtForeach) return IsDefaultLiteral(node.C, in ast);
+        // A postfix operator (`default!`) is not an operand position.
+        if (node.Kind == AstKind.ExprUnary)
+            return node.C == 0 && (TokKind)node.A != TokKind.KwUnchecked && (TokKind)node.A != TokKind.KwRef && IsDefaultLiteral(node.B, in ast);
+        if (node.Kind == AstKind.ExprBinary)
+        {
+            bool left = IsDefaultLiteral(node.B, in ast);
+            bool right = IsDefaultLiteral(node.C, in ast);
+            TokKind op = (TokKind)node.A;
+            // Only `==` and `!=` take the type of `default` from the other operand.
+            if (op == TokKind.EqEq || op == TokKind.BangEq) return left && right;
+            return left || right;
+        }
+        if (node.Kind == AstKind.ExprAssign && (TokKind)node.A == TokKind.Eq && IsDefaultLiteral(node.C, in ast))
+        {
+            AstNode target = ast.Nodes[node.B];
+            return target.Kind == AstKind.ExprDiscard ||
+                (target.Kind == AstKind.ExprIdent && Bytes.Eq(names.Text(target.A), "_"u8));
+        }
+        return false;
     }
 
     public static bool IsOptionalAttribute(Token token, bool qualified, in AstArena ast, in Interner names)

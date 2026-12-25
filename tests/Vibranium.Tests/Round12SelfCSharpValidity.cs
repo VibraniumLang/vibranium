@@ -14,7 +14,7 @@ namespace Vibranium.Tests;
 
 internal static class Round12SelfCSharpValidity
 {
-    internal static async Task RejectAsync(string source, string csharpId, string selfId = "VIB000")
+    internal static async Task RejectAsync(string source, string csharpId, string selfId = "VIB000", string selfMessage = "")
     {
         string directory = Path.Combine(Path.GetTempPath(), $"vibranium-r12-csharp-validity-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
@@ -32,6 +32,7 @@ internal static class Round12SelfCSharpValidity
             Assert.True(exit == 1, $"Expected vib-self to reject with exit 1, got {exit}:\n{output}{error}");
             Assert.Equal(new[] { selfId }, Regex.Matches(output + error, @"error (VIB\d{3}):")
                 .Select(m => m.Groups[1].Value).Distinct());
+            Assert.Contains(selfMessage, output + error, StringComparison.Ordinal);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

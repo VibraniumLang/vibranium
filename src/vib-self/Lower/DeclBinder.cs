@@ -530,6 +530,7 @@ public static class DeclBinder
         }
 
         BindAndValidateUsings(in ast, in ta, ref names, ref bctx, ref types, ref diags);
+        CheckAliasMemberConflicts(in ast, in ta, in names, in bctx, ref diags);
         BindTypeBaseLists(ref ast, in ta, in names, ref bctx, ref types, ref diags);
 
         EvaluateConstFields(ref ast, in ta, in names, ref bctx, ref types, ref diags);
@@ -4224,6 +4225,172 @@ public static class DeclBinder
             default:
                 return TypeIds.Error;
         }
+    }
+
+    // C# reports CS0576 where the name is used, so an unused clashing alias stays valid.
+    private static void CheckAliasMemberConflicts(
+        in AstArena ast,
+        in TokenArena ta,
+        in Interner names,
+        in BinderCtx bctx,
+        ref DiagnosticBag diags)
+    {
+        for (int u = 0; u < ast.Usings.Count; u++)
+        {
+            UsingEntry alias = ast.Usings[u];
+            if (alias.Kind != UsingKinds.Alias || alias.UnitKind != UnitKinds.App ||
+                !NamespaceHasMember(alias.EnclosingNsId, alias.AliasOrNsId, in ast, in names, in bctx)) continue;
+            bool members = alias.EnclosingNsId < 0 && !IsNameDeclaredElsewhere(alias.AliasOrNsId, in ast, in names);
+            for (int i = 0; i < ast.Nodes.Count; i++)
+            {
+                if (!IsClashingTypeUse(i, u, in ast, in names, in bctx) &&
+                    !(members && IsClashingMemberUse(i, in alias, in ast, in ta))) continue;
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[i].TokIdx], "A namespace or type and a 'using' alias share this name in one scope (CS0576)."u8);
+                break;
+            }
+        }
+    }
+
+    private static bool NamespaceHasMember(int scopeNsId, int nameId, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        if (scopeNsId < 0 && (nameId == bctx.IdSystem || nameId == bctx.IdVibranium)) return true;
+        var full = new StringBuf();
+        if (scopeNsId >= 0)
+        {
+            full.Append(names.Text(scopeNsId));
+            full.AppendAscii((byte)'.');
+        }
+        full.Append(names.Text(nameId));
+        for (int i = 0; i < ast.DeclaredNamespaces.Count; i++)
+        {
+            if (Bytes.Eq(names.Text(ast.DeclaredNamespaces[i]), full.AsUtf8())) return true;
+        }
+        for (int i = 0; i < ast.Types.Count; i++)
+        {
+            TypeDecl td = ast.Types[i];
+            if (td.UnitKind == UnitKinds.App && td.OwnerDeclId < 0 && td.NsId == scopeNsId &&
+                td.NameId == nameId && td.TypeParamCount == 0) return true;
+        }
+        return false;
+    }
+
+    private static bool IsClashingTypeUse(int nodeId, int usingIdx, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        AstNode node = ast.Nodes[nodeId];
+        if (node.Kind != AstKind.TypeNamed || node.D < 0 || node.D >= ast.TypeRefs.Count) return false;
+        UsingEntry alias = ast.Usings[usingIdx];
+        TypeRefContext trc = ast.TypeRefs[node.D];
+        if (trc.UnitKind != UnitKinds.App) return false;
+        if (trc.PrefixNsId < 0)
+        {
+            if (node.A != alias.AliasOrNsId || node.C != 0) return false;
+        }
+        else
+        {
+            ReadOnlySpan<byte> prefix = names.Text(trc.PrefixNsId);
+            ReadOnlySpan<byte> name = names.Text(alias.AliasOrNsId);
+            if (prefix.Length < name.Length || !Bytes.Eq(prefix.Slice(0, name.Length), name) ||
+                (prefix.Length > name.Length && prefix[name.Length] != (byte)'.')) return false;
+        }
+        bool visible = false;
+        for (int k = 0; k < trc.UsingCount; k++)
+        {
+            if (ast.Extra[trc.UsingExtraStart + k] == usingIdx) visible = true;
+        }
+        if (!visible || IsTypeParameterUse(nodeId, alias.AliasOrNsId, in ast)) return false;
+        for (int k = 0; k < ast.Usings.Count; k++)
+        {
+            if (ast.Usings[k].TargetNode == nodeId) return false;
+        }
+        // C# takes a name from the nearest scope that has it, so the alias's scope must be the one that answers.
+        int found = ResolveAppUnqualifiedName(alias.AliasOrNsId, 0, trc.CurrentNsId, trc.EnclosingOwnerDeclId,
+            trc.UsingExtraStart, trc.UsingCount, in ast, in names, in bctx, out int declId, out int aliasIdx, out _, out _);
+        bool atAliasScope = (found == 2 && aliasIdx == usingIdx) ||
+            (found == 1 && ast.Types[declId].OwnerDeclId < 0 && ast.Types[declId].NsId == alias.EnclosingNsId);
+        if (!atAliasScope) return false;
+        int step = 0;
+        while (TryStepEnclosingNamespace(trc.CurrentNsId, ref step, in ast, in names, out int cursor))
+        {
+            if (cursor == alias.EnclosingNsId) return true;
+            if (NamespaceHasMember(cursor, alias.AliasOrNsId, in ast, in names, in bctx)) return false;
+        }
+        return false;
+    }
+
+    // A function's own nodes are those made up to its body, from its return type's token on.
+    private static bool IsTypeParameterUse(int nodeId, int nameId, in AstArena ast)
+    {
+        AstNode node = ast.Nodes[nodeId];
+        for (int owner = ast.TypeRefs[node.D].EnclosingOwnerDeclId; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
+        {
+            TypeDecl type = ast.Types[owner];
+            for (int t = 0; t < type.TypeParamCount; t++)
+            {
+                if (ast.Extra[type.TypeParamStart + t] == nameId) return true;
+            }
+        }
+        for (int f = 0; f < ast.Funcs.Count; f++)
+        {
+            FuncDecl function = ast.Funcs[f];
+            if (function.TypeParamCount == 0 || function.RetTypeNode < 0 || function.BodyNode < nodeId ||
+                node.TokIdx < ast.Nodes[function.RetTypeNode].TokIdx) continue;
+            for (int t = 0; t < function.TypeParamCount; t++)
+            {
+                if (ast.Extra[function.TypeParamStart + t] == nameId) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsClashingMemberUse(int nodeId, in UsingEntry alias, in AstArena ast, in TokenArena ta)
+    {
+        AstNode node = ast.Nodes[nodeId];
+        if (node.Kind != AstKind.ExprMember) return false;
+        AstNode target = ast.Nodes[node.A];
+        return target.Kind == AstKind.ExprIdent && target.A == alias.AliasOrNsId && target.C == 0 && target.D == 0 &&
+               (alias.ScopeLevel == 0 || ta.Tokens[target.TokIdx].SourceId == alias.SourceId);
+    }
+
+    // An expression does not carry its namespace, so a member access only counts when nothing else has the name.
+    private static bool IsNameDeclaredElsewhere(int nameId, in AstArena ast, in Interner names)
+    {
+        for (int i = 0; i < ast.Params.Count; i++)
+        {
+            if (ast.Params[i].NameId == nameId) return true;
+        }
+        for (int i = 0; i < ast.Fields.Count; i++)
+        {
+            if (ast.Fields[i].NameId == nameId) return true;
+        }
+        ReadOnlySpan<byte> leaf = names.Text(nameId);
+        for (int i = 0; i < ast.Funcs.Count; i++)
+        {
+            FuncDecl function = ast.Funcs[i];
+            if (function.NameId == nameId) return true;
+            // A property is kept only as its accessors, `get_N` and `set_N`.
+            if ((function.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) == 0) continue;
+            ReadOnlySpan<byte> accessor = names.Text(function.NameId);
+            if (accessor.Length > 4 && Bytes.Eq(accessor.Slice(4), leaf)) return true;
+        }
+        for (int i = 0; i < ast.Nodes.Count; i++)
+        {
+            AstNode other = ast.Nodes[i];
+            if (((other.Kind == AstKind.StmtVarDecl || other.Kind == AstKind.StmtForeach) && other.A == nameId) ||
+                ((other.Kind == AstKind.PatDecl || other.Kind == AstKind.PatUnion) && other.B == nameId) ||
+                (other.Kind == AstKind.CallArg && other.C != -3 && other.D == nameId)) return true;
+        }
+        for (int i = 0; i < ast.DeclaredNamespaces.Count; i++)
+        {
+            ReadOnlySpan<byte> full = names.Text(ast.DeclaredNamespaces[i]);
+            if (full.Length > leaf.Length && full[full.Length - leaf.Length - 1] == (byte)'.' &&
+                Bytes.Eq(full.Slice(full.Length - leaf.Length), leaf)) return true;
+        }
+        for (int i = 0; i < ast.Types.Count; i++)
+        {
+            TypeDecl td = ast.Types[i];
+            if (td.NameId == nameId && (td.OwnerDeclId >= 0 || td.NsId >= 0)) return true;
+        }
+        return false;
     }
 
     public static void BindAndValidateUsings(

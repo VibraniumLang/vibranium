@@ -4090,6 +4090,8 @@ public static class FuncLowerer
             }
         }
         if (declaredType < 0) declaredType = TypeIds.I32;
+        if (typeNode < 0 && declaredType == TypeIds.Void)
+            diags.ReportTok(VibCodes.Unsupported, tok, "An implicitly-typed variable cannot be initialized with a 'void' expression (CS0815)."u8);
         if (declaredType == TypeIds.Utf8Lines || declaredType == TypeIds.Utf8ArgEnum)
         {
             diags.ReportTok(VibCodes.Unsupported, tok, "'Utf8Lines' and 'Utf8ArgEnumerator' can only be used directly in 'foreach' or returned from a method."u8);
@@ -5071,6 +5073,8 @@ public static class FuncLowerer
         int tokIdx = n.TokIdx;
         int secCount = n.C;
         int scrutType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        if (scrutType == TypeIds.Void)
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A pattern needs a value, not a 'void' expression (CS8117/CS8119)."u8);
         if (scrutType == TypeIds.Str)
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[n.A].TokIdx], "Switch on 'string' is banned in Vibranium; match UTF-8 bytes via '.AsUtf8()' instead."u8);
@@ -6728,6 +6732,8 @@ public static class FuncLowerer
         ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
     {
         int scrutType = InferExprType(scrutExprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        if (scrutType == TypeIds.Void)
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A pattern needs a value, not a 'void' expression (CS8117/CS8119)."u8);
         CheckUnionTypePatterns(patNodeId, scrutType, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
         AstNode pat = ast.Nodes[patNodeId];
         if (types.Items[scrutType].Kind == TypeKinds.TypeParam &&
@@ -6958,6 +6964,9 @@ public static class FuncLowerer
         }
         if (sub.Kind == AstKind.PatDecl)
         {
+            // Cut C4 covers a declaration pattern on a payload of type-parameter type too.
+            if (sub.A >= 0 && payloadTypeId > 0 && types.Items[payloadTypeId].Kind == TypeKinds.TypeParam)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[fctx.SourcePatternInputToken >= 0 ? fctx.SourcePatternInputToken : pat.TokIdx], "Patterns other than var and discard on a value of generic type parameter type are not supported in Vibranium v0.2."u8);
             if (sub.A >= 0)
             {
                 int declT = DeclBinder.ResolveTypeNode(sub.A, fctx.TpNames.AsReadOnlySpan(), fctx.TpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags);
@@ -9430,6 +9439,9 @@ public static class FuncLowerer
                 }
                 return true;
             }
+            // The only builtin `string` member is `Empty`.
+            if (matchCount == 1 && resolvedKind == 3 && resolvedBuiltinTypeId == TypeIds.Str)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "'string.Empty' is not a supported member in Vibranium v0.2; write \"\"."u8);
             if (matchCount == 1)
             {
                 return resolvedKind != 0;
@@ -12297,6 +12309,7 @@ public static class FuncLowerer
                 }
                 if ((Bytes.Eq(lhsName, "string"u8) || Bytes.Eq(lhsName, "String"u8)) && Bytes.Eq(memName, "Empty"u8))
                 {
+                    diags.ReportTok(VibCodes.Unsupported, tok, "'string.Empty' is not a supported member in Vibranium v0.2; write \"\"."u8);
                     return mir.AddOperand(new MirOperand(MirOpKinds.StrConst, -1, 0, TypeIds.Str, tokIdx));
                 }
             }
@@ -12613,6 +12626,7 @@ public static class FuncLowerer
         // 2. Member calls (`Type.StaticMethod(...)`, `recv.InstanceMethod(...)`, or `recv.ExtensionMethod(...)`)
         if (callee.Kind == AstKind.ExprMember)
         {
+            CheckPrimaryParameterColorColor(in callee, ref fctx, in ast, in ta, in names, in bctx, in types, ref diags);
             // Ban manual `.Dispose()` (`VIB006`), `.Deconstruct(...)` (`VIB000`/`VIB006`), `.TryGetValue(...)`, and direct `.GetEnumerator()` / `.MoveNext()` (`VIB000`)
             if (callee.B == bctx.IdDispose && argCount == 0 && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: true))
             {
@@ -13348,6 +13362,49 @@ public static class FuncLowerer
         return true;
     }
 
+    // For a primary-constructor parameter named like its type (`Color Color`), a method group with
+    // static and instance members leaves open whether `Color.M()` captures it: CS9106.
+    private static void CheckPrimaryParameterColorColor(in AstNode callee, ref FuncLowerCtx fctx, in AstArena ast,
+        in TokenArena ta, in Interner names, in BinderCtx bctx, in TypeTable types, ref DiagnosticBag diags)
+    {
+        AstNode target = ast.Nodes[callee.A];
+        if (target.Kind != AstKind.ExprIdent || target.C != 0 || target.D != 0 || fctx.OwnerTypeId < 0 || fctx.ThisLocalId < 0) return;
+        // `(Color).M()` names the parameter; the tree keeps no parentheses.
+        if (ta.Tokens[target.TokIdx - 1].Kind == TokKind.LParen && ta.Tokens[target.TokIdx + 1].Kind == TokKind.RParen) return;
+        if (fctx.FindVar(target.A, out bool isConst, out _, out _) != -1 || isConst) return;
+        TypeInfo owner = types.Items[fctx.OwnerTypeId];
+        // A declared member of the name hides the parameter.
+        for (int i = 0; i < owner.FieldCount; i++)
+        {
+            if (types.Fields[owner.FieldStart + i].NameId == target.A) return;
+        }
+        for (int i = 0; i < owner.FieldCount; i++)
+        {
+            ConcreteField field = types.Fields[owner.FieldStart + i];
+            if ((field.Flags & DeclFlags.IsCapturedPrimaryParam) == 0 || field.CapturedParamNameId != target.A || field.TypeId < 0) continue;
+            TypeInfo fieldType = types.Items[field.TypeId];
+            if ((fieldType.Kind != TypeKinds.Struct && fieldType.Kind != TypeKinds.Class) || fieldType.C != 0) return;
+            GetActiveUsingSlice(-1, target.TokIdx, in fctx, in ast, in ta, out int callerUnit, out int curNs, out int curOwner, out int uStart, out int uCount);
+            if (DeclBinder.LookupUnqualifiedTypeDecl(target.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx) != fieldType.A) return;
+            TypeDecl type = ast.Types[fieldType.A];
+            bool hasStatic = false;
+            bool hasInstance = false;
+            for (int m = 0; m < type.FuncCount; m++)
+            {
+                int funcId = type.FuncStart + m;
+                FuncDecl method = ast.Funcs[funcId];
+                if ((method.Flags & DeclFlags.IsCtor) != 0 || method.NameId != callee.B ||
+                    !MatchesLookupArity(method.TypeParamCount, callee.D) ||
+                    !IsAccessibleFuncFromCaller(funcId, ref fctx, in ast, in bctx)) continue;
+                if ((method.Flags & DeclFlags.Static) != 0) hasStatic = true;
+                else hasInstance = true;
+            }
+            if (hasStatic && hasInstance)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[target.TokIdx], "Ambiguous between a type and a primary-constructor parameter: the method group has static and instance members (CS9106)."u8);
+            return;
+        }
+    }
+
     private static bool IsValidPreludeWrapTypeArg(int fnNameId, int typeId, in BinderCtx bctx, in TypeTable types) =>
         typeId > TypeIds.Void && typeId != TypeIds.Error && typeId != TypeIds.Utf8Lines && typeId != TypeIds.Utf8ArgEnum &&
         (fnNameId == bctx.IdMove || !types.IsView(typeId));
@@ -13423,6 +13480,11 @@ public static class FuncLowerer
         resultOp = -1;
         selectedTarget = -1;
         Token tok = ta.Tokens[tokIdx];
+
+        if (argCount == 1 && explicitTaCount == 0 && (fnNameId == bctx.IdWrite || fnNameId == bctx.IdWriteLine ||
+            fnNameId == bctx.IdSome || fnNameId == bctx.IdOk || fnNameId == bctx.IdErr || fnNameId == bctx.IdMove) &&
+            SubsetCutChecker.IsDefaultLiteral(ast.Nodes[ast.Extra[argExtraStart]].B, in ast))
+            diags.ReportTok(VibCodes.Unsupported, tok, "An untyped 'default' argument gives this call nothing to choose a type from (CS0121/CS0411)."u8);
 
         if (fnNameId == bctx.IdSome && argCount == 1 && explicitTaCount <= 1)
         {
@@ -13519,6 +13581,8 @@ public static class FuncLowerer
                 : -1;
             resultOp = LowerExprAsOperand(a0.B, expT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int movedType = mir.Operands[resultOp].TypeId;
+            if (movedType == TypeIds.Void)
+                diags.ReportTok(VibCodes.Unsupported, tok, "'Move' cannot take a 'void' expression (CS0411)."u8);
             if (types.Items[movedType].Kind == TypeKinds.Span)
             {
                 // Explicit Move consumes the descriptor before its result can be
@@ -18389,6 +18453,8 @@ public static class FuncLowerer
                 diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Closed foreach view enumerator cannot be discarded; iterate with 'foreach'."u8);
                 return rhsOp;
             }
+            if (rType == TypeIds.Void && ast.Nodes[n.C].Kind != AstKind.ExprAssign)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A 'void' expression cannot be assigned, not even to '_' (CS8209)."u8);
             if (rType != TypeIds.Void)
             {
                 int discTmp = fctx.NewTemp(rType, tokIdx, ref mir);
@@ -20197,6 +20263,8 @@ public static class FuncLowerer
         int mergeBlk = fctx.NewBlock();
 
         int scrutType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        if (scrutType == TypeIds.Void)
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A pattern needs a value, not a 'void' expression (CS8117/CS8119)."u8);
         if (scrutType == TypeIds.Str)
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[n.A].TokIdx], "Switch on 'string' is banned in Vibranium; match UTF-8 bytes via '.AsUtf8()' instead."u8);
