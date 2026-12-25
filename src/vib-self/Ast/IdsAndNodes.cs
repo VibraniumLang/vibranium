@@ -842,6 +842,7 @@ public struct AstArena
     public IntMap<int> GenericNestedTypes; // generic nested types by the same key, any arity
     public IntMap<int> TopTypes; // arity-0 top-level app types by NestedTypeKey(namespace, name), filled by the parser
     public IntMap<int> TopNames; // names the top-level statements and their functions declare, filled by the parser
+    public IntMap<byte> Parenthesized; // expression nodes written in parentheses of their own, filled by the parser
     public Vec<int> TopLocalFuncs;
     public Vec<int> SourceUnitKinds;
     public Vec<int> SourceUsingStarts;
@@ -871,6 +872,7 @@ public struct AstArena
         GenericNestedTypes = new IntMap<int>(0);
         TopTypes = new IntMap<int>(0);
         TopNames = new IntMap<int>(0);
+        Parenthesized = new IntMap<byte>(0);
         SourceUnitKinds = new Vec<int>(32);
         SourceUsingStarts = new Vec<int>(32);
         SourceUsingCounts = new Vec<int>(32);
@@ -883,6 +885,20 @@ public struct AstArena
         int id = Nodes.Count;
         Nodes.Push(new AstNode(kind, tokIdx, a, b, c, d));
         return id;
+    }
+
+    // `(X)` is never a type or a namespace in C#, so a member chain that has one in it names neither.
+    public static bool HasParenthesizedReceiver(in AstArena ast, int exprId)
+    {
+        int e = exprId;
+        while (e >= 0)
+        {
+            if (ast.Parenthesized.Contains(e)) return true;
+            AstNode n = ast.Nodes[e];
+            if (n.Kind != AstKind.ExprMember) return false;
+            e = n.A;
+        }
+        return false;
     }
 
     public int AddTypeRef(TypeRefContext ctx)

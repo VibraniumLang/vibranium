@@ -978,7 +978,8 @@ public static class SubsetCutChecker
     private static bool IsConstantField(int field, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref ConstantMemo memo)
     {
         FieldDecl declaration = ast.Fields[field];
-        return (declaration.Flags & DeclFlags.IsConst) != 0 && (declaration.HasConstVal != 0 ||
+        // An enum member without an initializer is constant; the binder gives it its value later.
+        return (declaration.Flags & DeclFlags.IsConst) != 0 && (declaration.InitExpr < 0 ||
             IsConstant(declaration.InitExpr, in ast, in ta, in names, in context, ref memo));
     }
 

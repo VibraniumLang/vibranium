@@ -1953,8 +1953,12 @@ public static class FuncLowerer
     private static void CheckSourceStatementExpression(int exprId, in AstArena ast, in TokenArena ta, ref DiagnosticBag diags)
     {
         AstNode expression = ast.Nodes[exprId];
-        if (expression.Kind == AstKind.ExprAssign || expression.Kind == AstKind.ExprCall || expression.Kind == AstKind.ExprNew) return;
-        if (expression.Kind == AstKind.ExprUnary && ((TokKind)expression.A == TokKind.PlusPlus || (TokKind)expression.A == TokKind.MinusMinus)) return;
+        // C# §13.7: `(F());` is not a statement expression.
+        if (!ast.Parenthesized.Contains(exprId))
+        {
+            if (expression.Kind == AstKind.ExprAssign || expression.Kind == AstKind.ExprCall || expression.Kind == AstKind.ExprNew) return;
+            if (expression.Kind == AstKind.ExprUnary && ((TokKind)expression.A == TokKind.PlusPlus || (TokKind)expression.A == TokKind.MinusMinus)) return;
+        }
         diags.ReportTok(VibCodes.Unsupported, ta.Tokens[expression.TokIdx], "Only assignment, invocation, object creation, increment, and decrement expressions can be used as statements."u8);
     }
 
@@ -2207,6 +2211,7 @@ public static class FuncLowerer
 
             case AstKind.ExprMember:
             {
+                if (AstArena.HasParenthesizedReceiver(in ast, n.A)) return false;
                 if (TryResolveConstOwnerDeclFromMemberTarget(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out int earlyDecl, n.B) && earlyDecl >= 0)
                 {
                     TypeDecl etd = ast.Types[earlyDecl];
@@ -2247,9 +2252,9 @@ public static class FuncLowerer
                         }
                     }
                 }
-                if (DeclBinder.TryEvalConstExpr(in ast, in ta, in names, in bctx, ownerDeclId, exprId, out long fallbackMv))
+                if (DeclBinder.TryEvalConstInteger(in ast, in ta, in names, in bctx, ownerDeclId, exprId, out int fallbackTid, out int fallbackEnum, out long fallbackMv))
                 {
-                    constTypeId = TypeIds.I32;
+                    constTypeId = fallbackEnum >= 0 ? FindExistingEnumTypeId(fallbackEnum, in types) : fallbackTid;
                     val = fallbackMv;
                     return true;
                 }
@@ -2795,6 +2800,7 @@ public static class FuncLowerer
         int memberHintNameId)
     {
         resolvedDeclId = -1;
+        if (AstArena.HasParenthesizedReceiver(in ast, targetExprId)) return false;
         AstNode t = ast.Nodes[targetExprId];
         GetActiveUsingSlice(ownerDeclId, t.TokIdx, in fctx, in ast, in ta, out int callerUnit, out int curNs, out int effOwner, out int uStart, out int uCount);
 
@@ -3155,6 +3161,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprMember:
             {
+                if (AstArena.HasParenthesizedReceiver(in ast, n.A)) return false;
                 AstNode target = ast.Nodes[n.A];
                 if (target.Kind == AstKind.ExprIdent && target.D != 1)
                 {
@@ -8934,6 +8941,7 @@ public static class FuncLowerer
     {
         declId = -1;
         concreteTypeId = -1;
+        if (AstArena.HasParenthesizedReceiver(in ast, exprId)) return false;
         AstNode n = ast.Nodes[exprId];
 
         GetActiveUsingSlice(-1, n.TokIdx, in fctx, in ast, in ta, out int callerUnit, out int curNs, out int curOwner, out int uStart, out int uCount);
@@ -9649,8 +9657,8 @@ public static class FuncLowerer
         bool candidate2 = ClassifyByValueConversionWithCtx(expr1, t1, t2, in fctx, in names, in bctx, in ast, in ta, in types) >= 0;
         if (candidate1 && candidate2)
         {
-            bool oneToTwo = ClassifyByValueConversion(-1, t1, t2, in ast, in ta, in types) >= 0;
-            bool twoToOne = ClassifyByValueConversion(-1, t2, t1, in ast, in ta, in types) >= 0;
+            bool oneToTwo = ClassifyByValueConversion(-1, t1, t2, in ast, in types) >= 0;
+            bool twoToOne = ClassifyByValueConversion(-1, t2, t1, in ast, in types) >= 0;
             if (oneToTwo && !twoToOne) return t2;
             if (twoToOne && !oneToTwo) return t1;
             return -1;
@@ -9725,12 +9733,12 @@ public static class FuncLowerer
         {
             int candidate = candidates[i];
             if (ClassifyBranchArmConversions(exprId, in n, candidate, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0) continue;
-            if (best < 0 || ClassifyByValueConversion(-1, best, candidate, in ast, in ta, in types) >= 0)
+            if (best < 0 || ClassifyByValueConversion(-1, best, candidate, in ast, in types) >= 0)
             {
                 best = candidate;
                 ambiguous = false;
             }
-            else if (ClassifyByValueConversion(-1, candidate, best, in ast, in ta, in types) < 0) ambiguous = true;
+            else if (ClassifyByValueConversion(-1, candidate, best, in ast, in types) < 0) ambiguous = true;
         }
         fctx.LeaveSpeculativeInfer();
         return ambiguous ? -1 : best;
@@ -13369,8 +13377,8 @@ public static class FuncLowerer
     {
         AstNode target = ast.Nodes[callee.A];
         if (target.Kind != AstKind.ExprIdent || target.C != 0 || target.D != 0 || fctx.OwnerTypeId < 0 || fctx.ThisLocalId < 0) return;
-        // `(Color).M()` names the parameter; the tree keeps no parentheses.
-        if (ta.Tokens[target.TokIdx - 1].Kind == TokKind.LParen && ta.Tokens[target.TokIdx + 1].Kind == TokKind.RParen) return;
+        // `(Color).M()` names the parameter.
+        if (ast.Parenthesized.Contains(callee.A)) return;
         if (fctx.FindVar(target.A, out bool isConst, out _, out _) != -1 || isConst) return;
         TypeInfo owner = types.Items[fctx.OwnerTypeId];
         // A declared member of the name hides the parameter.
@@ -15632,7 +15640,6 @@ public static class FuncLowerer
         int argTypeId,
         int paramTypeId,
         in AstArena ast,
-        in TokenArena ta,
         in TypeTable types)
     {
         if (paramTypeId < 0 || paramTypeId == TypeIds.Void || paramTypeId == TypeIds.Error ||
@@ -15669,10 +15676,6 @@ public static class FuncLowerer
                 {
                     return 1;
                 }
-            }
-            if (FitsConstantIntSimple(argExprId, argTypeId, paramTypeId, in ast, in ta, in types))
-            {
-                return 1;
             }
         }
 
@@ -15717,7 +15720,7 @@ public static class FuncLowerer
         in TokenArena ta,
         in TypeTable types)
     {
-        int basic = ClassifyByValueConversion(argExprId, argTypeId, paramTypeId, in ast, in ta, in types);
+        int basic = ClassifyByValueConversion(argExprId, argTypeId, paramTypeId, in ast, in types);
         if (basic >= 0 || argExprId < 0) return basic;
 
         int curOwner = fctx.EnclosingOwnerDeclId;
@@ -15792,52 +15795,6 @@ public static class FuncLowerer
             default:
                 return false;
         }
-    }
-
-    private static bool FitsConstantIntSimple(int exprId, int argTypeId, int targetTypeId, in AstArena ast, in TokenArena ta, in TypeTable types)
-    {
-        if (types.Items[targetTypeId].Kind == TypeKinds.Enum)
-        {
-            AstNode en = ast.Nodes[exprId];
-            if (en.Kind == AstKind.ExprIntLit) return ta.Tokens[en.A].IntVal == 0;
-            if (en.Kind == AstKind.ExprFloatLit) return IsZeroFloatLitText(ta.GetLit(ta.Tokens[en.A].AuxId));
-            return false;
-        }
-
-        if (argTypeId == TypeIds.I32)
-        {
-            AstNode n = ast.Nodes[exprId];
-            if (n.Kind == AstKind.ExprIntLit)
-            {
-                Token lit = ta.Tokens[n.A];
-                if (lit.Kind != TokKind.IntLit || (ulong)lit.IntVal > 2147483647UL) return false;
-                return FitsInt32ValueInTarget(lit.IntVal, targetTypeId);
-            }
-            if (n.Kind == AstKind.ExprUnary && (TokKind)n.A == TokKind.Minus && ast.Nodes[n.B].Kind == AstKind.ExprIntLit)
-            {
-                Token lit = ta.Tokens[ast.Nodes[n.B].A];
-                if (!((lit.Kind == TokKind.IntLit && (ulong)lit.IntVal <= 2147483647UL) || (lit.AuxId == 0 && (ulong)lit.IntVal == 2147483648UL))) return false;
-                return FitsInt32ValueInTarget(-lit.IntVal, targetTypeId);
-            }
-            if (Parser.TryEvalSimpleIntExpr(in ast, in ta, exprId, out long v) && v >= -2147483648L && v <= 2147483647L)
-            {
-                return FitsInt32ValueInTarget(v, targetTypeId);
-            }
-            return false;
-        }
-
-        if (argTypeId == TypeIds.I64 && targetTypeId == TypeIds.U64)
-        {
-            AstNode ln = ast.Nodes[exprId];
-            if (ln.Kind == AstKind.ExprIntLit)
-            {
-                Token lit = ta.Tokens[ln.A];
-                return lit.Kind != TokKind.ULongLit && lit.IntVal >= 0;
-            }
-            return Parser.TryEvalSimpleIntExpr(in ast, in ta, exprId, out long lv) && lv >= 0;
-        }
-
-        return false;
     }
 
     private static int InferCallArgActualType(
@@ -15936,7 +15893,7 @@ public static class FuncLowerer
             bool allConvert = true;
             for (int j = 0; j < bounds.Count; j++)
             {
-                if (bounds[j] != cand && ClassifyByValueConversion(-1, bounds[j], cand, in ast, in ta, in types) < 0)
+                if (bounds[j] != cand && ClassifyByValueConversion(-1, bounds[j], cand, in ast, in types) < 0)
                 {
                     allConvert = false;
                     break;
@@ -17553,6 +17510,11 @@ public static class FuncLowerer
             {
                 return LowerExprAsOperand(rhsExprId, targetType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             }
+            // `e -= f` with both of one enum is `(E)(e - f)`; the difference keeps its bits in the enum.
+            if (op == TokKind.MinusEq && InferExprType(rhsExprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) == targetType)
+            {
+                return LowerExprAsOperand(rhsExprId, targetType, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            }
             if (op == TokKind.PlusEq || op == TokKind.MinusEq)
             {
                 int intOp = LowerExprAsOperand(rhsExprId, TypeIds.I32, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -18917,7 +18879,7 @@ public static class FuncLowerer
         in AstArena ast, in TokenArena ta, in TypeTable types)
     {
         if (naturalType < 0 || naturalType == TypeIds.Error || naturalType == TypeIds.Void) return false;
-        return ClassifyByValueConversion(-1, naturalType, targetType, in ast, in ta, in types) >= 0;
+        return ClassifyByValueConversion(-1, naturalType, targetType, in ast, in types) >= 0;
     }
 
     private static int LowerConditionalExpr(

@@ -32,6 +32,9 @@ public sealed class Round12SelfInvalidDeclarationTests
     private const string DuplicateAlias = "Duplicate 'using' alias in the same scope.";
     private const string ColorColor = "Ambiguous between a type and a primary-constructor parameter: the method group has static and instance members (CS9106).";
     private const string StringEmpty = "'string.Empty' is not a supported member in Vibranium v0.2; write \"\".";
+    private const string ConstFit = "Cannot implicitly convert numeric expression to target type in Vibranium.";
+    private const string UlongNegation = "Unary '-' cannot be applied to this operand type in Vibranium.";
+    private const string NotStatement = "Only assignment, invocation, object creation, increment, and decrement expressions can be used as statements.";
     private const string GenericPattern = "Patterns other than var and discard on a value of generic type parameter type are not supported in Vibranium v0.2.";
 
     public static IEnumerable<object[]> InvalidCSharp()
@@ -101,6 +104,16 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS0576", Alias, "using Clash = M.Helpers;\nWriteLine(Clash.One());\nnamespace M { public static class Helpers { public static int One() => 1; } }\nnamespace Clash { public sealed class Z { } }\n" };
         yield return new object[] { "CS1537", DuplicateAlias, "global using N = System.Int32;\nusing N = System.Int64;\nWriteLine(1);\n" };
         yield return new object[] { "CS9106", ColorColor, "var c = new C(new Color());\nWriteLine(c.Get());\npublic sealed class Color { public static int M(int x) => 1; public int M(long y) => 2; }\npublic sealed class C(Color Color) { public int Get() => Color.M(1); }\n" };
+        // constants have their C# type, not the 64 bits they were once folded in
+        yield return new object[] { "CS0031", ConstFit, "byte b = (1 << 31) >> 31;\nWriteLine(b);\n" };
+        yield return new object[] { "CS0031", ConstFit, "var h = new H();\nWriteLine(h.B);\npublic sealed class H { public byte B = (1 << 31) >> 31; }\n" };
+        yield return new object[] { "CS0031", ConstFit, "WriteLine(R());\nstatic byte R() => (1 << 31) >> 31;\n" };
+        yield return new object[] { "CS0029", ConstFit, "ReadOnlySpan<byte> s = [(1 << 31) >> 31];\nWriteLine(s[0]);\n" };
+        yield return new object[] { "CS0031", ConstFit, "byte b = 1;\nb += (1 << 31) >> 31;\nWriteLine(b);\n" };
+        // parentheses that change what C# reads
+        yield return new object[] { "CS0023", UlongNegation, "var a = -(9223372036854775808);\nWriteLine(1);\n" };
+        yield return new object[] { "CS0201", NotStatement, "int x = 0;\n(x++);\nWriteLine(x);\n" };
+        yield return new object[] { "CS0201", NotStatement, "(F());\nstatic void F() { }\n" };
     }
 
     [Theory]
