@@ -50,6 +50,33 @@ public sealed class Round12SelfCtorScopeValueTests
             public class C { public Foo Box => new Foo(3); public int R() => Box.N; }
             public class D { public Foo Box = new Foo(3); public int R() => Box.N + 1; }
             """, "3\n4\n"];
+        yield return ["folded-reads-of-a-member-named-like-unrelated-type", """
+            WriteLine(new C().R());
+            WriteLine(new D().R());
+            WriteLine(new P(new Foo(3)).R());
+            public static class Box { public const int N = 9; }
+            public struct Foo { public int N; public Foo(int n) { N = n; } }
+            public class C
+            {
+                public Foo Box = new Foo(3);
+                public long R() => (long)Box.N * 100 + -Box.N;
+            }
+            public class D
+            {
+                static Foo Box => new Foo(3);
+                readonly int k = Box.N + 1;
+                public int R() => (Box.N + 0) switch { 3 => k, _ => 0 };
+            }
+            public class P(Foo Box)
+            {
+                static int Read(in int x) => x;
+                public int R()
+                {
+                    ReadOnlySpan<int> a = [Box.N + 1];
+                    return Read(Box.N + 1) * 10 + a[0];
+                }
+            }
+            """, "297\n4\n44\n"];
         yield return ["property-named-like-its-type", """
             WriteLine(new C().R());
             public struct Point { public const int Zero = 0; public int X; public Point(int x) { X = x; } }
@@ -104,6 +131,7 @@ public sealed class Round12SelfCtorScopeValueTests
 
     private const string NotConstantField = "Initializer of 'const' field must be a compile-time constant expression (CS0133).";
     private const string Unresolved = "Unresolved or captured identifier in Vibranium.";
+    private const string Narrowing = "Cannot implicitly convert numeric expression to target type in Vibranium.";
 
     // vib-self accepted each of these. The diagnostic is reported at the /*at*/ mark.
     public static IEnumerable<object[]> CSharpInvalid()
@@ -117,6 +145,16 @@ public sealed class Round12SelfCtorScopeValueTests
                 public const int /*at*/X = Box.N;
             }
             """, "CS1061", NotConstantField];
+        yield return ["member-named-like-unrelated-type-is-not-its-constant", """
+            WriteLine(new C().R());
+            public static class Box { public const int N = 9; }
+            public struct Foo { public int N; public Foo(int n) { N = n; } }
+            public class C
+            {
+                public Foo Box = new Foo(300);
+                public byte R() { byte b = Box/*at*/.N; return b; }
+            }
+            """, "CS0266", Narrowing];
         yield return ["static-body-primary-parameter-over-outer-const", """
             WriteLine(Outer.C.F());
             static class Outer

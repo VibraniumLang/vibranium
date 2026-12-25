@@ -2214,47 +2214,6 @@ public static class FuncLowerer
                 {
                     int fv = fctx.FindVar(target.A, out bool isVarC, out _, out _);
                     if (fv >= 0 || fv == -2 || isVarC) return false;
-                    int callerUnit = ownerDeclId >= 0 ? ast.Types[ownerDeclId].UnitKind : UnitKinds.App;
-                    int callerNs = ownerDeclId >= 0 ? ast.Types[ownerDeclId].NsId : -1;
-                    int shadowDecl = -1;
-                    if (target.D == 0 && callerUnit == UnitKinds.App)
-                    {
-                        shadowDecl = DeclBinder.FindAppTypeInLexicalScope(target.A, 0, callerNs, ownerDeclId, in ast, in names, in bctx);
-                        if (shadowDecl < 0)
-                        {
-                            Option<int> gOpt = bctx.AppGlobalTypeByNameArity.Get(DeclBinder.PackNameArity(target.A, 0));
-                            if (gOpt.IsSome) shadowDecl = gOpt.Unwrap();
-                        }
-                    }
-                    else if (target.D == 1 && callerUnit == UnitKinds.App)
-                    {
-                        Option<int> gOpt = bctx.AppGlobalTypeByNameArity.Get(DeclBinder.PackNameArity(target.A, 0));
-                        if (gOpt.IsSome) shadowDecl = gOpt.Unwrap();
-                    }
-
-                    if (shadowDecl >= 0)
-                    {
-                        TypeDecl std = ast.Types[shadowDecl];
-                        for (int f = 0; f < std.FieldCount; f++)
-                        {
-                            FieldDecl fd = ast.Fields[std.FieldStart + f];
-                            if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
-                            {
-                                int ft = std.Kind == TypeDeclKinds.Enum
-                                    ? FindExistingEnumTypeId(shadowDecl, in types)
-                                    : TryResolveConstTargetType(fd.TypeNode, shadowDecl, in fctx, in ast, in ta, in names, in bctx, in types);
-                                if (ft <= 0) ft = TypeIds.I32;
-                                if (!types.IsInteger(ft)) return false;
-                                if (fd.HasConstVal != 0)
-                                {
-                                    constTypeId = ft;
-                                    val = TruncateConstToType(fd.ConstVal, UnderlyingIntOrSelf(ft, in types));
-                                    return true;
-                                }
-                            }
-                        }
-                        return false;
-                    }
 
                     if (target.D != 1)
                     {
