@@ -2215,6 +2215,7 @@ public static class FuncLowerer
                     int fv = fctx.FindVar(target.A, out bool isVarC, out _, out _);
                     if (fv >= 0 || fv == -2 || isVarC) return false;
 
+                    if (target.D == 0 && DeclBinder.ValueHidesTypeName(target.A, ownerDeclId, in ast, in names, in bctx)) return false;
                     if (target.D != 1)
                     {
                         if (DeclBinder.TryEvalBuiltinNumericConstMember(names.Text(target.A), names.Text(n.B), out int bTid, out long bVal, out bool bFloat) && !bFloat)
@@ -2796,7 +2797,7 @@ public static class FuncLowerer
         if (t.Kind == AstKind.ExprIdent)
         {
             if (t.C > 0 || t.D == 2) return false;
-            if (t.D == 0 && DeclBinder.ValueHidesTypeName(t.A, effOwner, in ast, in names)) return false;
+            if (t.D == 0 && DeclBinder.ValueHidesTypeName(t.A, effOwner, in ast, in names, in bctx)) return false;
             if (t.D == 1)
             {
                 if (callerUnit == UnitKinds.App)
@@ -3152,6 +3153,7 @@ public static class FuncLowerer
                 AstNode target = ast.Nodes[n.A];
                 if (target.Kind == AstKind.ExprIdent && target.D != 1)
                 {
+                    if (target.D == 0 && DeclBinder.ValueHidesTypeName(target.A, ownerDeclId, in ast, in names, in bctx)) return false;
                     int fv = fctx.FindVar(target.A, out bool isVC, out _, out _);
                     if (fv < 0 && fv != -2 && !isVC)
                     {
@@ -8951,7 +8953,7 @@ public static class FuncLowerer
         int selected = n.C == 0 ? SelectValueOwner(n.A, fctx.EnclosingOwnerDeclId, in fctx, in ast, in names) : -1;
         if (selected >= 0)
         {
-            if (DeclBinder.ValueHidesTypeName(n.A, selected, in ast, in names)) return false;
+            if (DeclBinder.ValueHidesTypeName(n.A, selected, in ast, in names, in bctx)) return false;
             if (memberHintNameId >= 0 && DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind == DeclBinder.MemberProperty)
             {
                 int namesake = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
@@ -9195,7 +9197,7 @@ public static class FuncLowerer
                         bool getVis = pGet >= 0 && IsAccessibleFuncFromCaller(pGet, ref fctx, in ast, in bctx);
                         bool setVis = pSet >= 0 && IsAccessibleFuncFromCaller(pSet, ref fctx, in ast, in bctx);
                         // A method or nested type found here is no value, and it still ends the search.
-                        if (!getVis && !setVis && DeclBinder.ImportsNonConstant(memberNameId, stDeclId, in ast, in names)) matchCount += 1;
+                        if (!getVis && !setVis && DeclBinder.ImportsNonConstant(memberNameId, stDeclId, callerOwner, in ast, in names, in bctx)) matchCount += 1;
                         if (getVis || setVis)
                         {
                             matchCount += 1;
@@ -9913,13 +9915,7 @@ public static class FuncLowerer
 
     private static bool IsAccessibleFieldFromCaller(int ownerDeclId, int flags, in FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)
     {
-        int callerOwner = fctx.EnclosingOwnerDeclId;
-        if (IsSameOrNestedInsideType(callerOwner, ownerDeclId, in ast)) return true;
-        if ((flags & DeclFlags.Private) != 0 || (flags & (DeclFlags.Public | DeclFlags.Internal)) == 0) return false;
-        TypeDecl owner = ast.Types[ownerDeclId];
-        int callerUnit = callerOwner >= 0 ? ast.Types[callerOwner].UnitKind : UnitKinds.App;
-        return bctx.CompilingStdItself || owner.UnitKind == callerUnit ||
-            ((flags & DeclFlags.Public) != 0 && (owner.Flags & DeclFlags.Public) != 0);
+        return DeclBinder.IsMemberAccessibleFrom(fctx.EnclosingOwnerDeclId, ownerDeclId, flags, in ast, in bctx);
     }
 
     private static bool IsAccessibleFuncFromCaller(int calleeFuncDeclId, ref FuncLowerCtx fctx, in AstArena ast, in BinderCtx bctx)

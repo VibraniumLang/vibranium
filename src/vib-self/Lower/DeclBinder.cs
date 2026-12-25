@@ -1100,6 +1100,20 @@ public static class DeclBinder
         }
     }
 
+    // C# accessibility of a member of `ownerDeclId`, with these modifiers, from code in `callerOwnerDeclId`.
+    public static bool IsMemberAccessibleFrom(int callerOwnerDeclId, int ownerDeclId, int flags, in AstArena ast, in BinderCtx bctx)
+    {
+        for (int d = callerOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+        {
+            if (d == ownerDeclId) return true;
+        }
+        if ((flags & DeclFlags.Private) != 0 || (flags & (DeclFlags.Public | DeclFlags.Internal)) == 0) return false;
+        TypeDecl owner = ast.Types[ownerDeclId];
+        int callerUnit = callerOwnerDeclId >= 0 ? ast.Types[callerOwnerDeclId].UnitKind : UnitKinds.App;
+        return bctx.CompilingStdItself || owner.UnitKind == callerUnit ||
+            ((flags & DeclFlags.Public) != 0 && (owner.Flags & DeclFlags.Public) != 0);
+    }
+
     private static bool IsConstFieldAccessibleFromOwner(
         int callerOwnerDeclId,
         int targetDeclId,
@@ -2056,7 +2070,7 @@ public static class DeclBinder
                 AstNode target = ast.Nodes[n.A];
                 if (target.Kind == AstKind.ExprIdent && target.C == 0)
                 {
-                    if (target.D == 0 && ValueHidesTypeName(target.A, currentOwnerDeclId, in ast, in names)) return ConstEvalVal.Invalid();
+                    if (target.D == 0 && ValueHidesTypeName(target.A, currentOwnerDeclId, in ast, in names, in bctx)) return ConstEvalVal.Invalid();
                     if (target.D == 2)
                     {
                         ReadOnlySpan<byte> primTxt = names.Text(target.A);
@@ -5775,7 +5789,7 @@ public static class DeclBinder
                         }
                     }
                     // A static method, property or nested type found here is no constant, and it still ends the search.
-                    if (matchCount == constantsBefore && ImportsNonConstant(memberNameId, stDecl, in ast, in names)) matchCount += 1;
+                    if (matchCount == constantsBefore && ImportsNonConstant(memberNameId, stDecl, currentOwnerDeclId, in ast, in names, in bctx)) matchCount += 1;
                 }
                 else if (bk == 3)
                 {
@@ -6646,8 +6660,9 @@ public static class DeclBinder
     }
 
     // In `Name.X`, a field, property or primary parameter called Name is a value and not the type Name,
-    // unless it is declared with that type (C#'s Color Color rule).
-    public static bool ValueHidesTypeName(int nameId, int ownerDeclId, in AstArena ast, in Interner names)
+    // unless it is declared with that very type (C#'s Color Color rule). A property without a getter
+    // is never the type.
+    public static bool ValueHidesTypeName(int nameId, int ownerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
         int d = FindDeclaringOwner(nameId, ownerDeclId, in ast, in names);
         if (d < 0) return false;
@@ -6655,7 +6670,12 @@ public static class DeclBinder
         OwnerMember member = FindOwnerMember(nameId, d, 0, 0, in ast, in names);
         int typeNode = -1;
         if (member.Kind == MemberField) typeNode = ast.Fields[member.Index].TypeNode;
-        else if (member.Kind == MemberProperty && (ast.Funcs[member.Index].Flags & DeclFlags.IsPropGet) != 0) typeNode = ast.Funcs[member.Index].RetTypeNode;
+        else if (member.Kind == MemberProperty)
+        {
+            OwnerMember getter = FindOwnerMember(nameId, d, DeclFlags.IsPropSet, 0, in ast, in names);
+            if (getter.Kind != MemberProperty) return true;
+            typeNode = ast.Funcs[getter.Index].RetTypeNode;
+        }
         else if (member.Kind == MemberNone)
         {
             for (int m = 0; m < owner.FuncCount; m++)
@@ -6670,7 +6690,29 @@ public static class DeclBinder
         }
         if (typeNode < 0) return false;
         AstNode type = ast.Nodes[typeNode];
-        return type.Kind != AstKind.TypeNamed || type.A != nameId || type.C != 0;
+        if (type.Kind != AstKind.TypeNamed || type.A != nameId || type.C != 0) return true;
+        TypeRefContext context = ast.TypeRefs[type.D];
+        return context.PrefixNsId >= 0 && !QualifiedNameIsBareType(nameId, in context, in ast, in names, in bctx);
+    }
+
+    // Whether a member's qualified `Ns.Name` is the type a bare `Name` means there.
+    private static bool QualifiedNameIsBareType(int nameId, in TypeRefContext context, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        int declared = -1;
+        if (context.PrefixNsId == bctx.IdGlobalPrefix)
+        {
+            Option<int> rooted = bctx.AppGlobalTypeByNameArity.Get(PackNameArity(nameId, 0));
+            if (rooted.IsSome) declared = rooted.Unwrap();
+        }
+        else if (names.Text(context.PrefixNsId).StartsWith("global::"u8))
+        {
+            declared = LookupGlobalQualifiedTypeByBytes(nameId, 0, names.Text(context.PrefixNsId).Slice(8), context.UnitKind, in ast, in names, in bctx);
+        }
+        else
+        {
+            declared = LookupQualifiedTypeDecl(nameId, 0, context.PrefixNsId, context.UnitKind, context.CurrentNsId, context.EnclosingOwnerDeclId, context.UsingExtraStart, context.UsingCount, in ast, in names, in bctx);
+        }
+        return declared == LookupUnqualifiedTypeDecl(nameId, 0, context.UnitKind, context.CurrentNsId, context.EnclosingOwnerDeclId, context.UsingExtraStart, context.UsingCount, in ast, in names, in bctx);
     }
 
     // Whether a declaration of some namespace level, from the caller's out to `hitNs`, comes before the
@@ -6706,16 +6748,13 @@ public static class DeclBinder
         in BinderCtx bctx)
     {
         if (nsCursor < 0 && TopLevelDeclares(nameId, in ast)) return true;
+        if (ast.TopTypes.Get(AstArena.NestedTypeKey(nsCursor, nameId)).IsSome) return true;
         ReadOnlySpan<byte> text = names.Text(nameId);
         ReadOnlySpan<byte> ns = nsCursor >= 0 ? names.Text(nsCursor) : ""u8;
         int prefix = nsCursor >= 0 ? ns.Length + 1 : 0;
-        for (int i = 0; i < ast.Types.Count; i++)
+        for (int i = 0; i < ast.DeclaredNamespaces.Count; i++)
         {
-            TypeDecl td = ast.Types[i];
-            if (td.UnitKind != UnitKinds.App || td.OwnerDeclId >= 0) continue;
-            if (td.NsId == nsCursor && td.NameId == nameId && td.TypeParamCount == 0) return true;
-            if (td.NsId < 0) continue;
-            ReadOnlySpan<byte> full = names.Text(td.NsId);
+            ReadOnlySpan<byte> full = names.Text(ast.DeclaredNamespaces[i]);
             if (full.Length < prefix + text.Length || (nsCursor >= 0 && (!full.StartsWith(ns) || full[ns.Length] != (byte)'.'))) continue;
             ReadOnlySpan<byte> rest = full.Slice(prefix);
             if (rest.StartsWith(text) && (rest.Length == text.Length || rest[text.Length] == (byte)'.')) return true;
@@ -6729,41 +6768,34 @@ public static class DeclBinder
             if (ue.Kind == UsingKinds.Alias && ue.AliasOrNsId == nameId) return true;
             if (ue.Kind != UsingKinds.Namespace) continue;
             int imported = uIdx < bctx.UsingBoundKind.Count && bctx.UsingBoundKind[uIdx] == 1 ? bctx.UsingBoundId[uIdx] : ue.AliasOrNsId;
-            if (imported < 0) continue;
-            for (int i = 0; i < ast.Types.Count; i++)
-            {
-                TypeDecl td = ast.Types[i];
-                if (td.UnitKind == UnitKinds.App && td.OwnerDeclId < 0 && td.NsId == imported && td.NameId == nameId && td.TypeParamCount == 0) return true;
-            }
+            if (imported >= 0 && ast.TopTypes.Get(AstArena.NestedTypeKey(imported, nameId)).IsSome) return true;
         }
         return false;
     }
 
-    // Whether `using static` brings in a static method, property or nested type under this name.
-    public static bool ImportsNonConstant(int nameId, int staticDeclId, in AstArena ast, in Interner names)
+    // Whether `using static` brings in a static method, property or nested type under this name that
+    // the caller can access.
+    public static bool ImportsNonConstant(int nameId, int staticDeclId, int callerOwnerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
-        int kind = FindOwnerMember(nameId, staticDeclId, DeclFlags.Private, DeclFlags.Static, in ast, in names).Kind;
-        return kind == MemberMethod || kind == MemberProperty || kind == MemberNestedType;
+        TypeDecl owner = ast.Types[staticDeclId];
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        int skip = DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
+        for (int m = 0; m < owner.FuncCount; m++)
+        {
+            FuncDecl fd = ast.Funcs[owner.FuncStart + m];
+            if ((fd.Flags & skip) != 0 || (fd.Flags & DeclFlags.Static) == 0) continue;
+            int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
+            if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text) &&
+                IsMemberAccessibleFrom(callerOwnerDeclId, staticDeclId, fd.Flags, in ast, in bctx)) return true;
+        }
+        if (ast.NestedTypes.Get(AstArena.NestedTypeKey(staticDeclId, nameId)) is Some<int> nested)
+            return IsMemberAccessibleFrom(callerOwnerDeclId, staticDeclId, ast.Types[nested.Value].Flags, in ast, in bctx);
+        return false;
     }
 
     private static bool TopLevelDeclares(int nameId, in AstArena ast)
     {
-        for (int i = 0; i < ast.TopLocalFuncs.Count; i++)
-        {
-            if (ast.Funcs[ast.TopLocalFuncs[i]].NameId == nameId) return true;
-        }
-        for (int i = 0; i < ast.TopStmts.Count; i++)
-        {
-            AstNode statement = ast.Nodes[ast.TopStmts[i]];
-            if (statement.Kind == AstKind.StmtVarDecl && statement.A == nameId) return true;
-            if (statement.Kind != AstKind.StmtMulti) continue;
-            for (int j = 0; j < statement.B; j++)
-            {
-                AstNode part = ast.Nodes[ast.Extra[statement.A + j]];
-                if (part.Kind == AstKind.StmtVarDecl && part.A == nameId) return true;
-            }
-        }
-        return false;
+        return ast.TopNames.Get(nameId).IsSome;
     }
 
     // C#'s member declaration space of one type: one declaration per name,

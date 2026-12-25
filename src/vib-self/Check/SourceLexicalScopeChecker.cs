@@ -88,6 +88,20 @@ public static class SourceLexicalScopeChecker
         CheckScopes(in scopes, in noOuterBindings, owner, in ast, in ta, in names, ref diags);
     }
 
+    // The top-level statements' own locals, out and pattern variables included, and local functions:
+    // every file sees these names before its imports.
+    public static void CollectTopLevelNames(ref AstArena ast)
+    {
+        var scopes = new SourceLexicalScopes();
+        for (int i = 0; i < ast.TopStmts.Count; i++) VisitStatement(ast.TopStmts[i], 0, 0, false, ref scopes, in ast);
+        for (int i = 0; i < scopes.Bindings.Count; i++)
+        {
+            SourceLexicalBinding binding = scopes.Bindings[i];
+            if (binding.Scope == 0) ast.TopNames.Set(binding.NameId, i);
+        }
+        for (int i = 0; i < ast.TopLocalFuncs.Count; i++) ast.TopNames.Set(ast.Funcs[ast.TopLocalFuncs[i]].NameId, i);
+    }
+
     private static void CheckScopes(in SourceLexicalScopes scopes, in Vec<SourceLexicalBinding> outerBindings, int owner,
         in AstArena ast, in TokenArena ta, in Interner names, ref DiagnosticBag diags)
     {
