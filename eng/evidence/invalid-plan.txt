@@ -1,0 +1,4 @@
+# mode=trial: two seeds of 300 mutants on each self compiler, no evidence. mode=full: eight seeds of 9,000 on each.
+# base_seed: any text; every job's seed is derived from it. Use a new one for each full run.
+mode=trial
+base_seed=v0.2-invalid-trial-1

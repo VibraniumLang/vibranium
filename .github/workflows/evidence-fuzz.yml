@@ -1,0 +1,122 @@
+name: Evidence Fuzz
+
+# Release evidence only: runs on temporary branches and is never merged. See eng/evidence/README.md.
+on:
+  push:
+    branches:
+      - "tmp/evidence-fuzz*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: "${{ steps.matrix.outputs.matrix }}"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tree is the release commit
+        run: |
+          set -euo pipefail
+          bash eng/evidence/check-tree.sh
+
+      - name: Make the job matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          matrix="$(python3 eng/evidence/fuzz.py matrix)"
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: "Fuzz ${{ matrix.slot }} (${{ matrix.profile }}, ${{ matrix.count }})"
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: "${{ fromJSON(needs.plan.outputs.matrix) }}"
+    env:
+      SLOT: "${{ matrix.slot }}"
+      CONF_PROFILE: "${{ matrix.profile }}"
+      CONF_SEED: "${{ matrix.seed }}"
+      CONF_COUNT: "${{ matrix.count }}"
+      CONF_FAIL_ON: open
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-toolchain
+
+      # --minutes only makes a slow job end with a summary before the job timeout; fuzz.py then reports it as short.
+      - name: Fuzz
+        run: |
+          set -euo pipefail
+          export CONF_OUT="$RUNNER_TEMP/fuzz"
+          mkdir -p "$CONF_OUT"
+          status=0
+          ./eng/conformance/run-conformance.sh ci --minutes 65 2>&1 | tee "$CONF_OUT/run.log" || status=$?
+          python3 eng/evidence/fuzz.py job --out "$CONF_OUT" --slot "$SLOT" --profile "$CONF_PROFILE" \
+              --seed "$CONF_SEED" --count "$CONF_COUNT" --status "$status" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: "fuzz-${{ matrix.slot }}"
+          path: "${{ runner.temp }}/fuzz"
+          if-no-files-found: error
+          overwrite: true
+
+  total:
+    name: Total
+    needs: [plan, fuzz]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "fuzz-[0-9]*"
+          path: results
+
+      - name: Add up the results
+        env:
+          PLAN_RESULT: "${{ needs.plan.result }}"
+          FUZZ_RESULT: "${{ needs.fuzz.result }}"
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          status=0
+          mkdir -p total
+          python3 eng/evidence/fuzz.py total --dir results --out total > total/total.md || status=$?
+          cat total/total.md | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$status" -eq 0
+          test "$PLAN_RESULT" = success
+          test "$FUZZ_RESULT" = success
+
+      - name: Upload the total
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-total
+          path: |
+            total/total.md
+            total/total.json
+          if-no-files-found: error
+          overwrite: true
