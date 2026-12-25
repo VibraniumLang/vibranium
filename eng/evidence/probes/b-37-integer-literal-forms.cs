@@ -1,0 +1,14 @@
+WriteLine(0x_FF);
+WriteLine(0b_1010_1010);
+WriteLine(1_000_000);
+WriteLine(0xFFFFFFFF);
+WriteLine(0x8000_0000_0000_0000);
+WriteLine(4294967296);
+WriteLine(9223372036854775808);
+WriteLine(18446744073709551615UL);
+var h = -0x80000000;
+WriteLine(h - 1);
+var d = -2147483648;
+WriteLine(d - 1);
+var m = -9223372036854775808L;
+WriteLine(m);

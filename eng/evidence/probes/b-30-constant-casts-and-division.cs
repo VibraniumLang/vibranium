@@ -1,0 +1,15 @@
+WriteLine(unchecked((byte)300));
+WriteLine(unchecked((int)3000000000L));
+WriteLine(unchecked((sbyte)200));
+WriteLine(unchecked((ushort)-1));
+WriteLine((int)3.99);
+WriteLine((int)-3.99);
+WriteLine((long)2.5e9);
+WriteLine(-7 / 2);
+WriteLine(-7 % 2);
+WriteLine(7 % -2);
+WriteLine(unchecked((uint)-1) >> 28);
+WriteLine((char)('a' + 1) + 0);
+const long L = 1 << 40;
+WriteLine(L);
+WriteLine(1L << 40);
