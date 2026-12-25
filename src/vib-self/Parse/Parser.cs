@@ -2902,6 +2902,8 @@ public static class Parser
             var idxParams = new Vec<ParamDecl>();
             ParseParamListUntil(ref ctx, in ta, ref names, ref ast, ref diags, TokKind.RBracket, ref idxParams);
             Expect(ref ctx, in ta, TokKind.RBracket, ref diags, "Expected ']' after indexer parameters."u8);
+            if (idxParams.Count == 0)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[memberTokIdx], "Indexers must have at least one parameter (CS1551)."u8);
             int indexerNameId = names.Intern("Item"u8);
             ParsePropertyOrIndexerAccessors(ref ctx, in ta, ref names, ref ast, ref diags, ownerDeclId, indexerNameId, retOrFieldType, mFlags | DeclFlags.IsIndexer, in idxParams, in retLifetimes, memberTokIdx, ref localFuncs);
             return;
@@ -2914,6 +2916,10 @@ public static class Parser
             if (opTok.Kind != TokKind.PlusEq)
             {
                 diags.ReportTok(VibCodes.Unsupported, opTok, "Only 'void operator +=' is supported in Vibranium."u8);
+            }
+            else if ((mFlags & DeclFlags.Public) == 0)
+            {
+                diags.ReportTok(VibCodes.Unsupported, opTok, "A user-defined compound assignment operator must be declared public (CS9308)."u8);
             }
             var opParams = new Vec<ParamDecl>();
             ParseParamList(ref ctx, in ta, ref names, ref ast, ref diags, ref opParams);
@@ -2951,6 +2957,8 @@ public static class Parser
                         ast.Types[ownerDeclId].TypeParamCount == 0)
                     {
                         mFlags |= DeclFlags.IsExtension;
+                        if (ast.Types[ownerDeclId].OwnerDeclId >= 0)
+                            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[memberTokIdx], "Extension methods must be defined in a top-level static class (CS1109)."u8);
                     }
                     else
                     {
@@ -3083,6 +3091,11 @@ public static class Parser
         }
 
         Expect(ref ctx, in ta, TokKind.LBrace, ref diags, "Expected '{' for property accessors."u8);
+        int accessorCount = 0;
+        int modifiedAccessors = 0;
+        bool hasGet = false;
+        bool hasSet = false;
+        Token modifiedTok = ta.Tokens[ctx.Pos];
         while (PeekKind(in ctx, in ta, 0) != TokKind.RBrace && PeekKind(in ctx, in ta, 0) != TokKind.Eof)
         {
             int accOwnFlags = 0;
@@ -3107,6 +3120,20 @@ public static class Parser
             bool isInit = Bytes.Eq(accWord, "init"u8);
             bool isSet = isInit || Bytes.Eq(accWord, "set"u8);
             CompleteAttributeTargets(attrStart, attrEnd, AttrMethod, AttrReturn | (isSet ? AttrParam : 0), in ast, in ta, ref diags);
+            if ((isGet && hasGet) || (isSet && hasSet))
+                diags.ReportTok(VibCodes.Unsupported, accTok, "Property accessor already defined (CS1007)."u8);
+            hasGet = hasGet || isGet;
+            hasSet = hasSet || isSet;
+            accessorCount += 1;
+            int accessorRank = AccessRank(accOwnFlags);
+            if (accessorRank > 0)
+            {
+                modifiedAccessors += 1;
+                modifiedTok = accTok;
+                int memberRank = AccessRank(mFlags);
+                if (accessorRank >= (memberRank > 0 ? memberRank : 1))
+                    diags.ReportTok(VibCodes.Unsupported, accTok, "The accessor's accessibility modifier must be more restrictive than the property or indexer (CS0273)."u8);
+            }
             if (isSet)
             {
                 for (int ai = attrStart; ai < attrEnd; ai++)
@@ -3170,6 +3197,20 @@ public static class Parser
             }
         }
         Expect(ref ctx, in ta, TokKind.RBrace, ref diags, "Expected '}' after property accessors."u8);
+        if (accessorCount == 0)
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[memberTokIdx], "A property or indexer must have at least one accessor (CS0548)."u8);
+        if (modifiedAccessors > 1)
+            diags.ReportTok(VibCodes.Unsupported, modifiedTok, "Cannot specify accessibility modifiers for both accessors (CS0274)."u8);
+        else if (modifiedAccessors == 1 && accessorCount == 1)
+            diags.ReportTok(VibCodes.Unsupported, modifiedTok, "An accessor modifier needs both a get and a set accessor (CS0276)."u8);
+    }
+
+    // 0 without an access modifier; a larger rank is more accessible.
+    private static int AccessRank(int flags)
+    {
+        if ((flags & DeclFlags.Private) != 0) return 1;
+        if ((flags & DeclFlags.Public) != 0) return 3;
+        return (flags & DeclFlags.Internal) != 0 ? 2 : 0;
     }
 
     private static int MakeAccessorName(ref Interner names, ReadOnlySpan<byte> prefix, int propNameId)

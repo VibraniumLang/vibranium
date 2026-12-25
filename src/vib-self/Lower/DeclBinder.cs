@@ -534,6 +534,7 @@ public static class DeclBinder
         BindTypeBaseLists(ref ast, in ta, in names, ref bctx, ref types, ref diags);
 
         EvaluateConstFields(ref ast, in ta, in names, ref bctx, ref types, ref diags);
+        CheckConsistentAccessibility(in ast, in ta, in names, in bctx, ref diags);
         BindReturnLifetimeArguments(ref ast, in ta, ref names, in bctx, ref diags);
         for (int i = 0; i < ast.EnumBaseTypes.Count; i++)
         {
@@ -1069,6 +1070,20 @@ public static class DeclBinder
             }
         }
 
+        // A default value is checked where it is declared, whether or not a call ever uses it (CS0122).
+        for (int m = 0; m < ast.Funcs.Count; m++)
+        {
+            FuncDecl fn = ast.Funcs[m];
+            if (!bctx.CompilingStdItself && fn.OwnerDeclId >= 0 && ast.Types[fn.OwnerDeclId].UnitKind == UnitKinds.Std) continue;
+            for (int p = 0; p < fn.ParamCount; p++)
+            {
+                int defExpr = ast.Params[fn.ParamStart + p].DefaultExpr;
+                if (defExpr < 0 || ast.Nodes[defExpr].Kind != AstKind.ExprMember) continue;
+                bool defHadDiag = false;
+                _ = EvalConstOutsideLocals(defExpr, fn.OwnerDeclId, emitDiags: true, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref defHadDiag, primaryParamsFirstInOwner: false);
+            }
+        }
+
         bctx.ConstStrChunks.Clear();
         for (int ci = 0; ci < strChunks.Count; ci++) bctx.ConstStrChunks.Push(strChunks[ci]);
 
@@ -1105,6 +1120,158 @@ public static class DeclBinder
             ((flags & DeclFlags.Public) != 0 && (owner.Flags & DeclFlags.Public) != 0);
     }
 
+    // C# accessibility of a type: every nested level must be a member the caller can see (CS0122).
+    public static bool IsTypeAccessibleFrom(int callerOwnerDeclId, int declId, in AstArena ast, bool compilingStdItself)
+    {
+        for (int t = declId; t >= 0 && ast.Types[t].OwnerDeclId >= 0; t = ast.Types[t].OwnerDeclId)
+        {
+            if (!IsMemberAccessibleFrom(callerOwnerDeclId, ast.Types[t].OwnerDeclId, ast.Types[t].Flags, in ast, compilingStdItself)) return false;
+        }
+        return true;
+    }
+
+    // -1 is public, -2 internal, anything else the type that a private level confines the declaration to.
+    private static int AccessDomain(int ownerDeclId, int flags, in AstArena ast)
+    {
+        bool everyPublic = true;
+        int owner = ownerDeclId;
+        int levelFlags = flags;
+        while (true)
+        {
+            if (owner >= 0 && ((levelFlags & DeclFlags.Private) != 0 || (levelFlags & (DeclFlags.Public | DeclFlags.Internal)) == 0)) return owner;
+            if ((levelFlags & DeclFlags.Public) == 0) everyPublic = false;
+            if (owner < 0) return everyPublic ? -1 : -2;
+            levelFlags = ast.Types[owner].Flags;
+            owner = ast.Types[owner].OwnerDeclId;
+        }
+    }
+
+    private static bool DomainContains(int typeDomain, int memberDomain, in AstArena ast)
+    {
+        if (typeDomain == -1) return true;
+        if (typeDomain == -2) return memberDomain != -1;
+        for (int d = memberDomain; d >= 0; d = ast.Types[d].OwnerDeclId)
+        {
+            if (d == typeDomain) return true;
+        }
+        return false;
+    }
+
+    private static bool IsTypeAsAccessible(int nodeId, int memberDomain, int ownerDeclId, int funcId, in IntMap<int> hidden, in AstArena ast, in Interner names, in BinderCtx bctx)
+    {
+        if (nodeId < 0) return true;
+        AstNode n = ast.Nodes[nodeId];
+        if (n.Kind == AstKind.TypeNullable || n.Kind == AstKind.TypeArray)
+            return IsTypeAsAccessible(n.A, memberDomain, ownerDeclId, funcId, in hidden, in ast, in names, in bctx);
+        if (n.Kind != AstKind.TypeNamed) return true;
+        for (int i = 0; i < n.C; i++)
+        {
+            if (!IsTypeAsAccessible(ast.Extra[n.B + i], memberDomain, ownerDeclId, funcId, in hidden, in ast, in names, in bctx)) return false;
+        }
+        // Only a name that some less than public type has can fail, which keeps the pass linear.
+        if (n.D < 0 || n.D >= ast.TypeRefs.Count || !hidden.Get(n.A).IsSome) return true;
+        TypeRefContext trc = ast.TypeRefs[n.D];
+        if (trc.PrefixNsId < 0 && n.C == 0)
+        {
+            if (funcId >= 0)
+            {
+                FuncDecl fn = ast.Funcs[funcId];
+                for (int k = 0; k < fn.TypeParamCount; k++)
+                {
+                    if (ast.Extra[fn.TypeParamStart + k] == n.A) return true;
+                }
+            }
+            for (int d = ownerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
+            {
+                TypeDecl td = ast.Types[d];
+                for (int k = 0; k < td.TypeParamCount; k++)
+                {
+                    if (ast.Extra[td.TypeParamStart + k] == n.A) return true;
+                }
+            }
+        }
+        int declId = -1;
+        if (trc.PrefixNsId >= 0)
+        {
+            declId = LookupQualifiedTypeDecl(n.A, n.C, trc.PrefixNsId, trc.UnitKind, trc.CurrentNsId, trc.EnclosingOwnerDeclId, trc.UsingExtraStart, trc.UsingCount, in ast, in names, in bctx);
+        }
+        else
+        {
+            declId = FindNestedTypeInEnclosingChain(n.A, n.C, trc.EnclosingOwnerDeclId, in ast);
+            if (declId < 0)
+                declId = LookupUnqualifiedTypeDecl(n.A, n.C, trc.UnitKind, trc.CurrentNsId, trc.EnclosingOwnerDeclId, trc.UsingExtraStart, trc.UsingCount, in ast, in names, in bctx);
+        }
+        return declId < 0 || DomainContains(AccessDomain(ast.Types[declId].OwnerDeclId, ast.Types[declId].Flags, in ast), memberDomain, in ast);
+    }
+
+    private static bool IsSharedMember(int flags) =>
+        (flags & DeclFlags.Private) == 0 && (flags & (DeclFlags.Public | DeclFlags.Internal)) != 0;
+
+    // C# "inconsistent accessibility": a member's signature types are at least as accessible as the member.
+    private static void CheckConsistentAccessibility(in AstArena ast, in TokenArena ta, in Interner names, in BinderCtx bctx, ref DiagnosticBag diags)
+    {
+        if (bctx.CompilingStdItself) return;
+        var hidden = new IntMap<int>(0);
+        bool anyPrivateType = false;
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            TypeDecl td = ast.Types[t];
+            if (td.UnitKind == UnitKinds.Std) continue;
+            int domain = AccessDomain(td.OwnerDeclId, td.Flags, in ast);
+            if (domain == -1) continue;
+            hidden.Set(td.NameId, 1);
+            if (domain >= 0) anyPrivateType = true;
+        }
+        for (int u = 0; u < ast.Usings.Count; u++)
+        {
+            if (ast.Usings[u].Kind == UsingKinds.Alias) hidden.Set(ast.Usings[u].AliasOrNsId, 1);
+        }
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            TypeDecl td = ast.Types[t];
+            if (td.UnitKind == UnitKinds.Std || td.Kind == TypeDeclKinds.Enum) continue;
+            // A private member can only name what is visible where it is written; a member that is not public only fails against a private type.
+            for (int f = 0; f < td.FieldCount; f++)
+            {
+                FieldDecl fd = ast.Fields[td.FieldStart + f];
+                int domain = AccessDomain(t, fd.Flags, in ast);
+                if (!IsSharedMember(fd.Flags) || (domain != -1 && !anyPrivateType)) continue;
+                if (!IsTypeAsAccessible(fd.TypeNode, domain, t, -1, in hidden, in ast, in names, in bctx))
+                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[fd.TokIdx], "Inconsistent accessibility: the field type is less accessible than the field (CS0052)."u8);
+            }
+            for (int m = 0; m < td.FuncCount; m++)
+            {
+                int funcId = td.FuncStart + m;
+                FuncDecl fn = ast.Funcs[funcId];
+                if ((fn.Flags & (DeclFlags.IsLocalFunc | DeclFlags.IsTopLevelMain)) != 0) continue;
+                int flags = IsPrimaryCtor(in fn, in td) ? fn.Flags | DeclFlags.Public : fn.Flags;
+                int domain = AccessDomain(t, flags, in ast);
+                if (!IsSharedMember(flags) || (domain != -1 && !anyPrivateType)) continue;
+                Token at = ta.Tokens[fn.TokIdx];
+                for (int p = 0; p < fn.ParamCount; p++)
+                {
+                    if (IsTypeAsAccessible(ast.Params[fn.ParamStart + p].TypeNode, domain, t, funcId, in hidden, in ast, in names, in bctx)) continue;
+                    if ((fn.Flags & DeclFlags.IsIndexer) != 0)
+                        diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: a parameter type is less accessible than the indexer (CS0055)."u8);
+                    else if ((fn.Flags & DeclFlags.IsOpAddAssign) != 0)
+                        diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: a parameter type is less accessible than the operator (CS0057)."u8);
+                    else if ((fn.Flags & DeclFlags.IsPropSet) != 0)
+                        diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: the property type is less accessible than the property (CS0053)."u8);
+                    else
+                        diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: a parameter type is less accessible than the method (CS0051)."u8);
+                }
+                if ((fn.Flags & (DeclFlags.IsCtor | DeclFlags.IsPropSet)) != 0) continue;
+                if (IsTypeAsAccessible(fn.RetTypeNode, domain, t, funcId, in hidden, in ast, in names, in bctx)) continue;
+                if ((fn.Flags & DeclFlags.IsIndexer) != 0)
+                    diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: the indexer type is less accessible than the indexer (CS0054)."u8);
+                else if ((fn.Flags & DeclFlags.IsPropGet) != 0)
+                    diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: the property type is less accessible than the property (CS0053)."u8);
+                else
+                    diags.ReportTok(VibCodes.Unsupported, at, "Inconsistent accessibility: the return type is less accessible than the method (CS0050)."u8);
+            }
+        }
+    }
+
     private static bool IsConstFieldAccessibleFromOwner(
         int callerOwnerDeclId,
         int targetDeclId,
@@ -1116,6 +1283,7 @@ public static class DeclBinder
         {
             if (d == targetDeclId) return true;
         }
+        if (!IsTypeAccessibleFrom(callerOwnerDeclId, targetDeclId, in ast, bctx.CompilingStdItself)) return false;
         TypeDecl td = ast.Types[targetDeclId];
         int callerUnit = callerOwnerDeclId >= 0 ? ast.Types[callerOwnerDeclId].UnitKind : UnitKinds.App;
         bool typeVisible = bctx.CompilingStdItself || td.UnitKind == callerUnit || (td.Flags & DeclFlags.Public) != 0;
@@ -4115,6 +4283,12 @@ public static class DeclBinder
                     }
                 }
 
+                if (declId >= 0 && n.D >= 0 && !IsTypeAccessibleFrom(trc.EnclosingOwnerDeclId, declId, in ast, bctx.CompilingStdItself))
+                {
+                    if (speculative) return TypeIds.Error;
+                    diags.ReportTok(VibCodes.Unsupported, tok, "Type is inaccessible due to its protection level (CS0122)."u8);
+                }
+
                 if (declId < 0)
                 {
                     // Span<T>.Enumerator from GetEnumerator()
@@ -5004,9 +5178,9 @@ public static class DeclBinder
             diags.ReportTok(VibCodes.Unsupported, tok, "Internal standard library type is inaccessible from user code."u8);
             return false;
         }
-        if (td.OwnerDeclId >= 0 && (td.Flags & DeclFlags.Private) != 0 && !IsInsideDecl(trc.EnclosingOwnerDeclId, td.OwnerDeclId, in ast))
+        if (!IsTypeAccessibleFrom(trc.EnclosingOwnerDeclId, declId, in ast, bctx.CompilingStdItself))
         {
-            diags.ReportTok(VibCodes.Unsupported, tok, "Private nested type is inaccessible from 'using' directive."u8);
+            diags.ReportTok(VibCodes.Unsupported, tok, "Nested type is inaccessible from 'using' directive (CS0122)."u8);
             return false;
         }
 
@@ -5142,15 +5316,6 @@ public static class DeclBinder
                 }
             }
         }
-    }
-
-    public static bool IsInsideDecl(int innerDeclId, int outerDeclId, in AstArena ast)
-    {
-        for (int d = innerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
-        {
-            if (d == outerDeclId) return true;
-        }
-        return false;
     }
 
     public static bool TryStepEnclosingNamespace(
@@ -5409,7 +5574,7 @@ public static class DeclBinder
                         TypeDecl td = ast.Types[i];
                         if (td.OwnerDeclId == staticDeclId && td.NameId == nameId && td.TypeParamCount == arity)
                         {
-                            if ((td.Flags & DeclFlags.Private) == 0 || IsInsideDecl(enclosingOwnerDeclId, staticDeclId, in ast))
+                            if (IsMemberAccessibleFrom(enclosingOwnerDeclId, staticDeclId, td.Flags, in ast, in bctx))
                             {
                                 AddUniqueDeclCandidate(i, ref seenDecls, ref count, ref singleDecl);
                             }
@@ -5712,7 +5877,7 @@ public static class DeclBinder
                             TypeDecl td = ast.Types[i];
                             if (td.OwnerDeclId == stDecl && td.NameId == prefixNsId && td.TypeParamCount == 0)
                             {
-                                if ((td.Flags & DeclFlags.Private) == 0 || IsInsideDecl(enclosingOwnerDeclId, stDecl, in ast))
+                                if (IsMemberAccessibleFrom(enclosingOwnerDeclId, stDecl, td.Flags, in ast, in bctx))
                                 {
                                     AddUniqueDeclCandidate(i, ref seenDecls, ref c, ref sDecl);
                                 }
