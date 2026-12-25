@@ -15,6 +15,15 @@ public sealed class Round12SelfCtorScopePatternTests
             WriteLine(e is Ok.E.A ? 3 : 4);
             namespace Ok { enum E { A, B } }
             """, "1\n4\n"];
+        yield return ["some-and-err-qualify-a-constant", """
+            int code = 4;
+            switch (code) { case Err.Code: WriteLine(3); break; default: WriteLine(5); break; }
+            WriteLine(code switch { Err.Code => 6, _ => 7 });
+            var s = Some.B;
+            WriteLine(s switch { Some.A => 1, Some.B => 2, _ => 0 });
+            enum Some { A, B }
+            static class Err { public const int Code = 4; }
+            """, "3\n6\n2\n"];
     }
 
     [Theory]

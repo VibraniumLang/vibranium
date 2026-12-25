@@ -28,6 +28,68 @@ public sealed class Round12SelfCtorScopeConditionTests
             WriteLine(5);
             static class T { public static bool F<A>() { if (default(A) == null) return true; return false; } }
             """, "5\n"];
+        yield return ["property-hides-an-outer-const", """
+            WriteLine(new Outer.Inner().F());
+            public static class Outer
+            {
+                public const bool Flag = true;
+                public class Inner { bool Flag => false; public int F() { if (Flag) return 1; return 2; } }
+            }
+            """, "2\n"];
+        yield return ["property-and-primary-parameter-over-an-imported-const", """
+            using static Defaults;
+            WriteLine(new Buf(0).Empty() ? 1 : 2);
+            WriteLine(new Cup(3).Empty() ? 1 : 2);
+            static class Defaults { public const int Size = 4; }
+            public class Buf(int n) { public int Size => n; public bool Empty() { if (Size == 0) return true; return false; } }
+            public class Cup(int Size) { public bool Empty() { if (Size == 0) return true; return false; } }
+            """, "1\n2\n"];
+        yield return ["member-read-through-a-value-named-like-a-type", """
+            WriteLine(new C().F());
+            WriteLine(new H().F());
+            WriteLine(new U().F());
+            static class Box { public const int N = 9; }
+            static class D { public const int K = 1; }
+            public struct Foo { public int N; public Foo(int n) { N = n; } }
+            public struct E { public int K; public E(int k) { K = k; } }
+            public readonly struct Limits(int hi) { public readonly int MaxValue = hi; }
+            public class C { public Foo Box = new Foo(3); public int F() { if (Box.N == 3) return 1; return 2; } }
+            public class H { public Limits Byte = new Limits(2); public int F() { if (Byte.MaxValue == 2) return 1; return 0; } }
+            public class U { E D = new E(2); public int F() { if (D.K == 1) return 1; return 0; } }
+            """, "1\n1\n0\n"];
+        yield return ["nearer-property-import-over-an-outer-const-import", """
+            using static Lib.Far;
+            WriteLine(App.T.F());
+            namespace Lib
+            {
+                static class Far { public const int K = 9; }
+                static class Near { public static int K => 3; }
+            }
+            namespace App
+            {
+                using static Lib.Near;
+                static class T { public static int F() { if (K == 3) return 1; return 2; } }
+            }
+            """, "1\n"];
+        yield return ["alias-of-another-namespace-does-not-reach", """
+            WriteLine(B.U.F());
+            namespace Lib { static class Far { public const int K = 1; } }
+            namespace X { using D = Lib.Far; static class V { public static int G() => D.K; } }
+            namespace B
+            {
+                static class D { public static int K => 1; }
+                static class U { public static int F() { if (D.K == 1) return 1; return 0; } }
+            }
+            """, "1\n"];
+        yield return ["parameter-is-read-through-its-own-type", """
+            WriteLine(B.U.F(new B.Buf(0)) ? 1 : 2);
+            namespace A { public static class Buf { public const int Size = 4; } }
+            namespace B
+            {
+                public readonly struct Buf(int n) { public int Size => n; }
+                public static class U { public static bool F(Buf b) { if (b.Size == 0) return true; return false; } }
+            }
+            """, "1\n"];
     }
 
     [Theory]
@@ -70,6 +132,27 @@ public sealed class Round12SelfCtorScopeConditionTests
             namespace A { static class D { public const int K = B.D.K + 1; } }
             namespace B { static class D { public const int K = 1; } }
             """, "VIB000", new[] { ConstantCondition }];
+        yield return ["qualified-outer-const-is-still-constant", """
+            WriteLine(0);
+            static class T { public static void F() { if (/*at*/Outer.Flag) { } } }
+            public static class Outer { public const bool Flag = true; }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["namespace-type-over-an-outer-alias", """
+            using D = X.E;
+            WriteLine(N.U.F());
+            namespace N
+            {
+                static class D { public const int K = 1; }
+                static class U { public static int F() { if (/*at*/D.K == 1) return 1; return 0; } }
+            }
+            namespace X { static class E { } }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["value-named-like-its-type-still-reads-a-constant", """
+            WriteLine(0);
+            struct Color { public const int Max = 2; }
+            static class T { public static void F(Color Color) { if (/*at*/Color.Max == 2) { } } }
+            class H { byte Byte = 1; public void F() { if (/*at*/Byte.MaxValue == 255) { } } }
+            """, "VIB000", new[] { ConstantCondition, ConstantCondition }];
     }
 
     [Theory]
