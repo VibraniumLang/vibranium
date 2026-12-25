@@ -191,9 +191,9 @@ Exit codes:
 `run-mutation.sh ci` uses a fixed seed (20261118) and budget: 400 mutants, 8 bases per group, no reduction. It
 also runs every file at the top level of `eng/mutation/corpus/` unmodified, as a baseline probe. Probes are
 deduplicated only among themselves, so a corpus file whose text is also a test literal or a base still runs. The
-corpus holds reduced repros of the shapes under which self has accepted, or crashed on, a C#-invalid program; a
-shape whose fix has not landed waits in `pending/` instead (below). The corpus gates these inputs, not every shape of
-their first keys.
+corpus holds reduced repros of the shapes under which self has accepted, or crashed on, a C#-invalid program. The
+corpus gates these inputs, not every shape of their first keys. One file, `hand-c6-CS0220-enum-long-analyzer.cs`, is
+there because the in-process Analyzer crashed on it.
 The gate fails when any frontend accepts a C#-invalid program, and when a frontend crashes. Warning-only parity
 programs and subset rejections are printed as notes and never fail the gate.
 
@@ -204,14 +204,9 @@ it fixed. The gate prints each listed key that no longer reproduces. Any self ac
 known-open fails the gate, whatever its severity class. **On candidate 6 the list is empty and CI runs the gate
 without `--known-open`** (§5.2).
 
-Shapes that self still accepts while their fix is being written wait in `eng/mutation/corpus/pending/`, with
-`PENDING.tsv` naming each file's family and fix. The gate does not read that directory, and the self-test checks
-that. A file moves up into the corpus when its fix lands, and from then on it is gated. A whole key can also be
-waived with `--known-open`, which hides every shape of that key. `pending/` holds only the listed repros, so new
-shapes of the same key still fail the gate.
-
 The gate costs 1 to 2 minutes after the Release builds: 113 s against managed `vib-self.dll` and 75 s against
-native `vib-stage2` on candidate 6 pre14 (400 mutants from 35 bases, plus the 104 corpus files).
+native `vib-stage2` on candidate 6 pre14 (400 mutants from 35 bases, plus the 104 corpus files; the corpus has 124
+files since the 20 campaign-6 repros moved in, not re-timed).
 
 ## 5. Results on candidate 6 (not a release certification)
 
@@ -236,9 +231,9 @@ set is all self accepts and crashes of campaigns 3–5, their repros, the frozen
 * **Native vs managed:** the verdicts and `VIB` IDs agree on all 8,619 programs. Neither self crashed or timed out.
 
 So no first key reproduces a recorded shape on candidate 6. `known-open-ids.txt` is empty, and the CI step runs
-without `--known-open` (§4). This is about the recorded shapes. The newer campaign-6 shapes (§5.3) are still accepted
-under some of the same keys (CS0220, CS0103, CS0161, CS1503 and others), and under keys that have no gated file
-yet (CS8337, CS8958).
+without `--known-open` (§4). This is about the shapes recorded then. Campaign-6 (§5.3) found shapes that this
+candidate accepted under some of the same keys (CS0220, CS0103, CS0161, CS1503 and others) and under two more
+(CS8337, CS8958).
 
 ### 5.2 CI gate on candidate 6
 
@@ -258,8 +253,7 @@ The 104 corpus files are recorded shapes under 62 first keys. They are:
 * the O5 shapes (CS8121, CS0103, CS0246).
 
 Self rejects every one of them. That keeps these shapes rejected; it does not show that every shape of those keys
-is. The campaign-6 shapes (§5.3) are not gated yet: they wait in `corpus/pending/` (§4). Two of their keys,
-CS8337 and CS8958, have no gated file at all.
+is. The campaign-6 shapes (§5.3) were not part of this run; they are fixed since and gated.
 
 The unmodified pre13 gate ran only 72 of its 99 corpus files. The other 27 had the same text as a test-source string
 literal, and the corpus reader deduplicated probes against bases and test literals, so those 27 never ran. For 8
@@ -312,9 +306,9 @@ pre12, and by the inference above not on pre14 either.** Every third found a new
 last third found two new families.
 
 * **Hand triage.** 30 hand-written shapes were checked, on managed and native self, on pre12 (`replay/hand4`, `hand5`)
-  and pre13 (`hand6`). Every one is a C#-invalid shape of N1–N5 that both selves accept and Stage-0 rejects. They add
+  and pre13 (`hand6`). Every one is a C#-invalid shape of N1–N5 that both selves accepted and Stage-0 rejects. They add
   *accepted* N2 shapes under CS0246 (`[Zz(8)]`) and CS1729 (`[UnscopedRef(1)]`). The campaign also had first keys
-  CS0246 and CS1729, but only on mutants that self rejected. `corpus/pending/` keeps one to three of these shapes per
+  CS0246 and CS1729, but only on mutants that self rejected. `corpus/` keeps one to three of these shapes per
   family and key pair: four for N1/N2 under CS0220, and a fifth CS0220 file for the AD0001 crash below.
 * **asan mode, campaign-6.** `run-mutation.sh asan --per-id 3 --all-ids` selected 57 programs, and native `vib-stage2`
   built all 57 (`build --asan -O1`). 21 of them are under the nine defect keys: 12 mutants and 9 reduced repros. 19
@@ -326,23 +320,22 @@ last third found two new families.
   exited 0, and the valid N4 control, which exited 7.
 * **Result.** No P0 evidence in the runs that were made. With these selections, N1–N4 stay P1 and N5 P2. A clean run
   does not prove safety.
-* **N4 behaviour.** On the fall-through paths tested, self emits an implicit `return 0`. The program exits 0, and in
-  the shape that holds a `Vec<int>`, LSan reports no leak.
+* **N4 behaviour.** On the fall-through paths tested, self emitted an implicit `return 0`. The program exited 0, and
+  in the shape that holds a `Vec<int>`, LSan reported no leak.
 * **Earlier families.** None of the S1–S6 or O1–O5 families reappeared.
 
-These shapes await a separate fix in the self front end; the oracle does not fix them. Their repros wait
-in `eng/mutation/corpus/pending/`. That directory is not gated, and its files move into the corpus when the fix lands.
+All five families are fixed since, and the corpus gates their repros (`hand-c6-*.cs`).
 
 **Stage-0 and Analyzer crash (found by hand, not by the campaign).** On a non-int enum constant that does not fit in
-Int32, `CfgMirLowerer.TryMakeConstantOperand` calls `Convert.ToInt32` and throws. Results on pre13 (`adrun.log`):
-* Four C#-valid programs crash it: `enum L : long { A, Big = 1L << 40 }` with `L.Big`, directly and through a
-  conditional; `unchecked((L)long.MaxValue + 1)`; and `enum U : uint { Hi = 0x80000000 }`. `vib check` stops with
-  `vib error: Value was either too large or too small for an Int32.`, and a real `dotnet build` stops with AD0001.
-* Self rejects all four with VIB000 (enums must use `int`), which is the expected answer.
-* On the C#-invalid `(L)long.MaxValue + 1`, the tool's in-process Analyzer also throws. That repro is
-  `pending/hand-c6-CS0220-enum-long-analyzer.cs`.
-* No frontend accepts any of these programs. The crash is a defect and a parity break, not an invalid-C# accept. Its
-  fix is assigned on the Roslyn side.
+Int32, `CfgMirLowerer.TryMakeConstantOperand` called `Convert.ToInt32` and threw. Results on pre13 (`adrun.log`):
+* Four C#-valid programs crashed it: `enum L : long { A, Big = 1L << 40 }` with `L.Big`, directly and through a
+  conditional; `unchecked((L)long.MaxValue + 1)`; and `enum U : uint { Hi = 0x80000000 }`. `vib check` stopped with
+  `vib error: Value was either too large or too small for an Int32.`, and a real `dotnet build` stopped with AD0001.
+* Self rejected all four with VIB000 (enums must use `int`), which is the expected answer.
+* On the C#-invalid `(L)long.MaxValue + 1`, the tool's in-process Analyzer also threw. That repro is
+  `corpus/hand-c6-CS0220-enum-long-analyzer.cs`.
+* No frontend accepted any of these programs. The crash was a defect and a parity break, not an invalid-C# accept. It
+  is fixed since, and the repro is gated.
 
 ### 5.4 Earlier baselines on candidate r11-4
 
@@ -551,8 +544,7 @@ On r11-4, self also crashed (exit 101) on some C#-invalid input; candidate 6 rej
   including shapes not yet seen. Until a key leaves the file, CI cannot tell a partial fix from no fix. When a key is
   removed, its corpus files and the 400 seeded mutants keep those shapes rejected; they do not keep every shape of
   the key fixed. A different shape of the same key is caught only if a mutant happens to produce it. The gate prints
-  every listed key that no longer reproduces. Files in `corpus/pending/` are not gated at all until they are moved
-  up into the corpus.
+  every listed key that no longer reproduces.
 * **Oracle scope.** The SDK oracle is Roslyn in process. `verify-sdk.py` cross-checks repros against a real
   `dotnet build` with `Vibranium.App.props`. Multi-file projects, emit-only diagnostics, IDE code-style rules, other
   analyzers and other platforms are not covered. Campaigns and the gate ask every frontend only to `check`; only
@@ -583,7 +575,6 @@ On r11-4, self also crashed (exit 101) on some C#-invalid input; candidate 6 rej
 | `eng/mutation/severity-safety-ids.txt`, `severity-other-ids.txt` | Severity classes (§1): safety-relevant (P1, P0 with asan evidence) and other (P2), one ID per line with the likely self component and a reason. Priority only: they waive nothing. |
 | `eng/mutation/known-open-ids.txt` | First keys under which self still accepts or crashes on a C#-invalid program, assigned to the self fixes (empty on candidate 6) |
 | `eng/mutation/corpus/` | Regression corpus: reduced repros of recorded defect shapes whose fix has landed (plus hand-written shapes), run by `ci` (top level only) |
-| `eng/mutation/corpus/pending/` | Repros of assigned but unfixed shapes, with `PENDING.tsv` (family, first key, fix); not gated, moved up into the corpus when their fix lands |
 | `eng/mutation/verify-sdk.py` | Cross-checks repros against a real `dotnet build` with `Vibranium.App.props` |
 
 Outputs per run: `report.md` (summary, growth, defects by first key, warning-only parity, subset rejections, Stage-0 and
