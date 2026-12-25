@@ -4177,7 +4177,12 @@ internal sealed class FunctionEmitter(ModuleEmitter mod, MirFunction fn)
 
                 case MirProjection.Field fld:
                 {
-                    if (fld.ThroughClassHeap || curType is MirType.ClassType)
+                    // Some, Ok and Err are laid out as their payload: the field is the wrapper's own storage.
+                    if (curType is MirType.SomeWrapperType or MirType.OkWrapperType or MirType.ErrWrapperType)
+                    {
+                        curType = fld.FieldType;
+                    }
+                    else if (fld.ThroughClassHeap || curType is MirType.ClassType)
                     {
                         string clsName = ((MirType.ClassType)curType).Name;
                         string clsTy = _mod.GetClassStorageTypeName(clsName);

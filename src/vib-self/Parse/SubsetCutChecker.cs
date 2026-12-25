@@ -319,12 +319,22 @@ public static class SubsetCutChecker
         if (node.Kind == AstKind.PatUnion) return node.B >= 0 || DeclaresExpressionLocal(node.D, in ast);
         if (node.Kind == AstKind.PatNot) return DeclaresExpressionLocal(node.A, in ast);
         if (node.Kind == AstKind.PatLogic) return DeclaresExpressionLocal(node.B, in ast) || DeclaresExpressionLocal(node.C, in ast);
-        if (node.Kind == AstKind.ExprIsPattern || node.Kind == AstKind.ExprCast)
-            return DeclaresExpressionLocal(node.B, in ast);
-        if (node.Kind == AstKind.ExprUnary) return DeclaresExpressionLocal(node.B, in ast);
+        if (node.Kind == AstKind.ExprIsPattern || node.Kind == AstKind.ExprRange)
+            return DeclaresExpressionLocal(node.A, in ast) || DeclaresExpressionLocal(node.B, in ast);
+        if (node.Kind == AstKind.ExprCast || node.Kind == AstKind.ExprUnary) return DeclaresExpressionLocal(node.B, in ast);
+        // A switch expression's arms are scopes of their own; only its governing expression counts.
+        if (node.Kind == AstKind.ExprMember || node.Kind == AstKind.ExprFromEnd || node.Kind == AstKind.ExprSwitch)
+            return DeclaresExpressionLocal(node.A, in ast);
+        if (node.Kind == AstKind.ExprCollLit)
+        {
+            for (int i = 0; i < node.B; i++)
+                if (DeclaresExpressionLocal(ast.Extra[node.A + i], in ast)) return true;
+        }
         if (node.Kind == AstKind.ExprBinary || node.Kind == AstKind.ExprAssign || node.Kind == AstKind.ExprCond)
             return DeclaresExpressionLocal(node.B, in ast) || DeclaresExpressionLocal(node.C, in ast) ||
                 (node.Kind == AstKind.ExprCond && DeclaresExpressionLocal(node.A, in ast));
+        if ((node.Kind == AstKind.ExprCall || node.Kind == AstKind.ExprIndex) && DeclaresExpressionLocal(node.A, in ast))
+            return true;
         if (node.Kind == AstKind.ExprCall || node.Kind == AstKind.ExprNew || node.Kind == AstKind.ExprIndex)
         {
             for (int i = 0; i < node.C; i++)
