@@ -90,6 +90,11 @@ public sealed class Round12SelfCtorScopeConditionTests
                 public static class U { public static bool F(Buf b) { if (b.Size == 0) return true; return false; } }
             }
             """, "1\n"];
+        yield return ["local-function-parameter-hides-an-enclosing-const", """
+            const int Size = 1;
+            WriteLine(F(5) + Size);
+            static int F(int Size) { if (Size == 5) return 10; return 20; }
+            """, "11\n"];
     }
 
     [Theory]
@@ -151,8 +156,11 @@ public sealed class Round12SelfCtorScopeConditionTests
             WriteLine(0);
             struct Color { public const int Max = 2; }
             static class T { public static void F(Color Color) { if (/*at*/Color.Max == 2) { } } }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["keyword-typed-value-still-reads-its-constant", """
+            WriteLine(0);
             class H { byte Byte = 1; public void F() { if (/*at*/Byte.MaxValue == 255) { } } }
-            """, "VIB000", new[] { ConstantCondition, ConstantCondition }];
+            """, "VIB000", new[] { ConstantCondition }];
     }
 
     [Theory]

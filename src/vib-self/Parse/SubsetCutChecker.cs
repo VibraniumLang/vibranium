@@ -497,9 +497,23 @@ public static class SubsetCutChecker
             int bindingFunction = context.Function[node.TokIdx];
             int useFunction = context.Function[token];
             if (bindingFunction < 0 && useFunction >= 0 && ast.Funcs[useFunction].OwnerDeclId >= 0) continue;
+            if (ParameterHides(name, useFunction, bindingFunction, in ast, in context)) continue;
             if (result < 0 || context.BindingStart[nodeId] > context.BindingStart[result]) result = nodeId;
         }
         return result;
+    }
+
+    // Whether a parameter of the function in use, or of one around it inside the binding's, hides that local.
+    private static bool ParameterHides(int name, int function, int bindingFunction, in AstArena ast, in SubsetCutContext context)
+    {
+        while (function >= 0 && function != bindingFunction)
+        {
+            FuncDecl declaration = ast.Funcs[function];
+            for (int p = 0; p < declaration.ParamCount; p++)
+                if (ast.Params[declaration.ParamStart + p].NameId == name) return true;
+            function = (declaration.Flags & DeclFlags.IsLocalFunc) != 0 ? context.Function[declaration.TokIdx - 1] : -1;
+        }
+        return false;
     }
 
     private static int OwnerAt(int token, in AstArena ast, in TokenArena ta, in SubsetCutContext context)
@@ -1090,16 +1104,7 @@ public static class SubsetCutChecker
         if (node.Kind == AstKind.ExprIdent)
         {
             if (node.D == 1) return false;
-            if (FindLocal(node.A, node.TokIdx, in ast, in ta, in context) >= 0) return false;
-            int function = context.Function[node.TokIdx];
-            if (function >= 0)
-            {
-                FuncDecl declaration = ast.Funcs[function];
-                for (int p = 0; p < declaration.ParamCount; p++)
-                    if (ast.Params[declaration.ParamStart + p].NameId == node.A) return false;
-            }
-            for (int owner = OwnerAt(node.TokIdx, in ast, in ta, in context); owner >= 0; owner = ast.Types[owner].OwnerDeclId)
-                if (FindField(owner, node.A, in ast) >= 0) return false;
+            if (IsValueName(node.A, node.TokIdx, in ast, in ta, in names, in context)) return false;
             int source = ta.Tokens[node.TokIdx].SourceId;
             for (int u = 0; u < ast.Usings.Count; u++)
             {
@@ -1232,7 +1237,13 @@ public static class SubsetCutChecker
             }
         }
         int outer = FindExpressionType(node.A, in ast, in ta, in names, in context);
-        if (outer < 0) return -1;
+        if (outer < 0)
+        {
+            AstNode receiver = ast.Nodes[node.A];
+            bool value = receiver.Kind == AstKind.ExprCall || receiver.Kind == AstKind.ExprIndex ||
+                (receiver.Kind == AstKind.ExprIdent && IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in names, in context));
+            return value ? -2 : -1;
+        }
         OwnerMember member = DeclBinder.FindOwnerMember(node.B, outer, 0, 0, in ast, in names);
         if (member.Kind == DeclBinder.MemberNestedType) return member.Index;
         if (!ReadMember(node.B, outer, in member, in ast, out _, out int typeNode)) return -1;

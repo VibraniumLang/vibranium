@@ -122,7 +122,7 @@ public sealed class Round12SelfCtorScopeCallTests
         yield return ["captured-parameter-named-like-its-type-passes-over-an-unreachable-overload", """
             WriteLine(new P(new Color()).R());
             public class Color { public static int Make() => 1; private int Make(int x) => x; }
-            public class P(Color Color) { public int R() => Color.Make(); }
+            public class P(Color Color) { public Color Kept = Color; public int R() => Color.Make(); }
             """, "1\n"];
         yield return ["keyword-typed-value-takes-its-instance-members", """
             WriteLine(new Token("abc").Size());
@@ -133,9 +133,46 @@ public sealed class Round12SelfCtorScopeCallTests
             public class Token(string text) { public string String => text; public int Size() => String.AsUtf8().Length; }
             public class A(int seed) { public int Int32 => seed; public int R() => Int32.Twice(); }
             public class B { public int Int32 = 5; public int R() => Int32.Twice(); }
-            public static class C { const string String = "hey"; public static int R() => String.Length; }
+            public static class C { const string String = "hey"; public static int R() => String.AsUtf8().Length; }
             """, "3\n8\n10\n3\n"];
+        yield return ["constant-named-like-its-type-is-the-value-in-a-case-label", """
+            WriteLine(P.F(Color.Red));
+            WriteLine(P.F(Color.Green));
+            WriteLine(P.G(Color.Red));
+            public enum Color { Red, Green }
+            public static class P
+            {
+                const Color Color = Color.Green;
+                public static int F(Color c) { switch (c) { case Color: return 1; default: return 2; } }
+                public static int G(Color c) => c switch { Color => 1, _ => 2 };
+            }
+            """, "2\n1\n2\n"];
+        yield return ["mixed-group-with-one-applicable-kind", """
+            WriteLine(H.F(new Color()));
+            public sealed class Color
+            {
+                public static int M(int x) => 1;
+                public int M(int x, int y) => 2;
+                public static int N<T>(T x) => 3;
+                public int N(int x) => 4;
+            }
+            public static class H { public static int F(Color Color) => Color.M(1) * 100 + Color.M(1, 2) * 10 + Color.N<int>(1); }
+            """, "123\n"];
     }
+
+    [Fact]
+    public void TypeTestOfAValueNamedLikeItsTypeIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-type-test", """
+        WriteLine(F(Color.Red));
+        static int F(Color c) { const Color Color = Color.Green; return c is Color ? 1 : 2; }
+        public enum Color { Red, Green }
+        """, "VIB000");
+
+    [Fact]
+    public void CallThatFitsBothKindsThroughAValueNamedLikeItsTypeIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-mixed-group", """
+        WriteLine(H.F(new Color()));
+        public sealed class Color { public static int M(int x) => 1; public int M(long y) => 2; }
+        public static class H { public static int F(Color Color) => Color.M(1); }
+        """, "VIB000");
 
     [Theory]
     [MemberData(nameof(Accepted))]
@@ -298,6 +335,15 @@ public sealed class Round12SelfCtorScopeCallTests
                 }
             }
             """, "CS0133", new[] { NotConstant }];
+        yield return ["property-named-like-its-type-is-no-constant-pattern", """
+            WriteLine(P.F(Color.Red));
+            public enum Color { Red, Green }
+            public static class P
+            {
+                static Color Color => Color.Green;
+                public static int F(Color c) { switch (c) { case /*at*/Color: return 1; default: return 2; } }
+            }
+            """, "CS9135", new[] { "A constant value is expected in a pattern (CS9135)." }];
     }
 
     [Theory]
