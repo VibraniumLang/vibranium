@@ -119,15 +119,15 @@ internal static class SelfTests
             File.WriteAllText(Path.Combine(testsDirectory, "T.cs"), "class T { string S = \"" + repro + "\"; }");
             File.WriteAllText(Path.Combine(probeDirectory, "p.cs"), repro);
             File.WriteAllText(Path.Combine(probeDirectory, "q.cs"), repro);
-            // corpus/pending/ holds repros whose fix has not landed yet: the gate reads only the top level.
-            Directory.CreateDirectory(Path.Combine(probeDirectory, "pending"));
-            const string pending = "int k = 4; if (k is _) WriteLine(2);";
-            File.WriteAllText(Path.Combine(probeDirectory, "pending", "r.cs"), pending);
+            // The gate reads only the top level of the corpus.
+            Directory.CreateDirectory(Path.Combine(probeDirectory, "nested"));
+            const string nested = "int k = 4; if (k is _) WriteLine(2);";
+            File.WriteAllText(Path.Combine(probeDirectory, "nested", "r.cs"), nested);
             var read = Corpus.Read(scratch, probeDirectory, 16000);
             Check(read.Any(p => p.Group == "probes" && p.Source == repro) && read.Any(p => p.Group == "tests" && p.Source == repro),
                 "a corpus probe whose text is also a test literal still runs as a probe");
             Check(read.Count(p => p.Group == "probes" && p.Source == repro) == 1, "identical probes run once");
-            Check(!read.Any(p => p.Source == pending), "corpus/pending/ is not read as probes");
+            Check(!read.Any(p => p.Source == nested), "a corpus subdirectory is not read as probes");
         }
         finally
         {
