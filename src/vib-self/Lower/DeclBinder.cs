@@ -1069,6 +1069,20 @@ public static class DeclBinder
             }
         }
 
+        // A default value is checked where it is declared, whether or not a call ever uses it (CS0122).
+        for (int m = 0; m < ast.Funcs.Count; m++)
+        {
+            FuncDecl fn = ast.Funcs[m];
+            if (!bctx.CompilingStdItself && fn.OwnerDeclId >= 0 && ast.Types[fn.OwnerDeclId].UnitKind == UnitKinds.Std) continue;
+            for (int p = 0; p < fn.ParamCount; p++)
+            {
+                int defExpr = ast.Params[fn.ParamStart + p].DefaultExpr;
+                if (defExpr < 0 || ast.Nodes[defExpr].Kind != AstKind.ExprMember) continue;
+                bool defHadDiag = false;
+                _ = EvalConstOutsideLocals(defExpr, fn.OwnerDeclId, emitDiags: true, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref defHadDiag, primaryParamsFirstInOwner: false);
+            }
+        }
+
         bctx.ConstStrChunks.Clear();
         for (int ci = 0; ci < strChunks.Count; ci++) bctx.ConstStrChunks.Push(strChunks[ci]);
 

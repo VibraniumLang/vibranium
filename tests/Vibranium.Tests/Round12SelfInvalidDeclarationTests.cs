@@ -60,6 +60,26 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS1547", Void, "WriteLine(K.F<void>());\nstatic class K { public static int F<T>() => 0; }\n" };
         yield return new object[] { "CS1547", Void, "var x = default(void);\nreturn 0;\n" };
         yield return new object[] { "CS1547", Void, "Vec<int> v = [1];\nforeach (void x in v) { }\n" };
+        // a private constant of another type, on every path that reads a constant
+        yield return new object[] { "CS0122", "inaccessible", "const string A = K.S;\nWriteLine(A);\nstatic class K { private const string S = \"x\"; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "const int A = K.S;\nWriteLine(A);\nstatic class K { private const int S = 1; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "const bool A = K.S;\nWriteLine(A);\nstatic class K { private const bool S = true; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "const char A = K.S;\nWriteLine((int)A);\nstatic class K { const char S = 'x'; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "const double A = K.S;\nWriteLine(A > 0);\nstatic class K { private const double S = 1.5; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "using N = App.K;\nconst string A = N.S;\nWriteLine(A);\nnamespace App { public static class K { private const string S = \"x\"; } }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "const string A = App.K.S;\nWriteLine(A);\nnamespace App { public static class K { private const string S = \"x\"; } }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "const string A = K.S + \"y\";\nWriteLine(A);\nstatic class K { private const string S = \"x\"; }\n" };
+        yield return new object[] { "CS0122", "", "int x = 1;\nswitch (x) { case K.S: WriteLine(1); break; default: WriteLine(2); break; }\nstatic class K { private const int S = 1; }\n" };
+        yield return new object[] { "CS0122", "", "int x = 1;\nWriteLine(x switch { K.S => 1, _ => 2 });\nstatic class K { private const int S = 1; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "return 0;\nstatic class K { private const int S = 1; }\nstatic class U { public static int F(int x = K.S) => x; }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "WriteLine(U.B);\nstatic class K { private const int S = 1; }\nstatic class U { public const int B = K.S; }\n" };
+        // a switch expression takes its type from the arm types alone, so a constant does not convert
+        yield return new object[] { "CS8506", "A switch expression without a best common arm type requires a target type.", "bool c = false;\nvar r = GetI(out int y) switch { 2 when (c ? 2 : y) > 5 => 2147483648, _ => 2 };\nWriteLine(r);\nstatic int GetI(out int v) { v = 16777217; return 2; }\n" };
+        yield return new object[] { "CS8506", "A switch expression without a best common arm type requires a target type.", "int x = 1;\nvar r = x switch { 1 => 1u, _ => 2 };\nWriteLine(r);\n" };
+        // a user-defined compound assignment operator is public
+        yield return new object[] { "CS9308", "(CS9308)", "var a = new Acc(); a += [1]; WriteLine(a.V);\nstruct Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } [Mut] private void operator +=(ReadOnlySpan<int> s) { V = 2; } }\n" };
+        yield return new object[] { "CS9308", "(CS9308)", "var a = new Acc(); a += []; WriteLine(a.V);\nsealed class Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } [Mut] private void operator +=(ReadOnlySpan<int> s) { V = 2; } }\n" };
+        yield return new object[] { "CS9308", "(CS9308)", "return 0;\nsealed class Acc { public int V; [Mut] void operator +=(int x) { V = x; } }\n" };
         // var and default with nothing to take a type from
         yield return new object[] { "CS0818", NoInit, "var x;\nWriteLine(1);\n" };
         yield return new object[] { "CS8716", NoTarget, "var x = default;\nWriteLine(1);\n" };
@@ -198,4 +218,12 @@ public sealed class Round12SelfInvalidDeclarationTests
         Assert.Empty(check.Analyzer);
         Assert.True(check.Self.Length == 0, check.SelfOutput);
     }
+
+    // the valid neighbours of the rules above
+    [Theory]
+    [InlineData("WriteLine(K.Alias);\nWriteLine(K.N.Read());\nWriteLine(K.Pick(1));\nstatic class K\n{\n    private const string S = \"x\";\n    private const int I = 1;\n    public const string Alias = (S);\n    public static int Pick(int x) => x switch { K.I => K.I + 10, _ => 0 };\n    public static class N { public static string Read() { const string a = K.S; return a; } }\n}\n", "x\nx\n11\n")]
+    [InlineData("int x = 1;\nuint r = x switch { 1 => 2147483648, _ => 2 };\nbyte b = x switch { 1 => 7, _ => 2 };\nWriteLine(r);\nWriteLine(b);\nWriteLine(F(x switch { 1 => 2147483648, _ => 2 }));\nWriteLine(G(x));\nstatic uint F(uint v) => v;\nstatic uint G(int x) => x switch { 1 => 3000000000, _ => 5 };\n", "2147483648\n7\n2147483648\n3000000000\n")]
+    [InlineData("int x = 1;\nvar w = x switch { 1 => 1u, _ => 2u };\nvar v = x switch { 1 => 'a', _ => 65 };\nlong l = x switch { 2 => 1u, _ => -1 };\nWriteLine(w);\nWriteLine(v);\nWriteLine(l);\n", "1\n97\n-1\n")]
+    [InlineData("var a = new Acc(); a += [1]; WriteLine(a.V);\nsealed class Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } }\n", "1\n")]
+    public Task SelfHost_Round12_ValidNeighbours_Run(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 }

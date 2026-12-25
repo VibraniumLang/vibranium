@@ -2915,6 +2915,10 @@ public static class Parser
             {
                 diags.ReportTok(VibCodes.Unsupported, opTok, "Only 'void operator +=' is supported in Vibranium."u8);
             }
+            else if ((mFlags & DeclFlags.Public) == 0)
+            {
+                diags.ReportTok(VibCodes.Unsupported, opTok, "A user-defined compound assignment operator must be declared public (CS9308)."u8);
+            }
             var opParams = new Vec<ParamDecl>();
             ParseParamList(ref ctx, in ta, ref names, ref ast, ref diags, ref opParams);
             int pStart = ast.Params.Count;

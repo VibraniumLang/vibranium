@@ -2133,6 +2133,9 @@ public static class FuncLowerer
         types.Items[t].Kind != TypeKinds.Enum &&
         (t == TypeIds.I32 || CanImplicitNumericWiden(t, TypeIds.I32));
 
+    private static bool IsConstVisibleFrom(int callerOwnerDeclId, int declId, int flags, in AstArena ast, in BinderCtx bctx) =>
+        ast.Types[declId].Kind == TypeDeclKinds.Enum || DeclBinder.IsMemberAccessibleFrom(callerOwnerDeclId, declId, flags, in ast, in bctx);
+
     private static bool TryEvalTypedIntConstExpr(
         int exprId,
         int ownerDeclId,
@@ -2237,6 +2240,7 @@ public static class FuncLowerer
                         FieldDecl fd = ast.Fields[etd.FieldStart + f];
                         if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
                         {
+                            if (!IsConstVisibleFrom(ownerDeclId, earlyDecl, fd.Flags, in ast, in bctx)) return false;
                             int ft = etd.Kind == TypeDeclKinds.Enum
                                 ? FindExistingEnumTypeId(earlyDecl, in types)
                                 : TryResolveConstTargetType(fd.TypeNode, earlyDecl, in fctx, in ast, in ta, in names, in bctx, in types);
@@ -3207,6 +3211,7 @@ public static class FuncLowerer
                         FieldDecl fd = ast.Fields[mtd.FieldStart + f];
                         if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
                         {
+                            if (!IsConstVisibleFrom(ownerDeclId, mDecl, fd.Flags, in ast, in bctx)) return false;
                             int ft = TryResolveConstTargetType(fd.TypeNode, mDecl, in fctx, in ast, in ta, in names, in bctx, in types);
                             if (types.IsFloat(ft))
                             {
@@ -3548,6 +3553,7 @@ public static class FuncLowerer
                         FieldDecl fd = ast.Fields[mtd.FieldStart + f];
                         if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
                         {
+                            if (!IsConstVisibleFrom(ownerDeclId, mDecl, fd.Flags, in ast, in bctx)) return false;
                             int ft = TryResolveConstTargetType(fd.TypeNode, mDecl, in fctx, in ast, in ta, in names, in bctx, in types);
                             if (ft == TypeIds.Str)
                             {
@@ -3730,6 +3736,7 @@ public static class FuncLowerer
                         FieldDecl fd = ast.Fields[mtd.FieldStart + f];
                         if (fd.NameId == n.B && (fd.Flags & DeclFlags.IsConst) != 0)
                         {
+                            if (!IsConstVisibleFrom(ownerDeclId, mDecl, fd.Flags, in ast, in bctx)) return false;
                             int ft = TryResolveConstTargetType(fd.TypeNode, mDecl, in fctx, in ast, in ta, in names, in bctx, in types);
                             if (ft == TypeIds.Bool)
                             {
@@ -9756,6 +9763,14 @@ public static class FuncLowerer
         {
             int candidate = candidates[i];
             if (ClassifyBranchArmConversions(exprId, in n, candidate, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags) < 0) continue;
+            // C# picks a switch expression's type from the arm types alone: a constant converts only to a target type (CS8506).
+            bool reachable = true;
+            for (int j = 0; j < candidates.Count; j++)
+            {
+                int other = candidates[j];
+                if (other != candidate && types.IsInteger(other) && ClassifyByValueConversion(-1, other, candidate, in ast, in types) < 0) reachable = false;
+            }
+            if (!reachable) continue;
             if (best < 0 || ClassifyByValueConversion(-1, best, candidate, in ast, in types) >= 0)
             {
                 best = candidate;
