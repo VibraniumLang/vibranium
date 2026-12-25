@@ -1,0 +1,40 @@
+name: Evidence Generator Trial
+
+on:
+  push:
+    branches:
+      - "tmp/gen*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  trial:
+    name: "Trial ${{ matrix.profile }} ${{ matrix.seed }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, activation, soundness, extended]
+        seed: ["505", "606"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-toolchain
+      - name: Fuzz
+        env:
+          CONF_FAIL_ON: open
+          CONF_COUNT: "2500"
+          CONF_SEED: "${{ matrix.seed }}"
+          CONF_PROFILE: "${{ matrix.profile }}"
+          CONF_OUT: "${{ runner.temp }}/out"
+        run: ./eng/conformance/run-conformance.sh ci
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: "gen-${{ matrix.profile }}-${{ matrix.seed }}"
+          path: "${{ runner.temp }}/out"
