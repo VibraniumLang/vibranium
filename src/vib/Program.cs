@@ -109,14 +109,15 @@ if (emitLlPath is not null && command != "build")
     Console.Error.WriteLine("vib: --emit-ll only applies to 'build' (for the IR alone, use 'emit-ll -o out.ll')");
     return 2;
 }
-if (emitLlPath is not null && outputPath is not null && NameTheSameFile(outputPath, emitLlPath))
-{
-    Console.Error.WriteLine($"vib: --emit-ll names the same file as the output binary: '{emitLlPath}'");
-    return 2;
-}
 
 try
 {
+    if (emitLlPath is not null && outputPath is not null && NameTheSameFile(outputPath, emitLlPath))
+    {
+        Console.Error.WriteLine($"vib: --emit-ll names the same file as the output binary: '{emitLlPath}'");
+        return 2;
+    }
+
     var inputFiles = new List<string>(inputPaths);
     var compilation = VibraniumCompilerDriver.CreateCompilationFromPaths(
         inputPaths,
