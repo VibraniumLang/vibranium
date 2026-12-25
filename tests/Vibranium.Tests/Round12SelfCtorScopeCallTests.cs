@@ -198,7 +198,7 @@ public sealed class Round12SelfCtorScopeCallTests
         {
             Cell own = new Cell(2);
             public static Cell M(int x) => new Cell(1);
-            public ref Cell M(long y) => ref own;
+            [Mut] public ref Cell M(long y) => ref own;
         }
         public static class H { public static int F(Color Color) => Color.M(1).V; }
         """, "VIB000");
