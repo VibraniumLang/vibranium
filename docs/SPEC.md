@@ -226,7 +226,7 @@ Property patterns are not supported in Vibranium v0.2; Option and Result cases a
 | Type / Module | Whitelisted Member / Syntax | Receiver / Arg Mode & Loan Provenance | Canonical Panic (if any) |
 |---|---|---|---|
 | `Prelude` | `Some(T)`, `Ok()`, `Ok(T)`, `Err(E)`, `None`, `Move(T)` (`allows ref struct`) | Consumes `T`/`E` (`Copy` copies; `Ok()` produces `Ok<Unit>`); `None` and `Unit` are zero-safe `Copy`. | — |
-| `Some<T>`, `Ok<T>`, `Err<E>` | Constructors, `.Value`, `.Error` | Direct `.Value` / `.Error` **consumes** receiver, except that a `ref readonly` local or return of it only borrows the receiver (`VIB005` if non-movable `!Copy`; direct `.Deconstruct` is `VIB006` on linear, `VIB000` otherwise). | — |
+| `Some<T>`, `Ok<T>`, `Err<E>` | Constructors, `.Value`, `.Error` | Direct `.Value` / `.Error` **consumes** receiver (`VIB005` if non-movable `!Copy`; direct `.Deconstruct` is `VIB006` on linear, `VIB000` otherwise); a `ref readonly` local or `ref readonly` return of `.Value` / `.Error` only borrows the receiver. | — |
 | `Option<T>` | `Option(Some<T>)`, `Option(NoneType)` (implicit/explicit) | Consumes wrapper payload. | — |
 | `Option<T>` | `.IsSome`, `.IsEmpty` | `shared` borrow of receiver. | — |
 | `Option<T>` | `.IsNone(out var val)` | **Consumes** receiver; valid **only** in `if ([!]opt.IsNone(out var val))` guard (`VIB000` elsewhere). | — |

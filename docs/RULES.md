@@ -1835,7 +1835,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R3.3-asref-storage-location — Option.AsRef needs a receiver with a storage location, not a temporary
 - Quote (§3.3): .AsRef() is a this in Option<T> extension whose receiver must be a storage location, not a temporary: Make().AsRef() is rejected (VIB000), while o.AsRef() on a local o stays valid.
-- Expect: VIB000 on every frontend (decision F12)
+- Expect: VIB000 on every frontend
 - Reject shape: `MakeNode().AsRef()` and `OptionExtensions.AsRef(MakeNode())` on a temporary `Option<Node>`.
 - Accept shape: `o.AsRef()` and `OptionExtensions.AsRef(o)` on a local `Option<Node> o`, read through a pattern.
 - Reject: `Vibranium.Tests.Round12RuleWitnessAsRefTests.R3_3_AsRefStorageLocation_Reject` [analyzer, stage0, self]
@@ -2089,6 +2089,14 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: `new Some<int>(3).Value`.
 - Reject: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_5_WrapperValue_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_5_WrapperValue_Accept` [analyzer, stage0, self]
+
+### R3.5-wrapper-value-ref — a ref readonly local or return of .Value or .Error borrows the receiver
+- Quote (§3.5): a ref readonly local or ref readonly return of .Value / .Error only borrows the receiver.
+- Expect: VIB003
+- Reject shape: `ref readonly int r = ref s.Value; s = Some(6); WriteLine(r);`
+- Accept shape: `ref readonly int r = ref s.Value; WriteLine(r);` and `static ref readonly int F(in Some<int> w) => ref w.Value;`
+- Reject: `Vibranium.Tests.Round12SelfSmallParityTests.APayloadReferenceKeepsItsWrapperBorrowed` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12SelfSmallParityTests.AReferenceToAWrapperPayloadReadsTheWrapper` [analyzer, stage0, self]
 
 ### R3.5-option-conversions — Option and Result are built from their wrappers
 - Quote (§3.5): Option(Some<T>), Option(NoneType) (implicit/explicit)

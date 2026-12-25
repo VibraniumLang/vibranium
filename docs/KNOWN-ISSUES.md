@@ -10,7 +10,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 - **Failed links.** `vib build -o dir/app` creates `dir` before it links. If the link fails, `vib` leaves the empty directory.
 - **`vib run -o app`.** `vib` starts the program by the name you gave. With a relative name, .NET looks beside the compiler's own executable first, so it can start another file called `app`. Use an absolute path, or `vib build` and then `./app`. `vib-stage2 run` ignores `-o`.
 - **Very large or deeply nested sources.** Beyond the [supported sizes](SPEC.md#55-implementation-limits) a compiler can run out of stack or memory, and the system then ends it without a message. It can also take very long. Split the source.
-- **Directives after a `/** */` comment.** `vib` accepts a directive such as `#region` after a `/** */` comment on the same line, but a plain `dotnet build` rejects it with `CS1040`. Put every directive on a line of its own.
+- **Directives after a `/** */` comment.** `vib` and `vib-stage2` accept a directive such as `#region` after a `/** */` comment on the same line, but a plain `dotnet build` rejects it with `CS1040`. Put every directive on a line of its own.
 - **No version information.** `Vibranium.App.props` turns off the generated assembly attributes, because v0.2 supports no assembly-level attributes. The .NET build of a program therefore has no version or target-framework attribute.
 
 ## Analyzer
@@ -20,7 +20,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 
 ## Changes that are lost
 
-- **Changing a payload through `.Value` or `.Error`.** On a `Some<T>`, `Ok<T>` or `Err<E>` whose payload is a struct, calling a method that is not `readonly` on the payload (`some.Value.Bump()`) or on a struct field of it (`some.Value.Items.Add(1)`) works on a copy, so the change is lost. Every compiler accepts this, although [§3.1](SPEC.md#31-receiver-mutability-defensive-copy-ban--body-verification-vib004) of the specification says `VIB004`. Change a local and wrap it again: `var c = some.Value; c.Bump(); some = Some(c);`.
+- **Changing a payload through `.Value` or `.Error`.** On a `Some<T>`, `Ok<T>` or `Err<E>` whose payload is a struct of your own or a `Vibranium.Std` struct such as `StringBuf`, calling a method that is not `readonly` on the payload (`some.Value.Bump()`), or on a struct field of it (`some.Value.Items.Add(1)`), works on a copy, so the change is lost. Every compiler accepts this, although [§3.1](SPEC.md#31-receiver-mutability-defensive-copy-ban--body-verification-vib004) of the specification says `VIB004`; only a change of a `Vec<T>` payload itself (`some.Value.Add(1)`) gets it. Change a local and wrap it again: `var c = some.Value; c.Bump(); some = Some(c);`.
 
 ## Safe code that every compiler rejects
 
@@ -45,7 +45,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | Using the payload of `Some<T>`, `Ok<T>` or `Err<E>`, or a field of a struct payload, as an explicit `in` argument (`F(in s.Value)`) or as the receiver of `.AsRef()`; or assigning to a property or indexer with a `readonly` setter on a struct payload (`s.Value.P = 1`). Leave out the `in`, or put the payload in a local first | accepted | `VIB000` |
 | Your own constant or type called `Ok`, `Some`, `Err`, `None` or `NoneType`, written without a qualifier in a pattern (`case Ok:`, `code is None`, `s is Some t`). Qualify it (`case Status.Ok:`) or rename it | accepted | `VIB000` |
 | `c is not C`, also with a variable (`c is not C d`), when `c` already has the class type `C`. No Vibranium value is null, so the test is always false: leave it out | accepted | `VIB000` |
-| Calling a method that changes a `Vec<T>` (`Add`, `Pop`, `Clear` and the like) on the result of a property that returns the `Vec<T>` by value (`h.Items.Add(1)`). Store the result in a local first | accepted | `VIB000` |
+| Calling a method that changes a `Vec<T>` (`Add`, `Pop`, `Clear` and the like) on the result of a property that returns the `Vec<T>` by value (`h.Items.Add(1)`). `vib` changes a temporary, so the property is unaffected; store the result in a local and use the local | accepted | `VIB000` |
 | Calling `Color.M(1)` through a value `Color` of type `Color`, when a static and an instance method `M` both take that number of arguments. Rename the value | accepted | `VIB000` |
 | A `static` local function that uses a type parameter of its enclosing type or method, or calls a member of its generic type by an unqualified name | accepted | `VIB000` |
 | Assigning a `ReadOnlySpan<T>` parameter in a later argument of a call that also takes it by value (`F(r, r = q)`) | accepted | `VIB003` |
