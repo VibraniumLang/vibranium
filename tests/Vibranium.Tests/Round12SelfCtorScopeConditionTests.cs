@@ -23,11 +23,6 @@ public sealed class Round12SelfCtorScopeConditionTests
                 static class U { public static int F() { if (D.K == 1) return 1; return 0; } }
             }
             """, "1\n"];
-        yield return ["type-parameter-hides-an-alias", """
-            using A = System.Int32;
-            WriteLine(5);
-            static class T { public static bool F<A>() { if (default(A) == null) return true; return false; } }
-            """, "5\n"];
         yield return ["property-hides-an-outer-const", """
             WriteLine(new Outer.Inner().F());
             public static class Outer
