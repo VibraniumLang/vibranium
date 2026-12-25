@@ -80,6 +80,25 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS9308", "(CS9308)", "var a = new Acc(); a += [1]; WriteLine(a.V);\nstruct Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } [Mut] private void operator +=(ReadOnlySpan<int> s) { V = 2; } }\n" };
         yield return new object[] { "CS9308", "(CS9308)", "var a = new Acc(); a += []; WriteLine(a.V);\nsealed class Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } [Mut] private void operator +=(ReadOnlySpan<int> s) { V = 2; } }\n" };
         yield return new object[] { "CS9308", "(CS9308)", "return 0;\nsealed class Acc { public int V; [Mut] void operator +=(int x) { V = x; } }\n" };
+        // a private nested type, named from outside its type
+        yield return new object[] { "CS0122", "inaccessible", "const int L = A.N.K;\nWriteLine(L);\nstatic class A { private static class N { public const int K = 7; } }\n" };
+        yield return new object[] { "CS0122", "(CS0122)", "WriteLine(A.N.F());\nstatic class A { private static class N { public static int F() => 7; } }\n" };
+        yield return new object[] { "CS0122", "(CS0122)", "WriteLine(A.N.F());\nstatic class A { static class N { public static int F() => 7; } }\n" };
+        yield return new object[] { "CS0122", "(CS0122)", "var x = new A.N();\nWriteLine(x.V);\nstatic class A { private sealed class N { public int V = 1; } }\n" };
+        yield return new object[] { "CS0122", "(CS0122)", "Vec<A.N> v = [];\nWriteLine(v.Count);\nstatic class A { private sealed class N { } }\n" };
+        yield return new object[] { "CS0122", "inaccessible", "WriteLine((int)A.E.X);\nstatic class A { private enum E { X } }\n" };
+        // a signature type less accessible than its member
+        yield return new object[] { "CS0050", "(CS0050)", "WriteLine(K.Make().V);\npublic static class K { public static Box Make() => new Box(); }\nsealed class Box { public int V = 1; }\n" };
+        yield return new object[] { "CS0050", "(CS0050)", "return 0;\nstatic class K { private sealed class N { } public static N F() => new N(); }\n" };
+        yield return new object[] { "CS0051", "(CS0051)", "return 0;\nsealed class Box { }\npublic static class K { public static int F(Box b) => 1; }\n" };
+        yield return new object[] { "CS0051", "(CS0051)", "return 0;\nsealed class Box { }\npublic sealed class K { public K(Box b) { } }\n" };
+        yield return new object[] { "CS0051", "(CS0051)", "return 0;\nsealed class Box { }\npublic sealed class K(Box b) { public int V => 1; }\n" };
+        yield return new object[] { "CS0052", "(CS0052)", "return 0;\nsealed class Box { }\npublic sealed class K { public Box B = new Box(); }\n" };
+        yield return new object[] { "CS0052", "(CS0052)", "return 0;\nsealed class Box { }\npublic sealed class K { public Vec<Box> B = []; }\n" };
+        yield return new object[] { "CS0053", "(CS0053)", "return 0;\nsealed class Box { }\npublic static class K { public static Box B => new Box(); }\n" };
+        yield return new object[] { "CS0054", "(CS0054)", "return 0;\nsealed class Box { }\npublic sealed class K { public Box this[int i] => new Box(); }\n" };
+        yield return new object[] { "CS0055", "(CS0055)", "return 0;\nsealed class Box { }\npublic sealed class K { public int this[Box b] => 1; }\n" };
+        yield return new object[] { "CS0057", "(CS0057)", "return 0;\nsealed class Box { }\npublic sealed class K { [Mut] public void operator +=(Box b) { } }\n" };
         // var and default with nothing to take a type from
         yield return new object[] { "CS0818", NoInit, "var x;\nWriteLine(1);\n" };
         yield return new object[] { "CS8716", NoTarget, "var x = default;\nWriteLine(1);\n" };
@@ -225,5 +244,7 @@ public sealed class Round12SelfInvalidDeclarationTests
     [InlineData("int x = 1;\nuint r = x switch { 1 => 2147483648, _ => 2 };\nbyte b = x switch { 1 => 7, _ => 2 };\nWriteLine(r);\nWriteLine(b);\nWriteLine(F(x switch { 1 => 2147483648, _ => 2 }));\nWriteLine(G(x));\nstatic uint F(uint v) => v;\nstatic uint G(int x) => x switch { 1 => 3000000000, _ => 5 };\n", "2147483648\n7\n2147483648\n3000000000\n")]
     [InlineData("int x = 1;\nvar w = x switch { 1 => 1u, _ => 2u };\nvar v = x switch { 1 => 'a', _ => 65 };\nlong l = x switch { 2 => 1u, _ => -1 };\nWriteLine(w);\nWriteLine(v);\nWriteLine(l);\n", "1\n97\n-1\n")]
     [InlineData("var a = new Acc(); a += [1]; WriteLine(a.V);\nsealed class Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } }\n", "1\n")]
+    [InlineData("WriteLine(A.Run());\nstatic class A\n{\n    private static class N\n    {\n        public const int K = 7;\n        public static int F() => K;\n        public sealed class Box { public int V = 1; }\n    }\n    private enum E { X, Y }\n    public static class M { public static int G() => N.F() + A.N.K + (int)E.Y; }\n    public static int Run() { A.N.Box b = new A.N.Box(); return M.G() + b.V; }\n}\n", "16\n")]
+    [InlineData("WriteLine(K.Make().V);\nWriteLine(H.Run());\nWriteLine(Q.F().V);\nWriteLine(G.Id<int>(4));\nVec<Item> items = Pub.Items();\nWriteLine(items.Count);\nstatic class K { public static Box Make() => new Box(); }\nsealed class Box { public int V = 1; }\nsealed class H\n{\n    private sealed class N { public int V = 2; }\n    private static N Make() => new N();\n    public static int Run() => Make().V;\n}\npublic static class Q { internal static Box F() => new Box(); }\npublic static class G { public static Box Id<Box>(Box x) => x; }\npublic sealed class Item { }\npublic static class Pub { public static Vec<Item> Items() => [new Item()]; }\n", "1\n2\n1\n4\n1\n")]
     public Task SelfHost_Round12_ValidNeighbours_Run(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 }

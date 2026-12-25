@@ -2136,7 +2136,8 @@ public static class FuncLowerer
         (t == TypeIds.I32 || CanImplicitNumericWiden(t, TypeIds.I32));
 
     private static bool IsConstVisibleFrom(int callerOwnerDeclId, int declId, int flags, in AstArena ast, in BinderCtx bctx) =>
-        ast.Types[declId].Kind == TypeDeclKinds.Enum || DeclBinder.IsMemberAccessibleFrom(callerOwnerDeclId, declId, flags, in ast, in bctx);
+        DeclBinder.IsTypeAccessibleFrom(callerOwnerDeclId, declId, in ast, bctx.CompilingStdItself) &&
+        (ast.Types[declId].Kind == TypeDeclKinds.Enum || DeclBinder.IsMemberAccessibleFrom(callerOwnerDeclId, declId, flags, in ast, in bctx));
 
     private static bool TryEvalTypedIntConstExpr(
         int exprId,
@@ -8988,6 +8989,8 @@ public static class FuncLowerer
                     TypeDecl ctd = ast.Types[ci];
                     if (ctd.OwnerDeclId == parentDeclId && ctd.NameId == n.B && ctd.TypeParamCount == n.D)
                     {
+                        if (!DeclBinder.IsTypeAccessibleFrom(curOwner, ci, in ast, bctx.CompilingStdItself))
+                            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[n.TokIdx], "Type is inaccessible due to its protection level (CS0122)."u8);
                         declId = ci;
                         InstantiateResolvedStaticTarget(declId, n.C, n.D, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out concreteTypeId);
                         return true;
