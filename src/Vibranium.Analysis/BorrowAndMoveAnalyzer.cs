@@ -3236,15 +3236,19 @@ public static class BorrowAndMoveAnalyzer
             if (cm.Place.LocalId >= 0 && cm.Place.LocalId < _localCount && _isBorrowCarrier[cm.Place.LocalId])
             {
                 result.UnionWith(prov.GetLoans(cm.Place.LocalId));
-                if (isMove && cm.Place.Projections.Count == 0 &&
-                    _fn.Locals[cm.Place.LocalId] is { IsParam: true, PassKind: MirPassKind.ByValue })
-                {
-                    // A value moved out of a view parameter no longer borrows the parameter's place, only its origin.
-                    result.RemoveWhere(l => l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == cm.Place.LocalId);
-                }
+                if (isMove) DropMovedParameterPlace(cm.Place, result);
             }
 
             return result;
+        }
+
+        // A value moved out of a by-value view parameter no longer borrows the parameter's place, only its origin.
+        private void DropMovedParameterPlace(MirPlace moved, HashSet<Loan> loans)
+        {
+            if (moved.Projections.Count == 0 && _fn.Locals[moved.LocalId] is { IsParam: true, PassKind: MirPassKind.ByValue })
+            {
+                loans.RemoveWhere(l => l.Kind == LoanKind.PlaceBorrow && l.CursorOrStackLocalId == moved.LocalId);
+            }
         }
 
         private HashSet<int> ReadsOfRvalue(MirRvalue rv)
@@ -3516,8 +3520,13 @@ public static class BorrowAndMoveAnalyzer
                          cm.Place.LocalId < _localCount &&
                          _isBorrowCarrier[cm.Place.LocalId])
                 {
-                    result.UnionWith(ComputeLoansForPlaceBorrow(cm.Place,
-                        _module.IsExclusiveView(cm.Type), prov));
+                    var lent = ComputeLoansForPlaceBorrow(cm.Place, _module.IsExclusiveView(cm.Type), prov);
+                    // A span argument is reborrowed; any other view that isn't Copy is moved into the call.
+                    if (cm.Type is not (MirType.SpanType or MirType.Utf8ScanViewType) && !_module.IsCopy(cm.Type))
+                    {
+                        DropMovedParameterPlace(cm.Place, lent);
+                    }
+                    result.UnionWith(lent);
                 }
             }
 
@@ -3748,15 +3757,7 @@ public static class BorrowAndMoveAnalyzer
             HashSet<int>? ancestorCarriers = null;
             if (!writesWholeLocal && targetPlace.LocalId >= 0 && targetPlace.LocalId < _localCount && _isBorrowCarrier[targetPlace.LocalId])
             {
-                ancestorCarriers = new HashSet<int> { targetPlace.LocalId };
-                foreach (var selfLoan in prov.GetLoans(targetPlace.LocalId))
-                {
-                    int ancId = selfLoan.CursorOrStackLocalId;
-                    if (selfLoan.Kind != LoanKind.ReservedOverlap && ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
-                    {
-                        ancestorCarriers.Add(ancId);
-                    }
-                }
+                ancestorCarriers = CollectAncestorCarriers(targetPlace, prov);
             }
 
             // A store through a shared binding may target a ref temporary formed while
@@ -3922,6 +3923,8 @@ public static class BorrowAndMoveAnalyzer
                   _isBorrowedPatternBinding[place.LocalId] &&
                   !_module.IsCopy(_fn.Locals[place.LocalId].Type);
 
+        // The carriers that `place` was borrowed through. The parameter that an origin names is one of them, also after its
+        // value was moved out of it: a cursor stepped back into the parameter was borrowed through the value's new holder.
         private HashSet<int> CollectAncestorCarriers(MirPlace place, ProvenanceState prov)
         {
             var ancestors = new HashSet<int> { place.LocalId };
@@ -3929,7 +3932,7 @@ public static class BorrowAndMoveAnalyzer
             {
                 foreach (var selfLoan in prov.GetLoans(place.LocalId))
                 {
-                    int ancId = selfLoan.CursorOrStackLocalId;
+                    int ancId = selfLoan.OriginParameterId >= 0 ? selfLoan.OriginParameterId : selfLoan.CursorOrStackLocalId;
                     if (selfLoan.Kind != LoanKind.ReservedOverlap && ancId >= 0 && ancId < _localCount && _isBorrowCarrier[ancId])
                     {
                         ancestors.Add(ancId);
