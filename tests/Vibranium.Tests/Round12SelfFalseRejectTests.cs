@@ -170,6 +170,13 @@ public sealed class Round12SelfFalseRejectTests
         public sealed class Box { public int V = 6; }
         public struct Holder(Box b) { public Box B = b; public ref int R => ref B.V; }
         """, "4\n6\n")]
+    // So is a value read of a `ref` indexer.
+    [InlineData("""
+        var h = Some(new Holder(new Box()));
+        WriteLine(h.Value[0]);
+        public sealed class Box { public int V = 6; }
+        public struct Holder(Box b) { public Box B = b; public ref int this[int i] => ref B.V; }
+        """, "6\n")]
     // Neither a `?:` over payloads nor a class payload changes a readonly wrapper field.
     [InlineData("""
         var s = Some(MkV());
@@ -239,6 +246,8 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("Some<Vec<int>> some = Some(MkV());\nforeach (ref var x in some.Value) x = 1;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
     [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value.Slice(0, 1)[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
     [InlineData("Outer.R.Go();\nnamespace N { public static class C { public const int V = 7; } }\nnamespace Outer\n{\n    namespace N { public static class C { public static int V => 1; } }\n    public static class R { public static void Go() { if (global::N.C.V == 7) WriteLine(1); } }\n}\n", "VIB000")]
+    [InlineData("var h = Some(new Holder(new Box()));\nh.Value[0] = 1;\npublic sealed class Box { public int V = 6; }\npublic struct Holder(Box b) { public Box B = b; public ref int this[int i] => ref B.V; }\n", "VIB004")]
+    [InlineData("var h = Some(new Holder(new Box()));\nF(ref h.Value[0]);\nstatic void F(ref int x) => x = 1;\npublic sealed class Box { public int V = 6; }\npublic struct Holder(Box b) { public Box B = b; public ref int this[int i] => ref B.V; }\n", "VIB004")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
 
     [Theory]

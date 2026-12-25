@@ -178,6 +178,15 @@ public static class SubsetCutChecker
             FuncDecl function = ast.Funcs[f];
             if (function.BodyNode < 0 || function.TokIdx < 0 || function.TokIdx >= ta.Tokens.Count) continue;
             int body = ast.Nodes[function.BodyNode].TokIdx;
+            // A synthesized primary constructor has no body of its own: its range ends with its type.
+            if (function.OwnerDeclId >= 0)
+            {
+                TypeDecl declaringType = ast.Types[function.OwnerDeclId];
+                if (DeclBinder.IsPrimaryCtor(in function, in declaringType))
+                {
+                    while (body < ta.Tokens.Count && ta.Tokens[body].Kind != TokKind.LBrace && ta.Tokens[body].Kind != TokKind.Semi && ta.Tokens[body].Kind != TokKind.Eof) body += 1;
+                }
+            }
             int end = body;
             if (ta.Tokens[body].Kind == TokKind.LBrace) end = context.End[body];
             else
@@ -1045,7 +1054,7 @@ public static class SubsetCutChecker
         int step = 0;
         while (DeclBinder.TryStepEnclosingNamespace(current, ref step, in ast, in names, out int level))
         {
-            if (FindLevelType(name, level, source, in ast, in names) != -1) return false;
+            if (FindLevelType(name, 0, level, source, in ast, in names) != -1) return false;
             for (int u = 0; u < ast.Usings.Count; u++)
             {
                 UsingEntry entry = ast.Usings[u];
@@ -1148,29 +1157,33 @@ public static class SubsetCutChecker
             if (FindValue(node.A, node.TokIdx, in ast, in ta, in names, in context, out _, out int typeNode))
                 return FindType(typeNode, in ast, in names);
         }
-        int visible = node.Kind == AstKind.ExprIdent ? FindVisibleType(node.A, node.TokIdx, in ast, in ta, in names, in context) :
+        int arity = node.Kind == AstKind.ExprIdent ? node.C : (node.Kind == AstKind.ExprMember ? node.D : 0);
+        int visible = node.Kind == AstKind.ExprIdent ? FindVisibleType(node.A, arity, node.TokIdx, in ast, in ta, in names, in context) :
             (node.Kind == AstKind.ExprMember ? FindQualifiedType(in node, in ast, in ta, in names, in context) : -1);
         if (visible >= 0) return visible;
         if (visible == -2) return -1;
         int name = node.Kind == AstKind.ExprIdent ? node.A : (node.Kind == AstKind.ExprMember ? node.B : -1);
         for (int t = 0; t < ast.Types.Count; t++)
-            if (ast.Types[t].NameId == name) return t;
+            if (ast.Types[t].NameId == name && ast.Types[t].TypeParamCount == arity) return t;
         return -1;
     }
 
     // The type a simple name means at `token`: a nested type of an enclosing type, then what the nearest
     // namespace level that has the name makes of it; -1 and -2 as for one level.
-    private static int FindVisibleType(int name, int token, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context)
+    private static int FindVisibleType(int name, int arity, int token, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context)
     {
         int owner = OwnerAt(token, in ast, in ta, in context);
         int current = owner >= 0 ? ast.Types[owner].NsId : -1;
         for (; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
-            if (ast.NestedTypes.Get(AstArena.NestedTypeKey(owner, name)) is Some<int> nested) return nested.Value;
+        {
+            int nested = FindNestedType(owner, name, arity, in ast);
+            if (nested >= 0) return nested;
+        }
         int source = ta.Tokens[token].SourceId;
         int step = 0;
         while (DeclBinder.TryStepEnclosingNamespace(current, ref step, in ast, in names, out int level))
         {
-            int found = FindLevelType(name, level, source, in ast, in names);
+            int found = FindLevelType(name, arity, level, source, in ast, in names);
             if (found != -1) return found;
         }
         return -1;
@@ -1179,13 +1192,14 @@ public static class SubsetCutChecker
     // What `name` means as a type at one namespace level: a type declared there, then what an alias of the
     // level names, then a type a `using N;` of it imports. -1 when the level has no such name, -2 when its
     // alias names no declared type.
-    private static int FindLevelType(int name, int level, int source, in AstArena ast, in Interner names)
+    private static int FindLevelType(int name, int arity, int level, int source, in AstArena ast, in Interner names)
     {
-        if (ast.TopTypes.Get(AstArena.NestedTypeKey(level, name)) is Some<int> declared) return declared.Value;
+        int declared = FindTopType(level, name, arity, in ast);
+        if (declared >= 0) return declared;
         for (int u = 0; u < ast.Usings.Count; u++)
         {
             UsingEntry entry = ast.Usings[u];
-            if (entry.Kind != UsingKinds.Alias || entry.AliasOrNsId != name || entry.EnclosingNsId != level ||
+            if (arity != 0 || entry.Kind != UsingKinds.Alias || entry.AliasOrNsId != name || entry.EnclosingNsId != level ||
                 (entry.ScopeLevel != 0 && entry.SourceId != source)) continue;
             int target = FindType(entry.TargetNode, in ast, in names);
             return target >= 0 ? target : -2;
@@ -1193,8 +1207,9 @@ public static class SubsetCutChecker
         for (int u = 0; u < ast.Usings.Count; u++)
         {
             UsingEntry entry = ast.Usings[u];
-            if (entry.Kind == UsingKinds.Namespace && entry.EnclosingNsId == level && (entry.ScopeLevel == 0 || entry.SourceId == source) &&
-                ast.TopTypes.Get(AstArena.NestedTypeKey(entry.AliasOrNsId, name)) is Some<int> imported) return imported.Value;
+            if (entry.Kind != UsingKinds.Namespace || entry.EnclosingNsId != level || (entry.ScopeLevel != 0 && entry.SourceId != source)) continue;
+            int imported = FindTopType(entry.AliasOrNsId, name, arity, in ast);
+            if (imported >= 0) return imported;
         }
         return -1;
     }
@@ -1231,18 +1246,36 @@ public static class SubsetCutChecker
         int outer = FindExpressionType(node.A, in ast, in ta, in names, in context);
         if (outer < 0)
         {
-            // A chain read from a value is a value all the way.
+            // A chain read from a value is a value all the way, and only a plain name can start at a type.
             AstNode receiver = ast.Nodes[node.A];
             while (receiver.Kind == AstKind.ExprMember) receiver = ast.Nodes[receiver.A];
-            bool value = receiver.Kind == AstKind.ExprCall || receiver.Kind == AstKind.ExprIndex || receiver.Kind == AstKind.ExprThis ||
-                (receiver.Kind == AstKind.ExprIdent && IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in names, in context));
+            bool value = receiver.Kind != AstKind.ExprIdent || IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in names, in context);
             return value ? -2 : -1;
+        }
+        // A member lookup ignores type arguments, so a generic nested type is matched by its arity first.
+        if (node.D > 0)
+        {
+            int generic = FindNestedType(outer, node.B, node.D, in ast);
+            if (generic >= 0) return generic;
         }
         OwnerMember member = DeclBinder.FindOwnerMember(node.B, outer, 0, 0, in ast, in names);
         if (member.Kind == DeclBinder.MemberNestedType) return member.Index;
         if (!ReadMember(node.B, outer, in member, in ast, out _, out int typeNode)) return -1;
         int type = FindType(typeNode, in ast, in names);
         return type >= 0 ? type : -2;
+    }
+
+    // The type nested in `owner` with this many type parameters, or -1.
+    private static int FindNestedType(int owner, int name, int arity, in AstArena ast)
+    {
+        // NestedTypes holds only types without type parameters.
+        if (arity == 0) return ast.NestedTypes.Get(AstArena.NestedTypeKey(owner, name)) is Some<int> nested ? nested.Value : -1;
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            TypeDecl type = ast.Types[t];
+            if (type.OwnerDeclId == owner && type.NameId == name && type.TypeParamCount == arity) return t;
+        }
+        return -1;
     }
 
     // The top-level type of a namespace (-1 is the root) with this many type parameters, or -1.

@@ -105,6 +105,9 @@ public struct FuncLowerCtx
     // The expression about to be lowered where Stage-0 reads a wrapper payload into a temporary (a method or getter
     // receiver, the base of a field), so a mutation there changes the copy and not the readonly wrapper field.
     public int CopiedPayloadExpr;
+    // The index expression being read as a value, else -1: Stage-0 copies the payload for that read even when the
+    // indexer returns by reference.
+    public int ValueReadIndexExpr;
     public Vec<VarBinding> Vars;
     public Vec<VarBinding> EnclosingBindings;
     public Vec<int> HoistedConstantTokens;
@@ -179,6 +182,7 @@ public struct FuncLowerCtx
         SourceReadonlyLocals = new Vec<byte>(16);
         PayloadCopyTemps = new Vec<int>();
         CopiedPayloadExpr = -1;
+        ValueReadIndexExpr = -1;
         Vars = new Vec<VarBinding>(16);
         EnclosingBindings = new Vec<VarBinding>();
         HoistedConstantTokens = new Vec<int>();
@@ -10516,7 +10520,8 @@ public static class FuncLowerer
                         }
                         bool needMut = mutRecv || lenNeedsMut;
                         int outerRead = BeginWrapperRead(isFromEnd ? -1 : n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                        if (!isFromEnd && (idxFd.Flags & DeclFlags.ReturnsByRef) == 0) fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
+                        bool copiesPayload = (idxFd.Flags & DeclFlags.ReturnsByRef) == 0 || exprId == fctx.ValueReadIndexExpr;
+                        if (!isFromEnd && copiesPayload) fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                         int recvPl = LowerPlaceOrTemp(n.A, targetType, needMut, needMut || isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         int wrapper = EndWrapperRead(outerRead, ref fctx);
                         recvPl = ReserveReceiverPlace(recvPl, targetType, isMut: needMut, isTwoPhase: needMut, tokIdx, ref fctx, ref mir);
@@ -11652,7 +11657,9 @@ public static class FuncLowerer
     private static int LowerIndexValue(int exprId, int tokIdx, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
         ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags, out int pl)
     {
+        fctx.ValueReadIndexExpr = exprId;
         pl = LowerPlace(exprId, isMut: false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        fctx.ValueReadIndexExpr = -1;
         int elemT = mir.Places[pl].TypeId;
         int derefOp = mir.AddOperand(new MirOperand(MirOpKinds.CopyOrMove, pl, 0, elemT, tokIdx,
             SourceExpressionStartToken(exprId, in ast)));

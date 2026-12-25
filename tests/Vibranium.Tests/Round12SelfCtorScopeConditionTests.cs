@@ -95,6 +95,18 @@ public sealed class Round12SelfCtorScopeConditionTests
             WriteLine(F(5) + Size);
             static int F(int Size) { if (Size == 5) return 10; return 20; }
             """, "11\n"];
+        yield return ["type-arguments-pick-the-generic-type-over-its-namesake", """
+            if (G<int>.V == 7) WriteLine(1);
+            public static class G { public const int V = 7; }
+            public static class G<T> { public static int V => 7; }
+            """, "1\n"];
+        yield return ["member-chain-from-new-is-not-read-by-a-type-name", """
+            if (new G<Holder>(new Holder()).Item.Box.N == 4) WriteLine(1);
+            static class Box { public const int N = 3; }
+            sealed class G<T>(T item) { public T Item = item; }
+            sealed class Holder { public Inner Box = new Inner(); }
+            sealed class Inner { public int N = 4; }
+            """, "1\n"];
     }
 
     [Theory]
@@ -160,6 +172,18 @@ public sealed class Round12SelfCtorScopeConditionTests
         yield return ["keyword-typed-value-still-reads-its-constant", """
             WriteLine(0);
             class H { byte Byte = 1; public void F() { if (/*at*/Byte.MaxValue == 255) { } } }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["type-arguments-reach-the-constant-of-the-generic-type", """
+            WriteLine(0);
+            if (/*at*/G<int>.V == 7) { }
+            public static class G { public static int V => 7; }
+            public static class G<T> { public const int V = 7; }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["primary-constructor-does-not-own-a-later-type", """
+            WriteLine(0);
+            if (/*at*/D.K == 2) { }
+            public class C(int n) { public int N => n; }
+            static class D { public const int K = J + 1; public const int J = 1; }
             """, "VIB000", new[] { ConstantCondition }];
     }
 
