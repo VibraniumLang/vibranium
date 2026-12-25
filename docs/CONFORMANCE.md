@@ -59,16 +59,17 @@ Every generated program goes through four oracles:
 ## 2. Generator
 
 * **Grammar/AST based.** Programs are typed ASTs (`Ast.cs`) printed deterministically (`Printer.cs`). Tags are computed from the AST structure, not from generator intent, so a minimized program carries exactly the features it still contains.
-* **Anchors.** There are 24 general productions (`SwitchStmt`, `SwitchExpr`, `OutArg`, `Underscore`, `Const`, `LocalFunc`, `StructInit`, `RefParams`, `Collection`, `CondArg`, `Loop`, `Using`, `OptionResult`, `Panic`, `Arith`, `PatternVar`, `ClassInstance`, `Banned`, from release-7.1 `UnionSwitch`, described below, and the five family anchors `Growth`, `Bounds`, `Overlap`, `SharedWrite` and `LinearExit`). Each one randomizes its own shape: selector type, labels, guards, placement, container (top-level or class method), static local functions, helper methods and receivers.
-* **Pairwise or better interactions.** Program *i* uses ordered anchor pair *i* mod 576 from a seed-shuffled schedule of all 24×24 pairs, so every ordered pair is covered every 576 programs. With probability 0.3 a third anchor is nested innermost.
-* **Family anchors** (`ProductionsFamilies.cs`). Each covers a whole family of shapes in its own helper functions:
-  Vec growth from every start state (empty, at capacity, shrunk) by every growing call, element size and owner; indexes,
-  slices and lengths at and around the bound on Vec, Span, ReadOnlySpan, `u8` literals, slices and struct elements; pairs
-  of exclusive and shared argument borrows of one root, including receivers and constructors; writes of every kind
-  through every kind of shared place, with the same writes through writable places; and `Res`, `Option<Res>` and
-  `Result<Res, int>` on every exit path. A program holds at most one SPEC-invalid family scenario, so that one missed
-  diagnostic is not hidden by a second of the same ID. A program with a `Growth` anchor also runs its `-O0` legs under
-  ASan/LSan (unless `--exec-rate` is 0), because a short allocation is otherwise silent.
+* **Anchors.** There are 28 general productions (`SwitchStmt`, `SwitchExpr`, `OutArg`, `Underscore`, `Const`, `LocalFunc`, `StructInit`, `RefParams`, `Collection`, `CondArg`, `Loop`, `Using`, `OptionResult`, `Panic`, `Arith`, `PatternVar`, `ClassInstance`, `Banned`, from release-7.1 `UnionSwitch`, described below, and the family anchors `Growth`, `Bounds`, `Overlap`, `SharedWrite`, `LinearExit`, `Values`, `Library`, `ViewFlow` and `Names`). Each one randomizes its own shape: selector type, labels, guards, placement, container (top-level or class method), static local functions, helper methods and receivers.
+* **Pairwise or better interactions.** Program *i* uses ordered anchor pair *i* mod 784 from a seed-shuffled schedule of all 28×28 pairs, so every ordered pair is covered every 784 programs. With probability 0.3 a third anchor is nested innermost.
+* **Family anchors** (`ProductionsFamilies.cs`, `ProductionsValues.cs`, `ProductionsFlow.cs`). Each covers a whole family
+  of shapes in its own helper functions: Vec growth from every start state; indexes, slices and lengths at and around
+  the bound; pairs of argument and receiver borrows of one root; writes through every kind of shared place; linear
+  values and owners on every exit path; operator precedence, prefix and postfix forms, literals and constants; the
+  library members at their boundaries and the views they invalidate; view parameters assigned again, views taken in
+  loop conditions and guards, and values moved out of borrowed places; zeroed values and names that look like keywords.
+  A program holds at most one SPEC-invalid family scenario, so that one missed diagnostic is not hidden by a second of
+  the same ID. A program with a `Growth` or `Library` anchor also runs its `-O0` legs under ASan/LSan
+  (unless `--exec-rate` is 0), because a short allocation or a leak is otherwise silent.
 * **Near-miss mutations** (rate 0.3, `Mutator.cs`): duplicate name, declaration moved after use, initializer dropped, argument modifier changed, declaration embedded as an `if` body, switch terminator or default dropped, cases reversed, scope leak, `const` turned into `var`, `static` removed from a local function. Most mutants are C#-invalid on purpose, and every frontend must reject them.
 * **Bounded and reproducible.** Programs are at most 30 printed lines, 45 with a family anchor (the shortest of 12 draws if none fits). Each one is a pure function of `(seed, index)` (SplitMix64), and `replay --seed S --index I` regenerates it exactly with the same tool version. Re-draws for the size bound are derived from the same seed.
 * **No hard-coded repros.** Known-root repros are not generator templates. Calibration measures whether the general productions rediscover them.
@@ -84,8 +85,8 @@ Every generated program goes through four oracles:
   also carry one deliberate borrow-rule near-miss that is valid C# but invalid Vibranium (catalog kind
   `vib-invalid`, expected ID in the row): the frontends must then agree on the IDs, and `summary.json`/`report`
   count per tag how often every frontend accepted such a program, as a lead to vet by hand. The extended schedule is
-  the 265 ordered pairs of the 29 anchors that contain at least one new anchor (the 576 default pairs are not
-  repeated), the optional third anchor is drawn from all 29, and programs
+  the 305 ordered pairs of the 33 anchors that contain at least one new anchor (the 784 default pairs are not
+  repeated), the optional third anchor is drawn from all 33, and programs
   may have up to 45 lines. A (seed, index) pair is reproducible within its profile: pass the same `--profile` to
   `replay`.
 * **Activation profile (opt-in, `--profile activation` or `CONF_PROFILE=activation`).** Nine more anchors target the
@@ -125,8 +126,8 @@ Every generated program goes through four oracles:
   `// <auto-generated/>` and 8% carry the marker line `// vib-conformance: file-name Program.g.cs`, which makes the
   engine compile the program as `Program.g.cs` (text-based, so `run min.cs` keeps the file name); the Analyzer must
   still report in both. The SPEC-invalid scenarios carry `vib-reject` tags checked by the expectation oracle (§1).
-  The schedule is the 540 ordered pairs of the 32 anchors (the default anchors without `Banned`, `UnionSwitch`
-  included, plus the nine) that contain at least one activation anchor or `UnionSwitch` (416 pairs of 30 anchors in
+  The schedule is the 620 ordered pairs of the 36 anchors (the default anchors without `Banned`, `UnionSwitch`
+  included, plus the nine) that contain at least one activation anchor or `UnionSwitch` (480 pairs of 34 anchors in
   release-7); programs may have up to 60 lines.
 
 * **C10–C20 retargeting (release-6).** The cuts C10–C20 (§7.15) made many generated shapes invalid Vibranium. From
@@ -167,7 +168,7 @@ Every generated program goes through four oracles:
   placement (a loan on `h.K` is disjoint from `h.Items`; `before`, `reacquire`, `branch-disjoint`, `loop-reacquire`
   and `nested-use-first` keep no loan live across the invalidation). In addition every accepted program runs under ASan/LSan at `-O0` and `-O3` for both native compilers (100 % sanitizer
   rate) and must match the managed run: this is the soundness oracle of §1, which reports an accepted program that
-  dangles even when every frontend agrees. The schedule is the 416 ordered pairs of the 30 anchors (the default
+  dangles even when every frontend agrees. The schedule is the 480 ordered pairs of the 34 anchors (the default
   anchors without `Banned`, `UnionSwitch` included, plus the seven) that contain at least one soundness anchor or
   `UnionSwitch` (287 pairs of 24 anchors in release-7); programs may have up to 60 lines, and near-miss mutation is
   rarer (10 %), because mutants are mostly C#-invalid and never run. On seed 12 × 1,500, 1,158 of the 1,331 unmutated
@@ -571,6 +572,28 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `fam.shared.type` | shared-place | the helper types of the shared-place scenarios | §3.1 | accept; managed = Stage-0 native = self native | SharedWrite |
 | `fam.linear.consumed` | linear-exit | the same shapes with the value consumed on every path | §2 linear policy | accept; managed = Stage-0 native = self native | LinearExit |
 | `fam.linear.using-exit` | linear-exit | `using var` disposal order when `break`, `continue`, `return` or a switch leaves its scope | §2 exact-once disposal | accept; managed = Stage-0 native = self native | LinearExit |
+| `fam.drop.owner` | drop | class fields, `Option` fields, struct fields, locals and `ref` parameters holding owners overwritten, and owners left by `continue`, `break`, `return` or a switch, under ASan/LSan | §2 drops | accept; managed = Stage-0 native = self native | Growth |
+| `fam.drop.type` | drop | the helper types of the drop scenarios | §2 | accept; managed = Stage-0 native = self native | Growth |
+| `fam.values.precedence` | values | chains of arithmetic, bitwise, shift, comparison and logical operators without parentheses, `?:` and compound assignment | §1 | accept; managed = Stage-0 native = self native | Values |
+| `fam.values.crement` | values | prefix and postfix `++`/`--` and compound values on locals, `ref` locals and parameters, fields, properties, Vec and Span elements and side effects in indexes | §1 | accept; managed = Stage-0 native = self native | Values |
+| `fam.values.literal` | values | every escape form in char, string, verbatim and `u8` literals, and integer literal forms and types | §1 | accept; managed = Stage-0 native = self native | Values |
+| `fam.values.constant` | values | constant expressions that wrap, shift, cast or parenthesise, converted for an overload, `var`, field, element, compound and narrow target | §1 | accept; managed = Stage-0 native = self native | Values |
+| `fam.values.remainder` | values | floating and integer remainder, division and shifts of negative operands | §5.3 | accept; managed = Stage-0 native = self native | Values |
+| `fam.values.type` | values | the helper types of the value scenarios | §1 | accept; managed = Stage-0 native = self native | Values |
+| `fam.library.vec` | library | every growing and shrinking member of Vec at its boundaries, views and slices | §3.6 | accept; managed = Stage-0 native = self native | Library |
+| `fam.library.stringbuf` | library | StringBuf appends, truncation, indexing, slices and lines | §3.6 | accept; managed = Stage-0 native = self native | Library |
+| `fam.library.strmap` | library | StrMap set, remove, get, find, key views and clear with repeated and empty keys | §3.6 | accept; managed = Stage-0 native = self native | Library |
+| `fam.library.utf8` | library | `Lines()`, search, prefix, suffix and trim on UTF-8 views with mixed line ends and empty needles | §3.6 | accept; managed = Stage-0 native = self native | Library |
+| `fam.library.view-ok` | library | the same members after the view's last use | §3.2, §3.6 | accept; managed = Stage-0 native = self native | Library |
+| `fam.view.return-ok` | view-flow | the same re-assignments where the signature names the right origin | §3.3 | accept; managed = Stage-0 native = self native | ViewFlow |
+| `fam.view.condition-ok` | view-flow | the same conditions using the view at once | §3.4 | accept; managed = Stage-0 native = self native | ViewFlow |
+| `fam.view.type` | view-flow | the helper types of the view scenarios | §3.3 | accept; managed = Stage-0 native = self native | ViewFlow |
+| `fam.move.lent` | move | the same places read or passed by `in` | §3.4 | accept; managed = Stage-0 native = self native | ViewFlow |
+| `fam.move.type` | move | the helper types of the move scenarios | §3.4 | accept; managed = Stage-0 native = self native | ViewFlow |
+| `fam.zero.valid` | zero | `default` and `new` of zero-safe types | §2 zero safety | accept; managed = Stage-0 native = self native | Names |
+| `fam.zero.type` | zero | the helper types of the zeroing scenarios | §2 | accept; managed = Stage-0 native = self native | Names |
+| `fam.names.keyword` | names | members, locals and parameters named like contextual keywords | §1 | accept; managed = Stage-0 native = self native | Names |
+| `fam.names.ordinary` | names | a function using those names | §1 | accept; managed = Stage-0 native = self native | Names |
 
 #### retired
 
@@ -606,6 +629,8 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `arg.rvalue-to-ref-param` | params | literal/rvalue passed with an explicit `in` (CS8156) | CS9193 / CS8156 | C#-invalid: every frontend rejects | RefParams/Const |
 | `coll.foreach-literal` | collections | foreach directly over a bare collection literal (no natural type in C#: every frontend must reject) | C# CS9176 | C#-invalid: every frontend rejects | Loop |
 | `mut.embedded-decl` | near-miss | declaration as an embedded statement (`if (c) int x = 1;`) | C# CS1023 | C#-invalid: every frontend rejects | Mutator embed-decl |
+| `fam.values.constant-invalid` | values | a constant that doesn't fit its target (`byte b = (1 << 31) >> 31`, `-(9223372036854775808)`) | §4 C# validity | C#-invalid: every frontend rejects | Values |
+| `fam.names.args` | names | a top-level local named `args` | §4 C# validity | C#-invalid: every frontend rejects | Values |
 
 #### vib-invalid
 
@@ -668,6 +693,17 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `fam.shared.pattern` | shared-place | a write through, or a reassignment of, a shared pattern binding of a class or Vec payload | §3.4 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
 | `fam.shared.cursor` | shared-place | an `AsMut()` pattern binding reassigned or passed by `ref`/`out` | §3.4 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
 | `fam.linear.unconsumed` | linear-exit | a linear local, by-value parameter or unwrapped payload (`Res`, `Option<Res>`, `Result<Res, int>`) not consumed on one path: scope end, one branch, early `return`, `break`, `continue`, loop body, nested block, switch section, overwrite | §2 linear policy | C#-valid, SPEC rejects with VIB006 | LinearExit |
+| `fam.overlap.receiver-field` | overlap | a method given a borrow of its receiver's own field, one of the two exclusive (`[Mut]`, non-`readonly` struct receiver, `ref`, `Span`) | §3.3 | C#-valid, SPEC rejects with VIB002 | Overlap |
+| `fam.library.view-invalidated` | library | a mutating member of a Vec, StringBuf or StrMap (`Reserve` included), or a write to a Span, while a view of it is used again | §3.2, §3.6 | C#-valid, SPEC rejects with VIB003 | Library |
+| `fam.view.return-elided` | view-flow | an instance method returning its view parameter after assigning it from itself | §3.3 Verification | C#-valid, SPEC rejects with VIB007 | ViewFlow |
+| `fam.view.return-other` | view-flow | `[return: LifetimeOf("b")]` returning `a` after assigning `a` from itself | §3.3 Verification | C#-valid, SPEC rejects with VIB007 | ViewFlow |
+| `fam.view.owner-mutated` | view-flow | the owner mutated while a result of a re-assigned view parameter is used | §3.3 | C#-valid, SPEC rejects with VIB003 | ViewFlow |
+| `fam.view.moved-back-overlap` | view-flow | a Span parameter moved out and back, then passed twice in one call | §3.3 | C#-valid, SPEC rejects with VIB002 | ViewFlow |
+| `fam.view.condition-outlived` | view-flow | a view of a `while`, `do`, `for` or guard pattern variable carried to the next pass | §3.3, §3.4 | C#-valid, SPEC rejects with VIB003 | ViewFlow |
+| `fam.move.borrowed` | move | a class value taken by value out of a pattern or cursor binding, an `in` parameter or a field | §3.4 | C#-valid, SPEC rejects with VIB005 | ViewFlow |
+| `fam.zero.invalid` | zero | `default`, `default(T)` or `new S()` of `string`, a class, Vec, Result or a struct holding one | §2 zero safety | C#-valid, SPEC rejects with VIB008 | Names |
+| `fam.zero.unassigned` | zero | a constructor that leaves a `string`, class, Vec or Result field unassigned | §2 zero safety | C#-valid, SPEC rejects with VIB008 | Names |
+| `fam.names.field-keyword` | names | `field` in a property accessor is the compiler's backing field: an auto-property | §1 closed subset | C#-valid, SPEC rejects with VIB000 | Names |
 
 #### banned
 
@@ -768,7 +804,7 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 
 ### 5.1 Pairwise interactions
 
-Every ordered pair of the 24 generator anchors is scheduled once per 576 programs (the matrix below dates from 18
+Every ordered pair of the 28 generator anchors is scheduled once per 784 programs (the matrix below dates from 18
 anchors). The matrix shows, for the candidate 45-minute campaign (seed 4242, 18 anchors), `C#-valid programs / programs` per ordered pair (outer anchor in the
 row, inner anchor in the column), with the number of programs that had any disagreement in **bold**. Column
 headers abbreviate the anchor names in the rows (`SwExpr` = `SwitchExpr`, `SwStmt` = `SwitchStmt`, `Ref` = `RefParams`, and so on).

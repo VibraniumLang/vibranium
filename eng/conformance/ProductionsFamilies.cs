@@ -13,14 +13,14 @@ namespace Vibranium.Conformance;
 /// </summary>
 internal sealed partial class Gen
 {
-    public static bool IsFamily(Anchor a) => a is Anchor.Growth or Anchor.Bounds or Anchor.Overlap or Anchor.SharedWrite or Anchor.LinearExit;
+    public static bool IsFamily(Anchor a) => a is >= Anchor.Growth and <= Anchor.Names;
 
     private bool _famViolated;
     private bool _wantsAsan;
 
     private bool FamViolate()
     {
-        if (_famViolated || !_r.Chance(0.55))
+        if (_famViolated || !_r.Chance(0.45))
         {
             return false;
         }
@@ -74,9 +74,8 @@ internal sealed partial class Gen
     {
         // a short allocation is silent without a sanitizer
         _wantsAsan = true;
-        string a = GrowthScenario();
-        string b = GrowthScenario();
-        return FamCall(inner, a, b);
+        string grown = GrowthScenario();
+        return FamCall(inner, grown, OwnerScenario());
     }
 
     private string GrowthScenario()
@@ -299,7 +298,12 @@ internal sealed partial class Gen
         parts.Add($"int n = {len};");
         if (slices && _r.Chance(0.4))
         {
-            string ok = _r.Pick([$"{x}.Slice(n, 0)", $"{x}.Slice(0, n)", $"{x}[n..]", $"{x}[..n]", $"{x}.Slice(1, n - 1)"]);
+            string ok = _r.Pick([$"{x}.Slice(n, 0)", $"{x}.Slice(0, n)", $"{x}[n..]", $"{x}[..n]", $"{x}.Slice(1, n - 1)", $"{x}.Slice(0, n)"]);
+            // only spans have the one-argument form and IsEmpty
+            if (x != "v" && x != "h.Items")
+            {
+                parts.Add($"s += {x}.Slice(n).Length + ({x}.Slice(n - 1).IsEmpty ? 1 : 0);");
+            }
             parts.Add($"s += {ok}.Length;");
         }
         parts.Add($"for (int i = 0; i < n; i++) s += {x}[i]{member};");
@@ -315,7 +319,7 @@ internal sealed partial class Gen
             else if (bad == "slice")
             {
                 tags.Add("fam.bounds.slice-oob");
-                parts.Add("s += " + x + _r.Pick([".Slice(0, n + 1)", ".Slice(n + 1, 0)", ".Slice(1, n)", "[..(n + 1)]", "[(n + 1)..]", ".Slice(0, n - n - 1)"]) + ".Length;");
+                parts.Add("s += " + x + _r.Pick([".Slice(0, n + 1)", ".Slice(n + 1, 0)", ".Slice(1, n)", "[..(n + 1)]", "[(n + 1)..]", ".Slice(0, n - n - 1)", "[n..].Slice(1, 0)"]) + ".Length;");
             }
             else
             {
@@ -347,7 +351,11 @@ internal sealed partial class Gen
 
     private static FamBorrow Shared(string param, string arg, string read = "#") => new(param, arg, false, read, "");
 
-    private List<Stmt> POverlap(Inner inner) => FamCall(inner, OverlapScenario(FamViolate()));
+    private List<Stmt> POverlap(Inner inner)
+    {
+        string borrows = OverlapScenario(FamViolate());
+        return FamCall(inner, borrows, FieldArgumentOverlap(FamViolate()));
+    }
 
     private string OverlapScenario(bool violate)
     {
