@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Vibranium.Tests;
 
-// The constant-condition cut looks a name up as C# does: a nearer import or a type parameter hides an alias,
+// The constant-condition cut looks a name up as C# does: a nearer import hides an alias,
 // and a qualified or nearby type is not the first one of its name. Expected output is .NET's.
 public sealed class Round12SelfCtorScopeConditionTests
 {

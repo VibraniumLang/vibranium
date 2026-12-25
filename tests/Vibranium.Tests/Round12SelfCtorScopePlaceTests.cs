@@ -15,14 +15,15 @@ public sealed class Round12SelfCtorScopePlaceTests
     public static IEnumerable<object[]> Accepted()
     {
         yield return ["field-over-enclosing-setter", """
-            new Outer.C().Run();
+            var c = new Outer.C();
+            c.Run();
             static class Outer
             {
                 public static int K { get => 1; set => WriteLine("outer"); }
                 public class C
                 {
                     public int K;
-                    public void Run() { K = 8; WriteLine(this.K); }
+                    [Mut] public void Run() { K = 8; WriteLine(this.K); }
                 }
             }
             """, "8\n"];
