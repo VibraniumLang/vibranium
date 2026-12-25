@@ -1,0 +1,94 @@
+name: Evidence Temporaries
+
+# Release evidence only: runs on temporary branches and is never merged. See eng/evidence/README.md.
+on:
+  push:
+    branches:
+      - "tmp/evidence-temporaries*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probes:
+    name: "Probes ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD: "${{ matrix.shard }}"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tree is the release commit
+        run: |
+          set -euo pipefail
+          bash eng/evidence/check-tree.sh
+
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Build the compilers and the conformance tool
+        run: |
+          set -euo pipefail
+          ./eng/conformance/run-conformance.sh features > /dev/null
+
+      - name: Run the probes
+        run: |
+          set -euo pipefail
+          python3 eng/evidence/temporaries.py run --shard "$SHARD" --shards 4 --out "$RUNNER_TEMP/temporaries"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: "temporaries-${{ matrix.shard }}"
+          path: "${{ runner.temp }}/temporaries"
+          if-no-files-found: error
+          overwrite: true
+
+  total:
+    name: Total
+    needs: probes
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "temporaries-*"
+          path: results
+
+      - name: Add up the results
+        env:
+          PROBES_RESULT: "${{ needs.probes.result }}"
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          status=0
+          python3 eng/evidence/temporaries.py total --dir results > results/total.out || status=$?
+          cat results/total.out | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$status" -eq 0
+          test "$PROBES_RESULT" = success
+
+      - name: Upload the total
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: total-temporaries
+          path: results/total.md
+          if-no-files-found: error
+          overwrite: true
