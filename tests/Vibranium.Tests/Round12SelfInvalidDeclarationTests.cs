@@ -87,7 +87,9 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS0122", "(CS0122)", "var x = new A.N();\nWriteLine(x.V);\nstatic class A { private sealed class N { public int V = 1; } }\n" };
         yield return new object[] { "CS0122", "(CS0122)", "Vec<A.N> v = [];\nWriteLine(v.Count);\nstatic class A { private sealed class N { } }\n" };
         yield return new object[] { "CS0122", "inaccessible", "WriteLine((int)A.E.X);\nstatic class A { private enum E { X } }\n" };
+        yield return new object[] { "CS0122", "", "WriteLine(K.Size<A.N>());\nstatic class A { private struct N { public int V; } }\nstatic class K { public static int Size<T>() where T : unmanaged => 1; }\n" };
         // a signature type less accessible than its member
+        yield return new object[] { "CS0050", "(CS0050)", "using B = Box;\nreturn 0;\npublic static class K { public static B F() => new B(); }\nsealed class Box { }\n" };
         yield return new object[] { "CS0050", "(CS0050)", "WriteLine(K.Make().V);\npublic static class K { public static Box Make() => new Box(); }\nsealed class Box { public int V = 1; }\n" };
         yield return new object[] { "CS0050", "(CS0050)", "return 0;\nstatic class K { private sealed class N { } public static N F() => new N(); }\n" };
         yield return new object[] { "CS0051", "(CS0051)", "return 0;\nsealed class Box { }\npublic static class K { public static int F(Box b) => 1; }\n" };
@@ -99,6 +101,23 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS0054", "(CS0054)", "return 0;\nsealed class Box { }\npublic sealed class K { public Box this[int i] => new Box(); }\n" };
         yield return new object[] { "CS0055", "(CS0055)", "return 0;\nsealed class Box { }\npublic sealed class K { public int this[Box b] => 1; }\n" };
         yield return new object[] { "CS0057", "(CS0057)", "return 0;\nsealed class Box { }\npublic sealed class K { [Mut] public void operator +=(Box b) { } }\n" };
+        // a public member of a private nested type is still reachable inside the outer type
+        yield return new object[] { "CS0050", "(CS0050)", "return 0;\nstatic class K { private sealed class N { public Q M() => new Q(); private sealed class Q { } } }\n" };
+        // accessors and indexers
+        yield return new object[] { "CS0276", "(CS0276)", "WriteLine(1);\nstruct P { public int X { private get => 1; } }\n" };
+        yield return new object[] { "CS0276", "(CS0276)", "WriteLine(1);\nstruct P { public int this[int i] { private get => 1; } }\n" };
+        yield return new object[] { "CS0273", "(CS0273)", "WriteLine(1);\nstruct P { int _x; public int X { get => _x; [Mut] public set => _x = value; } }\n" };
+        yield return new object[] { "CS0274", "(CS0274)", "WriteLine(1);\nstruct P { int _x; public int X { private get => _x; [Mut] private set => _x = value; } }\n" };
+        yield return new object[] { "CS0571", "", "var v = new P();\nWriteLine(v.get_X());\nstruct P { public int X => 1; }\n" };
+        yield return new object[] { "CS0571", "", "var v = new P();\nv.set_X(2);\nstruct P { int _x; public int X { get => _x; [Mut] set => _x = value; } }\n" };
+        yield return new object[] { "CS0571", "", "var v = new P();\nWriteLine(v.get_Item(0));\nstruct P { public int this[int i] => i; }\n" };
+        yield return new object[] { "CS0571", "", "WriteLine(P.get_X());\nstatic class P { public static int X => 1; }\n" };
+        yield return new object[] { "CS0571", "", "var v = new P();\nWriteLine(v.F());\nstruct P { public int X => 1; public int F() => get_X(); }\n" };
+        yield return new object[] { "CS1007", "(CS1007)", "WriteLine(1);\nstruct P { public int X { get => 1; get => 2; } }\n" };
+        yield return new object[] { "CS1007", "(CS1007)", "WriteLine(1);\nstruct P { int _x; public int X { get => _x; [Mut] set => _x = value; [Mut] set => _x = value; } }\n" };
+        yield return new object[] { "CS1007", "(CS1007)", "WriteLine(1);\nstruct P { public int this[int i] { get => 1; get => 2; } }\n" };
+        yield return new object[] { "CS1109", "(CS1109)", "WriteLine(1);\nstatic class O { public static class E { public static int F(this int x) => x; } }\n" };
+        yield return new object[] { "CS1551", "(CS1551)", "WriteLine(1);\nstruct P { public int this[] => 1; }\n" };
         // var and default with nothing to take a type from
         yield return new object[] { "CS0818", NoInit, "var x;\nWriteLine(1);\n" };
         yield return new object[] { "CS8716", NoTarget, "var x = default;\nWriteLine(1);\n" };
@@ -246,5 +265,7 @@ public sealed class Round12SelfInvalidDeclarationTests
     [InlineData("var a = new Acc(); a += [1]; WriteLine(a.V);\nsealed class Acc { public int V; [Mut] public void operator +=(Span<int> s) { V = 1; } }\n", "1\n")]
     [InlineData("WriteLine(A.Run());\nstatic class A\n{\n    private static class N\n    {\n        public const int K = 7;\n        public static int F() => K;\n        public sealed class Box { public int V = 1; }\n    }\n    private enum E { X, Y }\n    public static class M { public static int G() => N.F() + A.N.K + (int)E.Y; }\n    public static int Run() { A.N.Box b = new A.N.Box(); return M.G() + b.V; }\n}\n", "16\n")]
     [InlineData("WriteLine(K.Make().V);\nWriteLine(H.Run());\nWriteLine(Q.F().V);\nWriteLine(G.Id<int>(4));\nVec<Item> items = Pub.Items();\nWriteLine(items.Count);\nstatic class K { public static Box Make() => new Box(); }\nsealed class Box { public int V = 1; }\nsealed class H\n{\n    private sealed class N { public int V = 2; }\n    private static N Make() => new N();\n    public static int Run() => Make().V;\n}\npublic static class Q { internal static Box F() => new Box(); }\npublic static class G { public static Box Id<Box>(Box x) => x; }\npublic sealed class Item { }\npublic static class Pub { public static Vec<Item> Items() => [new Item()]; }\n", "1\n2\n1\n4\n1\n")]
+    [InlineData("var v = new P();\nWriteLine(v.get_Y());\nv.Bump();\nWriteLine(v.X);\nstruct P\n{\n    int _x;\n    public int X { get => _x; [Mut] private set => _x = value; }\n    [Mut] public void Bump() { X = X + 3; }\n    public int get_Y() => 2;\n}\n", "2\n3\n")]
+    [InlineData("WriteLine(K.Run());\nstatic class K\n{\n    private sealed class N { public Q M() => new Q(); internal Q P2 => new Q(); }\n    private sealed class Q { public int V = 1; }\n    public static int Run() => new N().M().V + new N().P2.V;\n}\n", "2\n")]
     public Task SelfHost_Round12_ValidNeighbours_Run(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 }

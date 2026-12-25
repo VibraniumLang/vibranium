@@ -1204,6 +1204,9 @@ public static class DeclBinder
         return declId < 0 || DomainContains(AccessDomain(ast.Types[declId].OwnerDeclId, ast.Types[declId].Flags, in ast), memberDomain, in ast);
     }
 
+    private static bool IsSharedMember(int flags) =>
+        (flags & DeclFlags.Private) == 0 && (flags & (DeclFlags.Public | DeclFlags.Internal)) != 0;
+
     // C# "inconsistent accessibility": a member's signature types are at least as accessible as the member.
     private static void CheckConsistentAccessibility(in AstArena ast, in TokenArena ta, in Interner names, in BinderCtx bctx, ref DiagnosticBag diags)
     {
@@ -1219,16 +1222,20 @@ public static class DeclBinder
             hidden.Set(td.NameId, 1);
             if (domain >= 0) anyPrivateType = true;
         }
+        for (int u = 0; u < ast.Usings.Count; u++)
+        {
+            if (ast.Usings[u].Kind == UsingKinds.Alias) hidden.Set(ast.Usings[u].AliasOrNsId, 1);
+        }
         for (int t = 0; t < ast.Types.Count; t++)
         {
             TypeDecl td = ast.Types[t];
             if (td.UnitKind == UnitKinds.Std || td.Kind == TypeDeclKinds.Enum) continue;
-            // A private member can only name what is visible where it is written, and an internal one only fails against a private type.
+            // A private member can only name what is visible where it is written; a member that is not public only fails against a private type.
             for (int f = 0; f < td.FieldCount; f++)
             {
                 FieldDecl fd = ast.Fields[td.FieldStart + f];
                 int domain = AccessDomain(t, fd.Flags, in ast);
-                if (domain >= 0 || (domain == -2 && !anyPrivateType)) continue;
+                if (!IsSharedMember(fd.Flags) || (domain != -1 && !anyPrivateType)) continue;
                 if (!IsTypeAsAccessible(fd.TypeNode, domain, t, -1, in hidden, in ast, in names, in bctx))
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[fd.TokIdx], "Inconsistent accessibility: the field type is less accessible than the field (CS0052)."u8);
             }
@@ -1239,7 +1246,7 @@ public static class DeclBinder
                 if ((fn.Flags & (DeclFlags.IsLocalFunc | DeclFlags.IsTopLevelMain)) != 0) continue;
                 int flags = IsPrimaryCtor(in fn, in td) ? fn.Flags | DeclFlags.Public : fn.Flags;
                 int domain = AccessDomain(t, flags, in ast);
-                if (domain >= 0 || (domain == -2 && !anyPrivateType)) continue;
+                if (!IsSharedMember(flags) || (domain != -1 && !anyPrivateType)) continue;
                 Token at = ta.Tokens[fn.TokIdx];
                 for (int p = 0; p < fn.ParamCount; p++)
                 {
@@ -4276,8 +4283,9 @@ public static class DeclBinder
                     }
                 }
 
-                if (declId >= 0 && n.D >= 0 && !speculative && !IsTypeAccessibleFrom(trc.EnclosingOwnerDeclId, declId, in ast, bctx.CompilingStdItself))
+                if (declId >= 0 && n.D >= 0 && !IsTypeAccessibleFrom(trc.EnclosingOwnerDeclId, declId, in ast, bctx.CompilingStdItself))
                 {
+                    if (speculative) return TypeIds.Error;
                     diags.ReportTok(VibCodes.Unsupported, tok, "Type is inaccessible due to its protection level (CS0122)."u8);
                 }
 

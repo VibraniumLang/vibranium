@@ -12731,7 +12731,7 @@ public static class FuncLowerer
                         CheckViewReturnAllowedContext(mir.Operands[stCallOp].TypeId, expectedTypeId, tok, ref diags);
                         return stCallOp;
                     }
-                    diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inaccessible static method call in Vibranium."u8);
+                    ReportUnresolvedCall(callee.B, true, tok, in names, ref diags);
                     return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
                 }
 
@@ -12922,7 +12922,7 @@ public static class FuncLowerer
                     return mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx));
                 }
 
-                diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inaccessible static method call in Vibranium."u8);
+                ReportUnresolvedCall(callee.B, true, tok, in names, ref diags);
                 return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             }
 
@@ -12993,7 +12993,7 @@ public static class FuncLowerer
             }
         }
 
-        diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inaccessible method call in Vibranium."u8);
+        ReportUnresolvedCall(callee.B, false, tok, in names, ref diags);
         return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
     }
 
@@ -14441,6 +14441,17 @@ public static class FuncLowerer
         return refTmp;
     }
 
+    private static void ReportUnresolvedCall(int nameId, bool isStatic, Token tok, in Interner names, ref DiagnosticBag diags)
+    {
+        ReadOnlySpan<byte> text = names.Text(nameId);
+        if (text.Length > 4 && (Bytes.Eq(text.Slice(0, 4), "get_"u8) || Bytes.Eq(text.Slice(0, 4), "set_"u8)))
+            diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported or unresolved method call: a property or indexer accessor cannot be called by name (CS0571)."u8);
+        else if (isStatic)
+            diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inaccessible static method call in Vibranium."u8);
+        else
+            diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inaccessible method call in Vibranium."u8);
+    }
+
     private static void CollectTypeMethodCandidates(
         int declId,
         int nameId,
@@ -14465,7 +14476,8 @@ public static class FuncLowerer
             }
             else
             {
-                if (fdIsCtor || fd.NameId != nameId) continue;
+                // Source code cannot call an accessor by its internal name (CS0571); property and indexer lowering finds them elsewhere.
+                if (fdIsCtor || fd.NameId != nameId || (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0) continue;
                 bool isStatic = (fd.Flags & DeclFlags.Static) != 0;
                 if (isStatic && !allowStatic) continue;
                 if (!isStatic && !allowInstance) continue;
