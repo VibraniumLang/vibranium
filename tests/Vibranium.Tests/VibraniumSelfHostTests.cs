@@ -1122,7 +1122,7 @@ public sealed class VibraniumSelfHostTests
             static void TakeInAndVal(in int ro, int y) => WriteLine(ro + y);
             """,
         };
-        // --- Round-2 Audit Fixes: P0-1, P1-2, P1-5, P1-6/7, Fable P1-6/P1-9, Stage-0 Parity, StringBuf += ---
+        // --- Round-2 Audit Fixes: P0-1, P1-2, P1-5, P1-6/7, P1-6/P1-9, Stage-0 Parity, StringBuf += ---
         yield return new object[]
         {
             "VIB004",
@@ -1967,7 +1967,7 @@ public sealed class VibraniumSelfHostTests
             int w = 7;
             Vec<int> snap = [w, Bump91(ref w)];
             WriteLine(snap[0] * 1000 + snap[1]); // 7098
-            // 4. Fable P1-6: Named arguments (calls, defaults, generics, ctors, int.TryParse)
+            // 4. P1-6: Named arguments (calls, defaults, generics, ctors, int.TryParse)
             WriteLine(CalcNamed(3, 2)); // 302
             WriteLine(CalcDefault(1, 9, 0)); // 109
             WriteLine(GenNamed(4, 7)); // 407
@@ -2365,7 +2365,7 @@ public sealed class VibraniumSelfHostTests
             long minL = -9223372036854775808;
             WriteLine(minI == int.MinValue && minL == long.MinValue);
 
-            // 4. Fable P1-3 uint & nint/nuint promotion
+            // 4. P1-3 uint & nint/nuint promotion
             uint m = uint.MaxValue;
             WriteLine(m * 2);
             WriteLine(m + 1 == 0);
@@ -2813,7 +2813,7 @@ public sealed class VibraniumSelfHostTests
                 }
                 """
             ),
-            // Round-3 P1-1 / P1-2 / Fable P1-3 / Preprocessor / Bool switch / Console.WriteLine(char) rejections
+            // Round-3 P1-1 / P1-2 / P1-3 / Preprocessor / Bool switch / Console.WriteLine(char) rejections
             (
                 "IntAssignStringBanned",
                 "VIB000",
@@ -3457,7 +3457,7 @@ public sealed class VibraniumSelfHostTests
                 WriteLine(s.Length);
                 """
             ),
-            // Item 1.3 (Fable P2-E): Ban `object` and `System.Object`
+            // Item 1.3: Ban `object` and `System.Object`
             (
                 "ObjectLocalBanned",
                 "VIB000",

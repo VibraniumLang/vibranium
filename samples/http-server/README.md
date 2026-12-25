@@ -19,7 +19,7 @@ All four servers accept `[port] [connection-limit]`, print `listening on 127.0.0
 ## Running the Benchmark
 
 ```bash
-heavy ./samples/http-server/run-http-benchmark.sh
+./samples/http-server/run-http-benchmark.sh
 ```
 
 ## Measured Results (Linux x86_64 WSL2, LLVM 18 `-O3`, .NET 11.0.100)

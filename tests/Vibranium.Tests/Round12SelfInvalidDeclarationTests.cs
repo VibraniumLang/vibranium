@@ -35,10 +35,21 @@ public sealed class Round12SelfInvalidDeclarationTests
     private const string ConstFit = "Cannot implicitly convert numeric expression to target type in Vibranium.";
     private const string UlongNegation = "Unary '-' cannot be applied to this operand type in Vibranium.";
     private const string NotStatement = "Only assignment, invocation, object creation, increment, and decrement expressions can be used as statements.";
+    private const string ArgsName = "Top-level statements cannot declare 'args': C# already has a parameter of that name (CS0136). Choose another name.";
+    private const string ProgramArguments = "'args' and parameters of Main are not supported in Vibranium; read the program's arguments with Env.Args().";
     private const string GenericPattern = "Patterns other than var and discard on a value of generic type parameter type are not supported in Vibranium v0.2.";
 
     public static IEnumerable<object[]> InvalidCSharp()
     {
+        // the name of the hidden `args` parameter of top-level statements
+        yield return new object[] { "CS0136", ArgsName, "var args = Env.Args().Unwrap();\nWriteLine(args.Count);\n" };
+        yield return new object[] { "CS0136", ArgsName, "{ int args = 1; WriteLine(args); }\n" };
+        yield return new object[] { "CS0136", ArgsName, "Vec<int> v = [1];\nforeach (var args in v) { WriteLine(args); }\n" };
+        yield return new object[] { "CS0136", ArgsName, "for (int args = 0; args < 1; args++) { WriteLine(args); }\n" };
+        yield return new object[] { "CS0136", ArgsName, "Option<int> o = Some(1);\nif (o is Some<int>(var args)) { WriteLine(args); }\n" };
+        yield return new object[] { "CS0136", ArgsName, "Option<int> o = Some(1);\nWriteLine(o switch { Some<int>(var args) => args, NoneType => 0 });\n" };
+        yield return new object[] { "CS0136", ArgsName, "if (int.TryParse(\"1\", out var args)) { WriteLine(args); }\n" };
+        yield return new object[] { "CS0136", ArgsName, "args();\nstatic void args() { }\n" };
         // void outside a return type
         yield return new object[] { "CS1547", Void, "F();\nstatic void F() { void x; }\n" };
         yield return new object[] { "CS1536", Void, "return 0;\nstatic class K { public static int F(void x) => 0; }\n" };
@@ -122,6 +133,12 @@ public sealed class Round12SelfInvalidDeclarationTests
         Round12SelfCSharpValidity.RejectAsync(source, csharpId, "VIB000", message);
 
     [Theory]
+    [InlineData("WriteLine(args.Length);\n")]
+    [InlineData("static class Program { static void Main(string[] args) { } }\n")]
+    public Task SelfHost_Round12_ProgramArguments_PointToEnvArgs(string source) =>
+        Round12RuleWitness.RejectAsync(source, "VIB000", ProgramArguments, banned: true);
+
+    [Theory]
     [InlineData("WriteLine(F<int>(Some(3)));\nstatic int F<T>(Option<T> o) where T : unmanaged => o is Some<T>(T x) ? 1 : 0;\n")]
     [InlineData("WriteLine(F<int>(Some(3)));\nstatic int F<T>(Option<T> o) where T : unmanaged => o switch { Some<T>(T x) => 1, _ => 0 };\n")]
     [InlineData("WriteLine(F<int>(Some(3)));\nstatic int F<T>(Option<T> o) where T : unmanaged\n{\n    switch (o)\n    {\n        case Some<T>(T x): return 1;\n        default: return 0;\n    }\n}\n")]
@@ -166,6 +183,10 @@ public sealed class Round12SelfInvalidDeclarationTests
     [InlineData("var c = new C(new Color());\nWriteLine(c.Get());\npublic sealed class Color { public static int M(int x) => 1; public int M<T>(T y) where T : unmanaged => 2; }\npublic sealed class C(Color Color) { public int Get() => Color.M<int>(1); }\n")]
     // Color Color with only static or only instance methods in the group
     [InlineData("var c = new C(new Color());\nWriteLine(c.Get() + c.Other());\npublic sealed class Color { public static int S(int x) => x; public int I(int x) => x + 1; }\npublic sealed class C(Color Color) { public int Get() => Color.S(1); public int Other() => Color.I(1); }\n")]
+    // `args` where C# allows it: local functions shadow (C# 8), and a program with its own Main has no parameter
+    [InlineData("WriteLine(F(1) + G() + H());\nstatic int F(int args) => args + 1;\nstatic int G() { int args = 2; return args; }\nstatic int H() { { int args = 3; return args; } }\n")]
+    [InlineData("static class Program { static void Main() { var args = Env.Args().Unwrap(); WriteLine(args.Count); } }\n")]
+    [InlineData("WriteLine(K.F(1));\nstatic class K { public static int F(int args) { return args; } }\n")]
     // the empty string itself
     [InlineData("const string Empty = \"\";\nvar s = \"\";\nWriteLine(s.AsUtf8().Length + Empty.AsUtf8().Length);\n")]
     public async Task SelfHost_Round12_ValidDeclaration_Controls_Accepted(string source)

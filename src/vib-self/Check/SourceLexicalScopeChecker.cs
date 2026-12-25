@@ -86,6 +86,47 @@ public static class SourceLexicalScopeChecker
         int owner = fn.OwnerDeclId;
         for (int i = 0; i < outerBindings.Count && owner < 0; i++) owner = ast.Funcs[outerBindings[i].FunctionId].OwnerDeclId;
         CheckScopes(in scopes, in outerBindings, owner, in ast, in ta, in names, ref diags);
+        CheckProgramArguments(in fn, in scopes, in outerBindings, in ast, in ta, in names, ref diags);
+    }
+
+    // C# gives top-level statements a `string[] args` parameter, which Vibranium does not have: nothing there may
+    // declare that name again (local functions may, by C# 8 shadowing), and nothing may read it.
+    private static void CheckProgramArguments(in FuncDecl fn, in SourceLexicalScopes scopes, in Vec<SourceLexicalBinding> outerBindings,
+        in AstArena ast, in TokenArena ta, in Interner names, ref DiagnosticBag diags)
+    {
+        bool insideTopLevel = (fn.Flags & DeclFlags.IsTopLevelMain) != 0;
+        if (insideTopLevel)
+        {
+            for (int i = 0; i < scopes.Bindings.Count; i++)
+            {
+                SourceLexicalBinding binding = scopes.Bindings[i];
+                if (Bytes.Eq(names.Text(binding.NameId), "args"u8))
+                {
+                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[binding.TokIdx],
+                        "Top-level statements cannot declare 'args': C# already has a parameter of that name (CS0136). Choose another name."u8);
+                }
+            }
+        }
+        for (int i = 0; i < outerBindings.Count && !insideTopLevel; i++)
+        {
+            insideTopLevel = (ast.Funcs[outerBindings[i].FunctionId].Flags & DeclFlags.IsTopLevelMain) != 0;
+        }
+        if (!insideTopLevel) return;
+        for (int i = 0; i < scopes.Expressions.Count; i++)
+        {
+            SourceLexicalExpression use = scopes.Expressions[i];
+            AstNode n = ast.Nodes[use.NodeId];
+            if (n.Kind != AstKind.ExprIdent || n.D != 0 || !Bytes.Eq(names.Text(n.A), "args"u8)) continue;
+            if (FindBinding(n.A, use.Scope, in scopes) >= 0) continue;
+            bool declaredOutside = false;
+            for (int j = 0; j < outerBindings.Count; j++)
+            {
+                if (outerBindings[j].NameId == n.A) declaredOutside = true;
+            }
+            if (declaredOutside) continue;
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[n.TokIdx],
+                "'args' and parameters of Main are not supported in Vibranium; read the program's arguments with Env.Args()."u8);
+        }
     }
 
     // An instance field initializer is a declaration space of its own (C#), apart from every

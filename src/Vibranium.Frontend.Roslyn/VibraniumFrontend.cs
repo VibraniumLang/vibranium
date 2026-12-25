@@ -281,6 +281,14 @@ public static class VibraniumFrontend
         }
 
         var entryPoint = compilation.GetEntryPoint(CancellationToken.None);
+        if (entryPoint is { Name: "Main", Parameters.Length: > 0 } &&
+            entryPoint.Parameters[0].Locations.FirstOrDefault(l => l.IsInSource) is { } parameterLocation)
+        {
+            diagnostics.Add(new VibraniumDiagnostic(
+                VibraniumDiagnosticIds.Unsupported,
+                SyntaxAndSymbolGatekeeper.ProgramArgumentsMessage,
+                VibraniumSymbolHelpers.ToVibraniumSpan(parameterLocation)));
+        }
 
         var loweredMethodKeys = new HashSet<string>(StringComparer.Ordinal);
         var methodQueue = new Queue<(IMethodSymbol Method, LocalFunctionInstance? Local)>();

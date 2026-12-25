@@ -39,6 +39,7 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
     private readonly HashSet<SyntaxNode> _rejectedGenericPatternExpressions = new();
     private readonly HashSet<IMethodSymbol> _rejectedGenericPatternMethods = new(SymbolEqualityComparer.Default);
     private readonly HashSet<INamedTypeSymbol> _rejectedGenericPatternInitializerTypes = new(SymbolEqualityComparer.Default);
+    internal const string ProgramArgumentsMessage = "'args' and parameters of Main are not supported in Vibranium; read the program's arguments with Env.Args().";
     internal const string GenericPatternBoundaryMessage = "Patterns other than var and discard on a value of generic type parameter type are not supported in Vibranium v0.2.";
 
     public bool IsRejectedGenericPatternBody(IMethodSymbol method) =>
@@ -1259,9 +1260,12 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
         var rightType = model.GetTypeInfo(bin.Right).Type;
         if (leftType?.SpecialType == SpecialType.System_String || rightType?.SpecialType == SpecialType.System_String)
         {
+            string wayOut = bin.IsKind(SyntaxKind.EqualsExpression) || bin.IsKind(SyntaxKind.NotEqualsExpression)
+                ? "; compare with '.AsUtf8().SequenceEqual(...)'"
+                : "";
             Emit(
                 VibraniumDiagnosticIds.Unsupported,
-                $"String operator '{bin.OperatorToken.Text}' is banned in Vibranium.",
+                $"String operator '{bin.OperatorToken.Text}' is banned in Vibranium{wayOut}.",
                 VibraniumSymbolHelpers.ToVibraniumSpan(bin));
         }
     }
@@ -1811,6 +1815,13 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
 
     private void CheckIdentifierUsage(IdentifierNameSyntax idSyntax, SemanticModel model)
     {
+        if (idSyntax.Identifier.ValueText == "args" &&
+            model.GetSymbolInfo(idSyntax).Symbol is IParameterSymbol { ContainingSymbol.Name: "<Main>$" })
+        {
+            Emit(VibraniumDiagnosticIds.Unsupported, ProgramArgumentsMessage, VibraniumSymbolHelpers.ToVibraniumSpan(idSyntax));
+            return;
+        }
+
         if (idSyntax.Identifier.ValueText == "dynamic")
         {
             var typeInfo = model.GetTypeInfo(idSyntax);
@@ -1893,7 +1904,7 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
         {
             Emit(
                 VibraniumDiagnosticIds.Unsupported,
-                "'string.Length' is banned in Vibranium.",
+                "'string.Length' is banned in Vibranium; use '.AsUtf8().Length' for the length in bytes.",
                 VibraniumSymbolHelpers.ToVibraniumSpan(memberAccess));
         }
     }

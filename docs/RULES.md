@@ -4,7 +4,7 @@ This ledger gives every normative statement of [`SPEC.md`](SPEC.md) §0–§5 a 
 
 ## How to read and maintain this ledger
 
-**Rule IDs.** A rule heading is `### <ID> — <title>`. An ID is `R<section>-<slug>`, for example `R3.3-return-provenance`, and matches `^R\d+(\.\d+)?-[a-z0-9]+(-[a-z0-9]+)*$`. IDs are stable: never renumber or reuse one. When SPEC rewords a statement, update the rule's quote and keep its ID. When SPEC deletes a statement, delete its rule. Rules for the approved cuts C10–C20 have IDs of the form `R1-cut-c1N-<slug>`.
+**Rule IDs.** A rule heading is `### <ID> — <title>`. An ID is `R<section>-<slug>`, for example `R3.3-return-provenance`, and matches `^R\d+(\.\d+)?-[a-z0-9]+(-[a-z0-9]+)*$`. IDs are stable: never renumber or reuse one. When SPEC rewords a statement, update the rule's quote and keep its ID. When SPEC deletes a statement, delete its rule. Rules for the approved cuts C10–C25 have IDs of the form `R1-cut-cN-<slug>`.
 
 **Fields.** Each rule is a list of `- Field: value` lines. Any other field name fails the check.
 
@@ -19,7 +19,7 @@ This ledger gives every normative statement of [`SPEC.md`](SPEC.md) §0–§5 a 
 | `N/A reject [frontends]: reason`, `N/A accept [frontends]: reason` | Excuses a missing witness. The reason is mandatory. |
 | ``Evidence: `Test` `` | For `repo` rules: a test that checks the repository property. |
 | `Reason` | For `prose` rules: why the statement has no mechanical verdict. |
-| `Source` | The cut a rule comes from (`cut C10` … `cut C20`). Required for `pending` rules. |
+| `Source` | The cut a rule comes from. Required for `pending` rules, where the check accepts `cut C10` … `cut C20`. |
 | `Note`, `See also` | Free text. |
 
 Tests are named by fully qualified method name (`Vibranium.Tests.<Class>.<Method>`). The check resolves each name by reflection to a public `[Fact]` or `[Theory]` method. A `[Theory]` counts as one witness for every rule its rows exercise: the cut rules R1-cut-c10 … c20 share `Round12CutMatrixTests`' theories, whose rows cover every cut.
@@ -40,7 +40,7 @@ Tests are named by fully qualified method name (`Vibranium.Tests.<Class>.<Method
 | `emitter` | An accept witness for `stage0` and `self` that inspects the emitted IR or binary. |
 | `repo` | At least one `Evidence` test. |
 | `prose` | A `Reason` and no witnesses. The statement is an overview, a definition, a tooling claim or otherwise not mechanically testable. |
-| `pending` | An approved cut awaiting integration, with `Source: cut C1N`. Witnesses may be `TBD-pending-integration`. Integration replaces them with real tests and changes the kind. No rule is pending: cuts C10–C20 are integrated and cite `Round12CutMatrixTests` and `Round12CutSelfTests`. |
+| `pending` | An approved cut awaiting integration, with `Source: cut CN`. Witnesses may be `TBD-pending-integration`. Integration replaces them with real tests and changes the kind. No rule is pending: cuts C10–C25 are integrated. |
 
 **SPEC coverage heuristic.** A *normative unit* is a non-blank line of `SPEC.md` before the `## 6.` heading that is not one of these:
 - a heading;
@@ -50,29 +50,12 @@ Tests are named by fully qualified method name (`Vibranium.Tests.<Class>.<Method
 
 Units and quotes are normalised the same way: backticks and `*` are removed and runs of whitespace collapse to one space. Every unit must contain at least one rule quote, and every quote must occur in some unit. A new bullet, sentence line or table row in SPEC therefore fails the check until a rule quotes it. Changing the wording of a quoted line fails the check until the quote is updated. The heuristic works on whole lines. It cannot tell whether every clause of a long line has its own rule, so reviewers should split a new clause into its own rule when it carries its own verdict.
 
-**Witness conventions.** The Round-12 witnesses in `Round12RuleWitnessTests.cs` and in the other `Round12RuleWitness*Tests.cs` files follow these conventions:
+**Witness conventions.** The witnesses in `Round12RuleWitnessTests.cs` and in the other `Round12RuleWitness*Tests.cs` files follow these conventions:
 - Each test is named after its rule (`R3_3_ReturnEscape_Accept` witnesses `R3.3-return-escape`).
 - Each test runs all three frontends.
 - No test contains a C10–C20 cut form, except `R3_7_SwitchDeclarationSpace_Reject`. That test is C#-invalid (CS0128) whatever the cuts, so it stays valid.
 - A reject witness asserts the expected ID on every frontend. It also asserts that the Analyzer and Stage-0 report equal ID sets, and that vib-self reports the same set unless the program contains a banned construct (R4-banned-fail-closed).
 - For a C#-invalid program (a genuine C# error or a diagnostic the project promotes to an error), a reject witness asserts the CS error from the SDK, the CS error or a named more specific Vibranium diagnostic from Stage-0, and rejection by vib-self with any VIB diagnostic (SPEC §4 "C# validity").
-
-**Decisions applied.** SPEC states the Round-12 decisions F1–F7 and F9, and its §4 "C# validity" paragraph supersedes F8 and states the warning policy. Its §3.3 "Temporaries" bullet and its §3.2 assignment-value sentence state the ledger-v3 decisions. This ledger quotes that text.
-
-| Decision | Content |
-|---|---|
-| F1 | Stage-0 fails closed on every promoted warning under any suppression: `#pragma warning disable`, `SuppressMessage`, `.editorconfig` severity, generated-code markers and `<NoWarn>`. |
-| F2 | `static T Dup<T>(in T x) => x;` is exactly VIB005. |
-| F3 | Moving the owner of a `Lines()` loop is exactly VIB003. |
-| F4 | Using a moved `OptionMut` is exactly VIB001. |
-| F5 | Using a span after `Move(s)` is VIB001. |
-| F6 | A `Span<T>` or `ReadOnlySpan<T>` with a !Copy element type is VIB000, with the message "Span<T> and ReadOnlySpan<T> element types must be Copy in Vibranium v0.2." |
-| F7 | `{ } x` on a union is VIB000. Only `var x` binds a union directly. |
-| F8 | Superseded by SPEC §4 "C# validity": every compiler, vib-stage2 included, rejects every C#-invalid program, including diagnostics the project promotes to errors. IDs and wording are not compared for C#-invalid programs. |
-| F9 | Tuple literals, tuple types and deconstruction are all VIB000. |
-| Warnings | The 13 diagnostics in `Vibranium.App.props`' `WarningsAsErrors` are errors on every frontend. Any other C# warning (CS0168, CS0219 and the like) is not a language error: the Analyzer, `vib` and `vib-stage2` accept the program, while `dotnet build` under the default profile refuses it because that profile also sets `TreatWarningsAsErrors` (SPEC §4 "C# validity", R4-promoted-diagnostics, R4-default-profile-build-policy). |
-| Temporaries | A named variable cannot receive, and a function cannot return, a reference or view whose provenance includes a temporary: VIB007. A use within the expression that creates the temporary, including the payload bindings of the patterns it feeds, is valid. A `foreach` whose iteration variable is a reference or view into a temporary stays VIB007 in v0.2 (SPEC §3.3 "Temporaries"; R3.3-temporary-borrow, R3.3-temporary-return, R3.3-temporary-foreach). |
-| Assignment value | Using the value of an assignment expression moves a !Copy destination, `Span<T>` included, so a later use of the destination is VIB001 (SPEC §3.2; R3.2-assignment-value). |
 
 ## Preamble: dual execution, scope and trust boundary
 
@@ -100,7 +83,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R0-fail-closed-pragma — vib fails closed regardless of #pragma suppressions and analyzer settings
 - Quote (§0): vib always independently runs full frontend + MIR ownership/borrow verification and unconditionally fails closed
-- Expect: the suppressed ID (for example VIB001) from vib and vib-self for a `#pragma`. An attempted `[SuppressMessage]` application is itself rejected with VIB000 under F15 by the SDK/Analyzer, not honoured as a suppression.
+- Expect: the suppressed ID (for example VIB001) from vib and vib-self for a `#pragma`. An attempted `[SuppressMessage]` application is itself rejected with VIB000 by the SDK/Analyzer, not honoured as a suppression.
 - Reject shape: `#pragma warning disable VIB001` around a use after move; Stage-0 and self still reject.
 - Accept shape: the same file without the use after move.
 - Reject: `Vibranium.Tests.Round12RuleWitnessSubsetTests.R0_FailClosedPragma_Reject_PragmaWarningDisable` [stage0, self]
@@ -440,7 +423,6 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12TupleGateTests.TupleExpressionsAndDeconstructionsStayVib000` [analyzer, stage0]
 - Accept: `Vibranium.Tests.Round12RuleWitnessSubsetTests.R1_SubTuples_Accept` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12TupleGateTests.AcceptedControlsRemainAccepted` [analyzer, stage0]
-- Note: Decision F9.
 
 ### R1-sub-property-noncopy — a by-value property getter returning a !Copy field is an illegal field move
 - Quote (§1-subset): by-value property getters returning !Copy fields are rejected separately, as illegal field moves under VIB005
@@ -588,7 +570,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: `case 1: { static int F() => 1; ... }`
 - Reject: `Vibranium.Tests.Round10BindingTests.Round10_DirectSwitchLocalFunctions_AreOutsideVersion02` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ManagedAnalyzerStage0SelfParity` [analyzer, stage0, self]
-- Note: Cut C18 also bans declarations directly in a switch section; C1 keeps its own message (cuts file, C18).
+- Note: Cut C18 also bans declarations directly in a switch section; C1 keeps its own message.
 
 ### R1-sub-struct-piecewise — field-by-field initialization of a struct with owned fields is banned (C2)
 - Quote (§1-subset): Field-by-field initialization of a struct with owned fields
@@ -753,11 +735,11 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept: `Vibranium.Tests.Round12CutMatrixTests.NearMissControlsKeepManagedAndNativeParity` [analyzer, stage0, self]
 
 ### R1-cut-c20-relational-and-pattern — relational patterns and and-patterns are banned (cut C20)
-- Quote (§1-subset): Relational patterns (< e, <= e, > e, >= e) and the and pattern combinator, anywhere a pattern appears (is, switch statement labels, switch expression arms, nested and property patterns). or, not, constant, type, declaration, var, discard, property and positional patterns stay.
+- Quote (§1-subset): Relational patterns (< e, <= e, > e, >= e) and the and pattern combinator, anywhere a pattern appears (is, switch statement labels, switch expression arms, nested patterns). or, not, constant, type, declaration, var, discard and positional patterns stay.
 - Source: cut C20
 - Expect: VIB000 "Relational patterns and and-patterns are not supported in Vibranium v0.2; use a when guard or an if condition." on every frontend, once per file at the first occurrence (anchor in the Reject shape)
 - Reject shape: `x is > 0`, `x is >= 1 and <= 9` (anchor: the relational operator or `and`).
-- Accept shape: `or`, `not`, constant, type and property patterns; a `when` guard.
+- Accept shape: `or`, `not`, constant and type patterns; a `when` guard.
 - Reject: `Vibranium.Tests.Round12CutMatrixTests.EveryConstructUsesTheCanonicalCutAndAnchor` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12CutMatrixTests.EveryCutReportsOncePerFileAtItsFirstOccurrence` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12CutMatrixTests.NearMissControlsKeepManagedAndNativeParity` [analyzer, stage0, self]
@@ -782,6 +764,36 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.RoslynSubsetGateTests.ListPatternStillRejectedBySelf` [self]
 - Accept: `Vibranium.Tests.RoslynSubsetGateTests.ExplicitLengthAndIndexPreserveNativeOutput` [analyzer, stage0, self]
 
+### R1-cut-c23-field-initializer — control flow in an instance field initializer is banned (cut C23)
+- Quote (§1-subset): In an instance field initializer of a class or struct: the operators &&, || and ?:, a switch expression, and any is expression, anywhere in the initializer, constant operands included. Calls, new with arguments, collection expressions and the other operators stay.
+- Source: cut C23
+- Expect: VIB000 "'&&' is not supported in a field or property initializer in Vibranium v0.2; assign the field in the constructor." on every frontend, naming the construct found, once per file at the first occurrence (anchor in the Reject shape)
+- Reject shape: `public bool X = H.Flag() && H.Side();` (anchor: the `&&`, `||`, `?`, `switch` or `is` token).
+- Accept shape: initializers with calls, `new` with arguments, collection expressions and arithmetic.
+- Reject: `Vibranium.Tests.Round12FieldInitializerCutTests.FirstOperatorHasExactDiagnosticParity` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12FieldInitializerCutTests.PlainFieldInitializers_AcceptWithNativeParity` [analyzer, stage0, self]
+
+### R1-cut-c24-union-case-property — property clauses on Option and Result case patterns are banned (cut C24)
+- Quote (§1-subset): A property clause ({ ... }, also empty) on an Option or Result case pattern (Some<T>, NoneType, Ok<T>, Err<E>), with or without a positional part, at any nesting depth. The positional form stays, nested case patterns included (Some<Option<int>>(Some<int>(var n))). Property patterns on any other type are VIB000 too, with a different message.
+- Source: cut C24
+- Expect: VIB000 "Property patterns on Option and Result cases are not supported in Vibranium v0.2; use the positional form, such as Some<T>(var x)." on every frontend, once per file at the first occurrence (anchor in the Reject shape)
+- Reject shape: `o is Some<int> { Value: 7 }` and `Some<int>(7) { } => 1` (anchor: the clause's `{`).
+- Accept shape: `o is Some<int>(int x)` and nested case patterns.
+- Reject: `Vibranium.Tests.Round12UnionPayloadPatternTests.C24_RejectsAtFirstCaseBraceInEachFile` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfPatternAndRepointCutTests.UnionCasePropertyClausesAreC24` [self]
+- Accept: `Vibranium.Tests.Round12UnionPayloadPatternTests.TypedAndNestedPositionalPayloadsRemainValid` [analyzer, stage0, self]
+- See also: R3.4-case-pattern
+
+### R1-cut-c25-ref-reassignment — control flow in a ref reassignment is banned (cut C25)
+- Quote (§1-subset): In a ref reassignment r = ref e: the operators &&, || and ?:, a switch expression, and any is expression, anywhere in e, constant operands included. The declaration of a ref local (ref int r = ref e), return ref e and ref arguments are not part of this cut.
+- Source: cut C25
+- Expect: VIB000 "Conditional and short-circuit expressions in a ref reassignment are not supported in Vibranium v0.2; compute the value in a local first, or use an if statement." on every frontend, once per file at the first occurrence (anchor in the Reject shape)
+- Reject shape: `r = ref v[f ? 0 : 1];` (anchor: the `ref` on the right-hand side).
+- Accept shape: `ref int r = ref v[f ? 0 : 1];` and the same value computed into a local first.
+- Reject: `Vibranium.Tests.Round12ConditionalRefReassignmentCutTests.FirstCutMatchesBetweenAnalyzerAndStage0` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfPatternAndRepointCutTests.ControlFlowInARepointIsC25` [self]
+- Accept: `Vibranium.Tests.Round12SelfPatternAndRepointCutTests.PositionalAndNonAssignmentControls` [analyzer, stage0, self]
+
 ### R1-sub-scoped-foreach — foreach iteration variables cannot be scoped
 - Quote (§1-subset): A foreach iteration variable marked scoped.
 - Expect: VIB000 at scoped (Roslyn), regardless of whether the iteration variable is by value, ref, or ref readonly.
@@ -800,7 +812,6 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12TupleGateTests.WithElementReportsOncePerFileAtFirstOccurrence` [analyzer, stage0]
 - Reject: `Vibranium.Tests.Round12TupleGateTests.WithElementRejectedByAllFrontends` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12TupleGateTests.WithElementAcceptControl` [analyzer, stage0, self]
-- Note: Closure matrix row 18; proposed wording, main decides.
 
 ### R1-sub-closure-matrix — diagnostic index for the closed subset
 - Kind: prose
@@ -822,7 +833,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Quote (§1-subset): `'scoped' iteration variables are not supported in Vibranium v0.2; omit 'scoped' from the 'foreach' variable.`
 - Quote (§1-subset): `Named positional elements in union-case patterns are not supported in Vibranium v0.2; drop the element name.`
 - Quote (§1-subset): `Collection-expression 'with(...)' arguments are not supported in Vibranium v0.2; create the collection, then add its elements.`
-- Reason: This reference table catalogs the frontend cuts and their messages; row 17 records the independently implemented and tested roslyn-followup-2b union-pattern restriction and row 18 records the roslyn-tuple-gate collection-expression `with(...)` closure.
+- Reason: This reference table lists small subset restrictions and their messages; R1-sub-with-element and the other R1-sub rules hold the witnesses.
 
 ### R1-sub-one-per-file — each cut reports one VIB000 per file at its first occurrence
 - Quote (§1-subset): Each cut above reports one VIB000 per source file, at its first occurrence.
@@ -837,7 +848,6 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Quote (§1-subset): The constructs below are outside the subset too. They are not cuts: the one-per-file rule above does not apply to them, and the compilers' messages for them may differ, because §4 compares diagnostic IDs only.
 - Kind: prose
 - Reason: Scope statement for the ban-list bullets that follow it; each of them is its own rule with witnesses, and R4-banned-fail-closed covers the ID comparison.
-- Note: SPEC text from the Round-12 ban-list proposal.
 
 ### R1-sub-null-operators — ?. ?[] ?? and ??= are banned (VIB008)
 - Quote (§1-subset): The null-conditional operators ?. and ?[] and the null-coalescing operators ?? and ??=, rejected with VIB008 rather than VIB000 because no Vibranium value is null. Use Option<T> (IsSome, UnwrapOr) for absence.
@@ -848,7 +858,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubNullOperators_Reject_Coalescing` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubNullOperators_Reject_CoalescingAssignment` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubNullOperators_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-with — with expressions are banned
 - Quote (§1-subset): with expressions (p with { X = 2 }, including p with { }). Copy the value and assign its fields.
@@ -858,7 +868,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubWith_Reject` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubWith_Reject_Empty` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubWith_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-sizeof — sizeof expressions are banned
 - Quote (§1-subset): sizeof(...) expressions. Write the size as a literal.
@@ -868,7 +878,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubSizeof_Reject` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubSizeof_Reject_Long` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubSizeof_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-nameof — nameof expressions are banned
 - Quote (§1-subset): nameof(...) expressions. Write the name as a string literal.
@@ -878,7 +888,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubNameof_Reject_Local` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubNameof_Reject_Method` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubNameof_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-params — params parameters are banned
 - Quote (§1-subset): params parameters of any type (params int[], params ReadOnlySpan<T>). Declare a ReadOnlySpan<T> parameter and pass a collection expression (F([1, 2, 3])).
@@ -888,7 +898,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubParams_Reject_Span` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubParams_Reject_Array` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubParams_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-decimal — decimal is banned
 - Quote (§1-subset): The decimal type and m-suffixed literals. Use a scaled long or double.
@@ -897,7 +907,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: a scaled `long` (cents).
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubDecimal_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubDecimal_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-extension-block — C# 14 extension blocks are banned; classic extension methods stay
 - Quote (§1-subset): C# 14 extension(...) blocks. Classic extension methods (a this parameter in a static class) stay supported.
@@ -907,7 +917,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubExtensionBlock_Reject_Instance` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubExtensionBlock_Reject_Static` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubExtensionBlock_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-string-operators — string operators, constant string patterns and switch on string are banned
 - Quote (§1-subset): string operators (==, !=, +), constant string patterns (s is "a") and switch on string. Compare UTF-8 bytes instead (s.AsUtf8().SequenceEqual("a".AsUtf8())).
@@ -921,7 +931,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubStringOperators_Reject_SwitchStatement` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubStringOperators_Reject_SwitchExpression` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubStringOperators_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-user-operators — user-defined operators and conversions are banned, except instance void operator +=
 - Quote (§1-subset): User-defined operators and conversions: static unary, binary, equality and comparison operators (operator +, operator ==) and implicit/explicit conversion operators. The C# 14 instance compound-assignment operator void operator +=(T) stays supported.
@@ -934,7 +944,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUserOperators_Reject_ExplicitConversion` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUserOperators_Reject_ImplicitConversion` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUserOperators_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-spread — spread elements in collection expressions are banned
 - Quote (§1-subset): Spread elements ..e in collection expressions. Add the elements one by one (Vec<T>.Add).
@@ -944,7 +954,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubSpread_Reject_Vec` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubSpread_Reject_Span` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubSpread_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-explicit-interface — explicit interface implementations are banned
 - Quote (§1-subset): Explicit interface implementations (void IDisposable.Dispose()). Declare public void Dispose() on the linear type.
@@ -953,7 +963,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: `public void Dispose()`.
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubExplicitInterface_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubExplicitInterface_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-goto-case — goto case and goto default are banned
 - Quote (§1-subset): goto case and goto default, which count as unstructured goto.
@@ -963,7 +973,18 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubGotoCase_Reject_Case` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubGotoCase_Reject_Default` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubGotoCase_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+
+### R1-sub-named-types — types from outside the program are banned unless listed
+- Quote (§1-subset): A type from outside the program that this list does not name
+- Quote (§1-subset): Any other type (System.Guid, System.DateTime, System.Math, System.Range) is rejected wherever it is named, using static and an unused alias included.
+- Expect: VIB000
+- Reject shape: `struct S { public System.Guid Value; }`, `using D = System.DayOfWeek;`, `static void F(System.IDisposable d) { }`.
+- Accept shape: `using IntVec = Vibranium.Vec<int>;`, `using D = System.IDisposable;` and `sealed class H : D`.
+- Reject: `Vibranium.Tests.RoslynTypeGateTests.ExternalTypeIsRejectedByItsBoundIdentity` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfAliasTargetTests.UnusedAliasesCannotNameDeniedTypes` [self]
+- Reject: `Vibranium.Tests.Round12SelfAliasTargetTests.IDisposableCannotBeUsedOutsideItsAllowedPositions` [self]
+- Accept: `Vibranium.Tests.Round12SelfAliasTargetTests.PermittedAliasesRemainAccepted` [analyzer, stage0, self]
 
 ### R1-sub-auto-property — instance auto-properties and init accessors are banned
 - Quote (§1-subset): Instance auto-properties ({ get; set; }, { get; }) and init accessors. Declare a field, or a property whose accessors have bodies over a field ([Mut] set on a class, §3.1).
@@ -975,7 +996,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubAutoProperty_Reject_Init` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubAutoProperty_Accept_Accessors` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubAutoProperty_Accept_ExpressionBodied` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-using-existing — using statements on an existing variable or expression are banned
 - Quote (§1-subset): A using statement on an existing variable or expression (using (r) { ... }). Declare the resource in the statement: using (var r = ...) { ... } or using var r = ...;.
@@ -984,7 +1005,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: `using (var r = new R(1)) { … }` followed by `using var s = new R(2);`.
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUsingExisting_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUsingExisting_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-sub-unchecked — unchecked expressions and blocks stay supported; only checked is banned
 - Quote (§1-subset): checked is the only banned overflow context: unchecked(...) expressions and unchecked { ... } blocks stay supported and change nothing, because integer arithmetic already wraps (§5.3).
@@ -993,7 +1014,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: `unchecked(a + 1)`, an `unchecked { }` block and `unchecked((int)0xFFFFFFFF)`, managed and native equal.
 - Reject: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUnchecked_Reject_Checked` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBanListTests.R1_SubUnchecked_Accept` [analyzer, stage0, self]
-- Note: SPEC text from the Round-12 ban-list proposal. Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
+- Note: Messages differ between frontends; witnesses compare IDs only (R4-banned-fail-closed).
 
 ### R1-entry-point — entry point forms: top-level statements without args, or parameterless Main
 - Quote (§1-subset): Top-level statements (that do not reference implicit string[] args) or parameterless static void Main() / static int Main()
@@ -1391,7 +1412,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12LinearUnionSwitchBanTests.BannedArm_IsExactlyVib006AtEachMarkedArmOnAllThree_NeedsSelfFixW` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessLinearSwitchTests.R2_LinUnionSwitchArms_Accept` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12LinearUnionSwitchBanTests.Accepted_StaysAcceptedAndRunsTheSameNatively` [analyzer, stage0, self]
-- Note: Finding N20. Each offending arm gets one VIB006 at the first token of its pattern, with the same message on all three frontends. A place scrutinee gets no arm diagnostic; R2-lin-union-place-match already rejects it. A variant arm with a nested subpattern keeps only its R2-lin-union-nested-pattern VIB006 but still counts as its variant's arm. The reject witnesses need both halves of the fix: the Roslyn ban (Analyzer and Stage-0) and self-fix W (vib-self).
+- Note: Each offending arm gets one VIB006 at the first token of its pattern, with the same message on all three frontends. A place scrutinee gets no arm diagnostic; R2-lin-union-place-match already rejects it. A variant arm with a nested subpattern keeps only its R2-lin-union-nested-pattern VIB006 but still counts as its variant's arm.
 
 ### R2-lin-union-deconstruct — direct .Deconstruct on a linear union is VIB006
 - Quote (§2-linear): and direct .Deconstruct(...) calls.
@@ -1451,6 +1472,15 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.VibraniumSelfHostTests.SelfHost_MatchesAllStage0NegativeSafetyCases` [self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenConstraints_Accept` [analyzer, stage0, self]
 
+### R2-gen-nullable-constraint — the constraint where T : class? is VIB008
+- Quote (§2-generics): The constraint where T : class? is a nullable annotation and is rejected with VIB008; write where T : class.
+- Expect: VIB008
+- Reject shape: `static T Id<T>(T x) where T : class? => x;` and the same constraint on a class.
+- Accept shape: `where T : class`.
+- Reject: `Vibranium.Tests.Round12NullableConstraintTests.ARejectedConstraintIsReportedOnce` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfSmallParityTests.ARejectedConstraintIsReportedOnce` [self]
+- Accept: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenConstraints_Accept` [analyzer, stage0, self]
+
 ### R2-gen-affine-definition — an unconstrained T is affine at the definition
 - Quote (§2-generics): A generic type parameter T is checked at the generic definition as affine (!Copy), non-zero-safe, and non-linear unless constrained with where T : unmanaged.
 - Expect: VIB005
@@ -1474,6 +1504,15 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: bounded generic recursion `F<T>` calling `F<T>`.
 - Reject: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenPolymorphicRecursion_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenPolymorphicRecursion_Accept` [analyzer, stage0, self]
+
+### R2-gen-nesting-depth — a program's own generic type nested deeper than 16 levels is VIB000
+- Quote (§2-generics): Every compiler accepts generic types nested 16 levels deep (Vec<int> is one level, Option<Vec<int>> is two). Using a generic type declared in the program with more levels, counted from that type inward, is VIB000, and so is calling a generic method declared in the program with a type argument of more levels.
+- Expect: VIB000 "Polymorphic recursion or excessive generic type nesting ... is banned in Vibranium."
+- Reject shape: generic recursion that nests `Wrap<...>` past 16 levels.
+- Accept shape: generic recursion that stays at one level.
+- Reject: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenPolymorphicRecursion_Reject` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12RuleWitnessTypeTests.R2_GenPolymorphicRecursion_Accept` [analyzer, stage0, self]
+- Note: The reject witness reaches the depth check through recursion.
 
 ## §3 Borrowing, mutability and pattern matching
 
@@ -1589,7 +1628,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R3.2-span-element-copy — Span<T> and ReadOnlySpan<T> elements must be Copy
 - Quote (§3.2): Span<T> and ReadOnlySpan<T> elements must be Copy: any declaration or expression of a span type with a !Copy element type (including Vec<T>.AsSpan() of a !Copy T) is VIB000 ("Span<T> and ReadOnlySpan<T> element types must be Copy in Vibranium v0.2.").
-- Expect: VIB000 with the quoted message (decision F6)
+- Expect: VIB000 with the quoted message
 - Reject shape: `Span<Node> s = [new Node()];`, a `ReadOnlySpan<T>` parameter of a !Copy `T`, and `Vec<Node>.AsSpan()`.
 - Accept shape: `Span<int>` and a `ReadOnlySpan<P>` of a Copy struct `P`.
 - Reject: `Vibranium.Tests.Round12CutMatrixTests.EveryNonCopySpanDeclarationAndExpressionIsRejected` [analyzer, stage0, self]
@@ -1646,6 +1685,23 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ReachableOwnershipViolationsRemainRejected` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round11CallActivationMatrixTests.NllTwoPhaseReborrowsAndPlainSlotReplacementStayLegal` [analyzer, stage0, self]
 
+### R3.2-window-borrow — a borrow taken in the reservation window and live at activation is VIB003
+- Quote (§3.2): A shared borrow taken in that window that overlaps the receiver, target or ref argument and is still live at the store or invocation is VIB003 too, also when a ref local re-pointed in the window holds it.
+- Expect: VIB003
+- Reject shape: `r2[0] = (ro = ref v[0]) + 1; WriteLine(ro);` where `r2` is a ref to `v`.
+- Accept shape: the same store when `ro` is not read afterwards.
+- Reject: `Vibranium.Tests.Round12N141Tests.ReservedWindowRepoint_Stage0AndAnalyzerRejectExactlyVib003` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfRefCycleTargetTests.NamedRefElementStoreWithRhsRepoint_SelfRejectsExactlyVib003` [self]
+- Accept: `Vibranium.Tests.Round12SelfRefCycleTargetTests.NamedRefElementStoreWithDeadRhsRepoint_AcceptsWithNativeParity` [analyzer, stage0, self]
+
+### R3.2-out-exclusive — an out argument borrows its target exclusively until the call returns
+- Quote (§3.2): An out argument is not reserved: it borrows its target exclusively from its own evaluation until the call returns, so a later argument that reads, writes or borrows the target is VIB003 (F(out x, x + 1)), and naming the target directly in a later in, ref or out argument is VIB002 instead.
+- Expect: VIB003; VIB002 for a direct `in`, `ref` or `out` of the same place (R3.3-exclusive-set)
+- Reject shape: `F(out p.V, p.V);`
+- Accept shape: a later argument that uses other places.
+- Reject: `Vibranium.Tests.Round12SelfOutReservationParityTests.OrdinaryOut_RejectsReadInLaterArgument` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12RbWrapTests.SoundRows_AcceptWithNativeParity` [analyzer, stage0, self]
+
 ### R3.2-receiver-first — receivers and assignment targets are evaluated strictly before arguments
 - Quote (§3.2): evaluate their receiver/target place strictly before arguments/RHS in C# left-to-right order
 - Kind: runtime
@@ -1677,6 +1733,17 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: `v.Push(1)` after the loop.
 - Reject: `Vibranium.Tests.Round11SourceValidityTests.ForeachLoanRemainsLiveThroughAllBodyExits` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round11SourceValidityTests.ForeachSharedReborrowAndOrdinaryNllControls` [analyzer, stage0, self]
+
+### R3.2-span-behind-in — a Span<T> behind an in parameter is read-only
+- Quote (§3.2): A Span<T> reached through an in parameter is read-only. Reading an element or Length, passing it on by in and converting it to ReadOnlySpan<T> are valid.
+- Quote (§3.2): Copying or moving it (into a local, a return value, a pattern binding or a ?: branch, or with Move) is VIB005.
+- Expect: VIB004 (element writes, slices, `foreach (ref var x in s)`, passing by value); VIB005 (copying or moving)
+- Reject shape: `static void F(in Span<int> s) { Zero(s); }` with `static void Zero(Span<int> t)`.
+- Accept shape: `s[0]`, `s.Length`, `G(in s)` and a `ReadOnlySpan<int>` argument.
+- Reject: `Vibranium.Tests.Round12ReadOnlySpanViewTests.MutableUseOfReadOnlySpanView_IsExactlyVib004` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12ReadOnlySpanViewTests.Controls_HaveExactRoslynIds` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfReadOnlySpanViewTests.SelfRejectsReadOnlySpanViewRow_ExactlyVib004` [self]
+- Accept: `Vibranium.Tests.Round12ReadOnlySpanViewTests.SoundRows_AcceptWithNativeParity` [analyzer, stage0, self]
 
 ### R3.3-call-activation — earlier operand loans live through the call; moving the place later is VIB003
 - Quote (§3.3): Moving a place that equals, prefixes or extends a place under such a loan while evaluating a later operand is VIB003, reported once at the moving operand
@@ -1711,6 +1778,31 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round11CallActivationMatrixTests.NestedInvocationAndLiveReturnedChildStillFreezeTheirParent` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round11CallActivationMatrixTests.NllTwoPhaseReborrowsAndPlainSlotReplacementStayLegal` [analyzer, stage0, self]
 
+### R3.3-receiver-in-place — a receiver read in place stays borrowed until the call returns
+- Quote (§3.3): The receiver's place stays borrowed until such a call returns. An argument may read that place. An argument that writes it, moves it, or passes it (or a place that contains it) by ref or out to another call is VIB003 (s.Get(s.X = 2)); naming the place directly in a ref or out argument of the same call is VIB002.
+- Quote (§3.3): the receiver is moved before the arguments are evaluated: reading, borrowing or moving it in an argument is VIB001, and assigning it or passing it by out is VIB003.
+- Expect: VIB003 (writes, moves, ref/out to another call); VIB002 (a direct ref/out argument); VIB001 (using a consumed !Copy receiver)
+- Reject shape: `s.Get(s.X = 2)` with a readonly struct method; `o.UnwrapOr(Set(ref o))`.
+- Accept shape: `s.Get(s.X)`; `r[(r = q).Length - 3]` on a by-value `ReadOnlySpan<int>` parameter.
+- Reject: `Vibranium.Tests.Round12ReceiverBorrowTests.ReceiverMatrixWrite_IsExactlyVib003` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12ReceiverBorrowTests.ArgumentThatUsesReceiver_HasExactRoslynIds` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfIntrinsicReceiverBorrowTests.SelfRejectsWithDecidedIdSet` [self]
+- Reject: `Vibranium.Tests.Round12SelfIntrinsicReceiverBorrowTests.D1WAndCursorRepointRejectWithDecidedIdSet` [self]
+- Accept: `Vibranium.Tests.Round12ReceiverBorrowTests.ReceiverControls_AcceptWithNativeParity` [analyzer, stage0, self]
+
+### R3.3-ref-repoint — re-pointing a ref local ends its old borrow, except while the new target uses it
+- Quote (§3.3): r = ref e ends the borrow that r held on its old target. If e itself uses r, the old borrow lasts until all of e is evaluated
+- Quote (§3.3): If e is reached through such a borrow, r and that borrow stay tied until one of them is no longer used.
+- Expect: VIB003
+- Reject shape: `sink = ref s[sink];` with `ref int sink = ref s[0];`; writing an owner that another ref still borrows after `r` moved on.
+- Accept shape: `while (cur.AsMut() is Some<Node>(var n)) cur = ref n.Next;`; re-pointing `r` and then writing its old target.
+- Reject: `Vibranium.Tests.Round12RefRepointingTests.ReadingOldRef_KeepsItsLoan` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12RefCycleTests.UseWhileRepointedRefIsLive_IsExactlyVib003` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfRefRepointLoanTests.DestinationOccurrenceKeepsTheOldLoanThroughTheRhs` [self]
+- Reject: `Vibranium.Tests.Round12SelfRefCycleUafTests.SelfRejectsUseAfterFreeRow_ExactlyVib003` [self]
+- Accept: `Vibranium.Tests.Round12RefRepointingTests.ValidRefRepoint_HasNativeParity` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12RefCycleTests.SoundRows_AcceptWithNativeParity` [analyzer, stage0, self]
+
 ### R3.3-exclusive-set — overlapping borrows in one call conflict when one is exclusive
 - Quote (§3.3): two receiver/argument borrows with overlapping root provenance conflict under VIB002 whenever at least one belongs to the exclusive set
 - Expect: VIB002
@@ -1744,7 +1836,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R3.3-asref-storage-location — Option.AsRef needs a receiver with a storage location, not a temporary
 - Quote (§3.3): .AsRef() is a this in Option<T> extension whose receiver must be a storage location, not a temporary: Make().AsRef() is rejected (VIB000), while o.AsRef() on a local o stays valid.
-- Expect: VIB000 on every frontend (decision F12)
+- Expect: VIB000 on every frontend
 - Reject shape: `MakeNode().AsRef()` and `OptionExtensions.AsRef(MakeNode())` on a temporary `Option<Node>`.
 - Accept shape: `o.AsRef()` and `OptionExtensions.AsRef(o)` on a local `Option<Node> o`, read through a pattern.
 - Reject: `Vibranium.Tests.Round12RuleWitnessAsRefTests.R3_3_AsRefStorageLocation_Reject` [analyzer, stage0, self]
@@ -1797,7 +1889,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessSelfFixTests.R3_3_TemporaryBorrow_Reject_CollectionToInParameter` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessSelfFixTests.R3_3_TemporaryBorrow_Accept_InParameterConversion` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessSelfFixTests.R3_3_TemporaryBorrow_Accept_CollectionToInParameter` [analyzer, stage0, self]
-- Note: The rule was enforced by every compiler (`BorrowAndMoveAnalyzer.CheckDanglingRvalueTempLoans`, vib-self `OwnershipChecker.CheckTempRvalueEscape`, message "Borrowed reference or view … cannot outlive temporary rvalue.") before SPEC stated it (views-of-temporaries probe, finding P2).
+- Note: Every compiler enforces the rule (`BorrowAndMoveAnalyzer.CheckDanglingRvalueTempLoans`, vib-self `OwnershipChecker.CheckTempRvalueEscape`, message "Borrowed reference or view … cannot outlive temporary rvalue.").
 - See also: R3.3-temporary-return, R3.3-temporary-foreach, R3.3-asref-storage-location.
 
 ### R3.3-temporary-return — a function cannot return a borrow rooted at a temporary
@@ -1816,7 +1908,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept shape: the same loops over a local owner; `foreach (var x in MakeVec(7))` over `Copy` elements.
 - Reject: `Vibranium.Tests.Round12RuleWitnessTemporaryTests.R3_3_TemporaryForeach_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessTemporaryTests.R3_3_TemporaryForeach_Accept` [analyzer, stage0, self]
-- Note: Main decided that these loops stay VIB007 in v0.2 (views-of-temporaries probe, finding P3), although the temporary outlives the loop natively. `Env.Args().Unwrap()` and `….AsUtf8().Lines()` loops over a temporary are rejected the same way.
+- Note: These loops stay VIB007 in v0.2, although the temporary outlives the loop natively. `Env.Args().Unwrap()` and `….AsUtf8().Lines()` loops over a temporary are rejected the same way.
 - See also: R2-utf8-views-closed, R3.2-foreach-vec.
 
 ### R3.3-u8-return — u8 literals may always be returned
@@ -1836,7 +1928,6 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.VibraniumSelfHostTests.SelfHost_NegativeSafetyDiagnostics_ReportExpectedCode` [self]
 - Accept: `Vibranium.Tests.Round11AuditSelfTests.ReturnedViews_KeepValidExplicitAndElidedOrigins` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessSelfFixTests.R3_3_ReturnProvenance_Accept_StructThisClassField` [analyzer, stage0, self]
-- Note: This is the rule that was missing from vib-self for ten rounds (strategy review).
 
 ### R3.3-elision-ambiguous — zero or several borrowed inputs need [return: LifetimeOf]
 - Quote (§3.3): Functions with zero borrowed inputs (returning non-static borrows) or multiple borrowed inputs (and no borrowed this) require [return: LifetimeOf("p1", ...)] (VIB007).
@@ -1865,6 +1956,26 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept: `Vibranium.Tests.Round11AuditSelfTests.ReturnedViews_KeepValidExplicitAndElidedOrigins` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12ParameterOriginTests.ValidNeighbour_RunsAlikeManagedAndNative` [analyzer, stage0, self]
 
+### R3.3-view-parameter-origin — assigning to a view parameter re-points the variable and keeps or replaces its origin
+- Quote (§3.3): Assigning to a by-value view parameter re-points the variable, not the value: a value made from the parameter keeps the parameter's provenance when it is assigned back (s = s[1..]), and a parameter given another value takes that value's provenance.
+- Expect: VIB007 (the result is tied to another origin), VIB003 (a use beside a live borrow of the same origin), VIB002 (both in one call)
+- Reject shape: `s = s[1..]; return s;` in a method whose result is tied to `this`; growing a `Vec` while a view made from a re-assigned parameter lives.
+- Accept shape: trimming a view parameter and returning it under its own name in `[return: LifetimeOf]`.
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.ReturnedOriginOfAnotherParameter_IsExactlyVib007` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.UseBesideALiveBorrowOfTheOrigin_IsExactlyVib003` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.ArgumentsWithTheSameOrigin_AreExactlyVib002` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12ParameterOriginTests.ValidNeighbour_RunsAlikeManagedAndNative` [analyzer, stage0, self]
+
+### R3.3-lifetimeof-arguments — [LifetimeOf] arguments are string literals or string constants
+- Quote (§3.3): Each argument is a string literal or the name of a string constant. A null name in any form (null, null!, default) is VIB008. Any other expression (nameof(x), a concatenation, an interpolated string, an array) is VIB000.
+- Expect: VIB008 (null); VIB000 (any other expression)
+- Reject shape: `[return: LifetimeOf(null)]`, `[return: LifetimeOf(nameof(x))]`.
+- Accept shape: `[return: LifetimeOf("x")]`.
+- Reject: `Vibranium.Tests.RoslynTypeGateTests.LifetimeArgumentPolicyAppliesOnEveryTarget` [analyzer, stage0]
+- Reject: `Vibranium.Tests.RoslynTypeGateTests.NullLifetimeIsVib008RatherThanAnException` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfX3Tests.F15LifetimeArgumentHasExactSelfVerdict` [self]
+- Accept: `Vibranium.Tests.Round12SelfX3Tests.VerbatimReturnTargetKeepsFrontendAndRuntimeParity` [analyzer, stage0, self]
+
 ### R3.3-lifetimeof-placement — [LifetimeOf] on parameters or user types is VIB000
 - Quote (§3.3): Applying [LifetimeOf] to parameters or user types is banned (VIB000).
 - Expect: VIB000
@@ -1886,7 +1997,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Quote (§1-subset): including object / IUnion / reference-widening patterns on [Union] types that lower through .Value
 - Quote (§3.4): var x binds the union struct directly without boxing; { } x on a union type is not supported (VIB000).
 - Expect: VIB000
-- Reject shape: `opt is object x` and `opt is { } y` (decision F7).
+- Reject shape: `opt is object x` and `opt is { } y`.
 - Accept shape: `opt is var x`.
 - Reject: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_4_UnionBoxing_Reject_ObjectPattern` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_4_UnionBoxing_Reject_EmptyPropertyPattern` [analyzer, stage0, self]
@@ -1898,16 +2009,17 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject shape: `o is Some<int> { Value: 7 }`; `Some<int>(7) { } => 1`.
 - Accept shape: `o is Some<int>(int x)`; `o is Some<Option<int>>(Some<int>(var n))`.
 - Reject: `Vibranium.Tests.Round12UnionPayloadPatternTests.C24_RejectsAtFirstCaseBraceInEachFile` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfPatternAndRepointCutTests.UnionCasePropertyClausesAreC24` [self]
 - Accept: `Vibranium.Tests.Round12UnionPayloadPatternTests.TypedAndNestedPositionalPayloadsRemainValid` [analyzer, stage0, self]
-- N/A reject [self]: Self-host C24 enforcement is deferred until the self cut lands.
-- Note: Self-host C24 enforcement is deferred; the exact current verdicts are in the follow-up replay table. Named positional elements and extension deconstruction on union cases are not supported (`VIB000`).
+- Note: Named positional elements and extension deconstruction on union cases are not supported (`VIB000`).
 - Reject: `Vibranium.Tests.Round12UnionPayloadPatternTests.NamedPositionalElement_Rejects` [analyzer, stage0]
 - Reject: `Vibranium.Tests.Round12UnionPayloadPatternTests.ExtensionDeconstruction_RejectsWithoutAnUninitializedBindingCascade` [analyzer, stage0]
 
 ### R3.4-rvalue-scrutinee — rvalue scrutinees are consumed and consuming bindings own their payloads
 - Quote (§3.4): Rvalue Scrutinees (Call(), opt.Take(), Move(x)): Consume the scrutinee
 - Quote (§3.4): and when its arm has no when guard and is immediately followed by an unguarded arm for the other variant, with no arm after that one testing or binding the scrutinee again.
-- Expect: VIB001 (use of the scrutinee after `Move(x) switch`); VIB006 (a linear variant dropped by `_`); VIB003 (a view of an owned binding that outlives the binding's scope)
+- Quote (§3.4): In a switch statement, two unguarded arms for the two variants that do not test their payloads further take every value, so later labels do not count; in a switch expression they do.
+- Expect: VIB001 (use of the scrutinee after `Move(x) switch`); VIB005 (moving a binding that a later arm may still need); VIB006 (a linear variant dropped by `_`); VIB003 (a view of an owned binding that outlives the binding's scope)
 - Reject shape: `var n = Move(opt) switch { ... }; Use(opt);`
 - Accept shape: `Move(opt) switch { Some<Node>(var n) => Keep(n), _ => 0 }`, ASan/LSan clean.
 - Reject: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_4_RvalueScrutinee_Reject_UseAfterMove` [analyzer, stage0, self]
@@ -1915,9 +2027,11 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessIsNotRvalueTests.R3_4_RvalueScrutinee_Reject_NegatedPatternViewOutlivesBinding` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_4_RvalueScrutinee_Accept` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12PositionalOwnershipTests.ComplementWithoutRetestTransfersOwnership` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12PositionalOwnershipTests.RvalueOwnership_AcceptsWithNativeParity` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12PositionalOwnershipTests.RvalueMove_IsExactlyVib005OnRoslyn` [analyzer, stage0]
 - Reject: `Vibranium.Tests.Round12PositionalOwnershipTests.RefutableBindingBeforeLaterRetestRemainsBorrowed` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessIsNotRvalueTests.R3_4_RvalueScrutinee_Accept_NegatedPatternBinding` [analyzer, stage0, self]
-- Note: The negated-pattern witnesses (`if (Make() is not Some<T>(var x)) return;` on an rvalue) show that the binding owns its payload: it may be moved, mutated and viewed, and it is dropped at the end of its scope (views-of-temporaries probe, finding P1-4).
+- Note: The negated-pattern witnesses (`if (Make() is not Some<T>(var x)) return;` on an rvalue) show that the binding owns its payload: it may be moved, mutated and viewed, and it is dropped at the end of its scope.
 
 ### R3.4-place-scrutinee — place scrutinees are shared borrows
 - Quote (§3.4): Place Scrutinees (Option<T>, Result<T, E>) & OptionRef<T>: Borrow the scrutinee as shared
@@ -1950,6 +2064,18 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.VibraniumSelfHostTests.SelfHost_NegativeSafetyDiagnostics_ReportExpectedCode` [self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_4_OptionMutBinding_Accept` [analyzer, stage0, self]
 
+### R3.4-guard-borrow — a when guard may read a place scrutinee but not change it
+- Quote (§3.4): From the first pattern test until an arm is chosen, a place scrutinee is under a shared borrow, also when it is reached through a ref local or a returned reference (x, w[0], o.UnwrapMut()). A when guard may read it.
+- Quote (§3.4): On an OptionMut<T> place, an arm that binds the payload and has a guard is VIB003.
+- Expect: VIB003
+- Reject shape: `switch (o) { case Some<int>(var x) when Clear(ref o): ... }`; a guard that re-points a ref local the scrutinee is reached through.
+- Accept shape: `case Some<int>(var x) when o.IsSome:`; a guard that writes another variable.
+- Reject: `Vibranium.Tests.Round12SwitchGuardBorrowTests.GuardCannotInvalidatePlaceScrutinee` [analyzer, stage0]
+- Reject: `Vibranium.Tests.Round12SelfSwitchGuardBorrowTests.SelfRejectsWithDecidedIdSet` [self]
+- Reject: `Vibranium.Tests.Round12SelfSwitchGuardBorrowTests.GuardedMutableCursorPayloadBindingsAreExclusive` [self]
+- Accept: `Vibranium.Tests.Round12SwitchGuardBorrowTests.PlaceGuardControls_Accept` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12SelfSwitchGuardBorrowTests.AcceptedControlsHaveNativeParity` [analyzer, stage0, self]
+
 ## §3.5 Fail-closed Core and Span intrinsic contract
 
 ### R3.5-fail-closed-members — Core and BCL members outside the whitelist are VIB000
@@ -1978,6 +2104,14 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_5_WrapperValue_Reject` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_5_WrapperValue_Accept` [analyzer, stage0, self]
 
+### R3.5-wrapper-value-ref — a ref readonly local or return of .Value or .Error borrows the receiver
+- Quote (§3.5): a ref readonly local or ref readonly return of .Value / .Error only borrows the receiver.
+- Expect: VIB003
+- Reject shape: `ref readonly int r = ref s.Value; s = Some(6); WriteLine(r);`
+- Accept shape: `ref readonly int r = ref s.Value; WriteLine(r);` and `static ref readonly int F(in Some<int> w) => ref w.Value;`
+- Reject: `Vibranium.Tests.Round12SelfSmallParityTests.APayloadReferenceKeepsItsWrapperBorrowed` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12SelfSmallParityTests.AReferenceToAWrapperPayloadReadsTheWrapper` [analyzer, stage0, self]
+
 ### R3.5-option-conversions — Option and Result are built from their wrappers
 - Quote (§3.5): Option(Some<T>), Option(NoneType) (implicit/explicit)
 - Quote (§3.5): Result(Ok<T>), Result(Err<E>) (implicit/explicit), .IsOk
@@ -1988,7 +2122,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R3.5-option-queries — IsSome and IsEmpty take a shared borrow
 - Quote (§3.5): .IsSome, .IsEmpty | shared borrow of receiver.
-- Quote (§3.5): .IsSome, .IsEmpty, pattern Some<T> / NoneType | shared borrow; !Copy pattern binding is shared borrow with OptionRef provenance.
+- Quote (§3.5): .IsSome, pattern Some<T> / NoneType | shared borrow; !Copy pattern binding is shared borrow with OptionRef provenance.
 - Kind: runtime
 - Accept shape: `opt.IsSome` on an `in Option<Node>` parameter.
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_5_OptionQueries_Accept` [analyzer, stage0, self]
@@ -2043,7 +2177,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Accept: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ManagedAnalyzerStage0SelfParity` [analyzer, stage0, self]
 
 ### R3.5-optionmut-ops — OptionMut queries, AsRef, Set, Replace and Take
-- Quote (§3.5): .IsSome, .IsEmpty, .AsRef() | shared borrow; .AsRef() freezes parent OptionMut<T> (VIB003) while OptionRef<T>/binding is live.
+- Quote (§3.5): .IsSome, .AsRef() | shared borrow; .AsRef() freezes parent OptionMut<T> (VIB003) while OptionRef<T>/binding is live.
 - Quote (§3.5): exclusive on OptionMut<T>; Set drops overwritten Some; Replace/Take return prior Option<T> un-dropped (VIB006 if T is linear).
 - Kind: runtime
 - Accept shape: `m.Set(Some(n))` dropping the old node and `m.Take()` returning it, ASan/LSan clean.
@@ -2227,7 +2361,6 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Kind: runtime
 - Accept shape: `ReadLine` over stdin with `\n`, `\r\n`, lone `\r`, invalid UTF-8 and an over-long line.
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_6_ConsoleIo_Accept` [analyzer, stage0, self]
-- Note: SPEC (candidate 5) still shows `ReadLine(int maxBytes = 1_048_576)` and `TryReadLine(ref StringBuf, int maxBytes = 1_048_576)`; Std now has overloads without optional parameters (cut C12).
 
 ### R3.6-collections — IntMap, StrMap and Interner behave identically
 - Quote (§3.6): IntMap<V> where V : unmanaged, StrMap<V> where V : unmanaged
@@ -2247,7 +2380,6 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Kind: runtime
 - Accept shape: argument enumeration, process exit codes and loopback TCP, managed and native equal.
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_6_EnvProcessNet_Accept` [analyzer, stage0, self]
-- Note: SPEC (candidate 5) still shows `Bind(…, int backlog = 128)`; Std now has overloads without optional parameters (cut C12).
 
 ### R3.6-native-catalog — [Native] is permitted only on the 17 Sys catalog methods
 - Quote (§3.6): T0 Trusted Platform Leaves (Vibranium.Std.Sys — Hosted-ABI Catalog v2, 17 Leaves):
@@ -2369,13 +2501,13 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round10BindingTests.Round10_CollectionStorage_TransparentConversionPreservesNamedOwner` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round12RuleWitnessN16Tests.R3_7_CollectionStorage_Reject_ByValueViewParameter` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round10BindingTests.Round10_CollectionStorage_TransparentConversionUsesActualDestination` [analyzer, stage0, self]
-- Note: A collection expression assigned to a by-value `ReadOnlySpan<T>` parameter and then returned (`p = [1, 2]; return p;`, the branch, slice and `[]` forms, and `return p = [1, 2];`) is exactly VIB003 and VIB007 on every frontend (conformance-fuzz root N16).
+- Note: A collection expression assigned to a by-value `ReadOnlySpan<T>` parameter and then returned (`p = [1, 2]; return p;`, the branch, slice and `[]` forms, and `return p = [1, 2];`) is exactly VIB003 and VIB007 on every frontend.
 
 ### R3.7-switch-declaration-space — switch-section locals share the switch block's declaration space
 - Quote (§3.7): direct switch-section locals share the switch-block declaration space
+- Quote (§3.7): v0.2 rejects these declarations unless a nested block holds them (VIB000, §1), so a section cannot use a variable that an earlier section declares.
 - Expect: CS0128 or CS0136 (SDK); Stage-0 and vib-self reject, reporting cut C18 (VIB000) first, a more specific Vibranium rule (§4)
 - Reject shape: the same local name declared in two sections.
-- Accept shape: a local declared in one section and assigned and used in a later one.
 - Reject: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R3_7_SwitchDeclarationSpace_Reject` [analyzer, stage0, self]
 - Reject: `Vibranium.Tests.Round10ParserTests.Round10_SwitchSectionLocalFunction_InvalidScopeOrDuplicate_IsRejected` [analyzer]
 - N/A accept [analyzer, stage0, self]: the only accepted near-miss would declare a local directly in one switch section and use it in a later one, which cut C18 bans, so no accepted program exercises the shared declaration space.
@@ -2405,7 +2537,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Quote (§4): Illegal move or !Copy consuming call out of a field, property getter, indexed element, generic in T
 - Quote (§4): Linear IDisposable / L1 linear union violation
 - Quote (§4): Returned ref, Span, or borrowed view escapes a local or by-value owner
-- Quote (§4): Forbidden null, nullable type annotation T?, null-forgiving postfix x!
+- Quote (§4): Forbidden null, nullable type annotation T? (the constraint where T : class? included), null-forgiving postfix x!
 - Kind: prose
 - Reason: Definitions of the IDs. Every testable rule names the ID it expects, so each catalogue row is witnessed through those rules; R4-scope-exit-borrow and R4-moved-dispose cover the two catalogue clauses no other rule names.
 
@@ -2433,12 +2565,18 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round8RegressionTests.Round8_Rejections_PreserveAnalyzerStage0SelfParity` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ManagedAnalyzerStage0SelfParity` [analyzer, stage0, self]
 
-### R4-banned-fail-closed — a banned construct is rejected with its own ID; secondary diagnostics may differ
-- Quote (§4): A program containing a construct this specification bans is rejected fail-closed
-- Expect: the banned construct's ID from every frontend
+### R4-banned-fail-closed — all compilers share the ID of a banned construct; secondary diagnostics may differ
+- Quote (§4): A program containing a construct this specification bans is rejected fail-closed: every compiler rejects it, all compilers share the documented ID of at least one banned construct in it, and their further diagnostics may differ.
+- Expect: the documented ID of at least one banned construct in the program, shared by every frontend
 - Reject shape: a program with a banned construct and a later independent finding.
 - Reject: `Vibranium.Tests.VibraniumEndToEndTests.Round5TrackA_IDisposableInterfaceValueBanned_4WayParity` [analyzer, stage0, self]
 - N/A accept [analyzer, stage0, self]: a statement about rejected programs; the accepted near-misses are those of the individual banned-construct rules.
+
+### R4-internal-error — an internal compiler failure rejects the program with VIB000
+- Quote (§4): When vib or Vibranium.Analyzer fails internally, it rejects the program with VIB000 instead of guessing.
+- Kind: repo
+- Evidence: `Vibranium.Tests.Stage0FailClosedTests.CliReportsAThrowingCompilerPhaseAsAnInternalError`
+- Evidence: `Vibranium.Tests.Stage0FailClosedTests.AnalyzerReplacesACrashedCheckWithOneMandatoryError`
 
 ### R4-csharp-validity — an accepted program is valid C# under the project settings and valid Vibranium
 - Quote (§4): Every accepted program must be both valid C# under the project's language settings and references and valid Vibranium.
@@ -2471,7 +2609,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject: `Vibranium.Tests.Round11Stage0Tests.PromotedWarning_IsSourceBoundaryEvenWhenSuppressed` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round11Stage0Tests.PromotedWarning_NoWarningControlsRemainAccepted` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessIntrinsicTests.R4_PromotedDiagnostics_Accept_WarningOnly` [analyzer, stage0, self]
-- Note: For the Analyzer, accepting a warning-only program means that the SDK compilation under the Vibranium language options (the 13 promotions, without `TreatWarningsAsErrors`) reports the warning and no error, and that `VibraniumDiagnosticAnalyzer` reports nothing. The `dotnet build` refusal under the default profile is the build policy of R4-default-profile-build-policy.
+- Note: For the Analyzer, accepting a warning-only program means that the SDK compilation under the Vibranium language options (the 13 promotions, without `TreatWarningsAsErrors`) reports the warning and no error, and that `VibraniumDiagnosticAnalyzer` reports nothing. Stage-0 reports a promoted warning whatever suppresses it: `#pragma warning disable`, `SuppressMessage`, an `.editorconfig` severity, a generated-code marker or `<NoWarn>`. The `dotnet build` refusal under the default profile is the build policy of R4-default-profile-build-policy.
 
 ### R4-default-profile-build-policy — dotnet build under the default profile refuses a warning-only program
 - Quote (§4): while dotnet build under the default Vibranium.App.props profile refuses it because that profile also sets TreatWarningsAsErrors.
@@ -2514,7 +2652,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 ## §5 MIR drop elaboration, LLVM 18 lowering and runtime parity
 
 ### R5.1-target — v0.2 supports Linux x86_64 only
-- Quote (§5.1): v0.2 supports Linux x86_64 only. Linux aarch64 and other native targets are planned for v0.4 and are not implemented in v0.2.
+- Quote (§5.1): v0.2 supports Linux x86_64 only. Linux aarch64 is planned for v0.5 (see [ROADMAP-PROPOSAL.md](ROADMAP-PROPOSAL.md)); it and other native targets are not implemented in v0.2.
 - Kind: prose
 - Reason: Target statement; the test suite runs only on Linux x86_64 and there is no other target to reject.
 
@@ -2686,3 +2824,20 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Quote (§5.4): Heap allocation failure (malloc/realloc NULL or CLR OutOfMemoryException; best-effort) | "out of memory"
 - Kind: prose
 - Reason: Best-effort by SPEC's own wording (§0 excludes host out-of-memory from the guarantees); a test cannot exhaust host memory deterministically on a shared machine.
+
+### R5.5-limit-fail-closed — a compiler that reaches a size limit stops with an error and writes nothing
+- Quote (§5.5): A size limit never leads to an accepted program with wrong output: when a program goes past one, the compiler stops with an error.
+- Quote (§5.5): The self-hosted compiler prints panic: Implementation limit: ... and exits with 101 when a program or a method is too large, or when two functions or types get the same shortened symbol name.
+- Kind: repo
+- Evidence: `Vibranium.Tests.Round12LimitBoundsTests.DriverStopsWhenAPlaceListStartOverflows`
+- Evidence: `Vibranium.Tests.Round12LimitBoundsTests.DriverStopsWhenADenseTableLengthOverflows`
+- Evidence: `Vibranium.Tests.Round12LimitBoundsTests.DriverStopsWhenTwoFunctionSymbolsCollide`
+- Evidence: `Vibranium.Tests.Round12LimitBoundsTests.DriverStopsWhenTwoStructTypeNamesCollide`
+- Evidence: `Vibranium.Tests.Round12LimitStagedOutputTests.AFailedCheckOrLinkPublishesNothing`
+
+### R5.5-supported-sizes — the table of sizes every compiler supports
+- Quote (§5.5): Every v0.2 compiler accepts at least the sizes in the table below.
+- Quote (§5.5): TABLE PENDING
+- Quote (§5.5): The table says nothing about compile time or memory use
+- Kind: prose
+- Reason: Defines how to read the table and what it leaves out.

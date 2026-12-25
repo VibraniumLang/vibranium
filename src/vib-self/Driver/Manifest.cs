@@ -10,6 +10,9 @@ public struct ManifestBundle
     public bool IsLibraryOnly;
     public StringBuf TrustedCoreManifest;
     public StringBuf TrustedStdManifest;
+    // Manifests and native fragments: inputs that are not in the source table.
+    public BytePool ReadPool;
+    public Vec<ByteSlice> ReadFiles;
 
     public ManifestBundle(int dummy)
     {
@@ -19,6 +22,8 @@ public struct ManifestBundle
         IsLibraryOnly = false;
         TrustedCoreManifest = new StringBuf(128);
         TrustedStdManifest = new StringBuf(128);
+        ReadPool = new BytePool(512);
+        ReadFiles = new Vec<ByteSlice>();
     }
 }
 
@@ -47,7 +52,16 @@ public static class ManifestLoader
         if (!FindSysrootManifests(firstInput, sysroot, ref selectedCore, ref selectedStd) ||
             !PathText.Normalize(selectedCore.AsUtf8(), ref bundle.TrustedCoreManifest))
         {
-            errMsg.Append("vib: unable to locate Vibranium.Core/vib.manifest (pass --sysroot <dir>)"u8);
+            if (sysroot.Length > 0)
+            {
+                errMsg.Append("vib: no Vibranium.Core/vib.manifest under --sysroot '"u8);
+                errMsg.Append(sysroot);
+                errMsg.Append("'"u8);
+            }
+            else
+            {
+                errMsg.Append("vib: unable to locate Vibranium.Core/vib.manifest (pass --sysroot <dir>)"u8);
+            }
             return false;
         }
         if (selectedStd.Length > 0 && !PathText.Normalize(selectedStd.AsUtf8(), ref bundle.TrustedStdManifest))
@@ -170,12 +184,10 @@ public static class ManifestLoader
         ref StringBuf coreManifest,
         ref StringBuf stdManifest)
     {
+        // A given sysroot is the only one looked at.
         if (sysroot.Length > 0)
         {
-            if (TryProbeSysrootBase(sysroot, ref coreManifest, ref stdManifest))
-            {
-                return true;
-            }
+            return TryProbeSysrootBase(sysroot, ref coreManifest, ref stdManifest);
         }
 
         var hintDir = new StringBuf(128);
@@ -298,28 +310,21 @@ public static class ManifestLoader
         ref SourceTable sources,
         ref StringBuf errMsg)
     {
-        var target = new StringBuf(128);
-        if (EndsWith(rawPath, ".csproj"u8))
+        if (EndsWith(rawPath, ".csproj"u8) && Bytes.Eq(LastSegment(rawPath), "Vibranium.Std.csproj"u8))
         {
-            var projDir = new StringBuf(128);
-            GetParentDir(rawPath, ref projDir);
-            if (Bytes.Eq(LastSegment(rawPath), "Vibranium.Std.csproj"u8))
-            {
-                return true;
-            }
-            JoinPath(projDir.AsUtf8(), "Program.cs"u8, ref target);
+            return true;
         }
-        else if (IsDirectoryPath(rawPath))
+        // The runtime library cannot list a directory, so guessing its sources could compile less than `vib` does.
+        if (EndsWith(rawPath, ".csproj"u8) || IsDirectoryPath(rawPath))
         {
-            JoinPath(rawPath, "Program.cs"u8, ref target);
-        }
-        else
-        {
-            target.Append(rawPath);
+            errMsg.Append("vib: cannot compile '"u8);
+            errMsg.Append(rawPath);
+            errMsg.Append("': vib-stage2 cannot list a directory, so it takes a directory or .csproj only as the one input and with a vib.manifest in it. Pass the .cs files or a manifest."u8);
+            return false;
         }
 
         var norm = new StringBuf(128);
-        if (!PathText.Normalize(target.AsUtf8(), ref norm))
+        if (!PathText.Normalize(rawPath, ref norm))
         {
             errMsg.Append("vib: invalid source path: "u8);
             errMsg.Append(rawPath);
@@ -371,6 +376,9 @@ public static class ManifestLoader
             errMsg.Append(readErr.Error.KindName());
             return false;
         }
+
+        ByteSlice readManifest = bundle.ReadPool.Add(normManifest.AsUtf8());
+        bundle.ReadFiles.Push(readManifest);
 
         var baseDir = new StringBuf(128);
         GetParentDir(normManifest.AsUtf8(), ref baseDir);
@@ -551,6 +559,8 @@ public static class ManifestLoader
                 errMsg.Append(natErr.Error.KindName());
                 return false;
             }
+            ByteSlice readFragment = bundle.ReadPool.Add(natNorm.AsUtf8());
+            bundle.ReadFiles.Push(readFragment);
             if (unitKind == UnitKinds.Core)
             {
                 AppendNormalizedLf(natBytes.AsReadOnlySpan(), ref bundle.CoreNativeIr);
