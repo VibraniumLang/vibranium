@@ -4980,20 +4980,21 @@ public static class FuncLowerer
         (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
 
     // The source of a ref local or ref return. A Core wrapper is laid out as its payload, so `ref s.Value` is the
-    // wrapper's own storage typed as the payload. Every other source is an ordinary place.
+    // wrapper's own storage typed as the payload. The wrapper may be a variable or a ref return; a by-value one
+    // lands in a temporary, which the caller refuses. Every other source is an ordinary place.
     private static int LowerRefBindingSource(int exprId, bool isMut, ref FuncLowerCtx fctx, in AstArena ast,
         in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
     {
         AstNode n = ast.Nodes[exprId];
         if (n.Kind == AstKind.ExprUnary && n.C == 0 && (TokKind)n.A == TokKind.KwRef) n = ast.Nodes[n.B];
         if (!isMut && n.Kind == AstKind.ExprMember && (n.B == bctx.IdValue || n.B == bctx.IdError) &&
-            IsPlaceExpression(n.A, in ast, in fctx, in types))
+            !(TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDecl, out _, memberHintNameId: n.B, isMethodCallHint: false) && staticDecl >= 0))
         {
             int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             TypeInfo wrapper = types.Items[wrapperType];
             if (IsPayloadMember(in wrapper, n.B, in bctx))
             {
-                int basePl = LowerPlace(n.A, false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                int basePl = LowerPlaceOrTemp(n.A, wrapperType, false, false, n.TokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 MirPlace bp = mir.Places[basePl];
                 var projs = new Vec<MirProj>(bp.ProjCount);
                 for (int i = 0; i < bp.ProjCount; i++) projs.Push(mir.Projs[bp.ProjStart + i]);
@@ -18265,7 +18266,6 @@ public static class FuncLowerer
             TypeInfo lti = types.Items[lhsT];
             if (lti.Kind == TypeKinds.Vec)
             {
-                if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                 int vPl = LowerPlace(n.B, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (mir.Places[vPl].ProjCount > 0) ReportIfSourceValuePlace(vPl, tokIdx, in fctx, in ta, in mir, ref diags);
                 vPl = ReserveReceiverPlace(vPl, lhsT, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
@@ -18376,7 +18376,6 @@ public static class FuncLowerer
                 }
                 if (chosenFId >= 0)
                 {
-                    if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                     FuncDecl chosenFd = ast.Funcs[chosenFId];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(chosenFd, lhsT, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut;
@@ -18532,7 +18531,6 @@ public static class FuncLowerer
                 }
                 if (idxSet >= 0)
                 {
-                    if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(idxNode.A, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                     FuncDecl setFd = ast.Funcs[idxSet];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(setFd, collT, in ast, in types, bctx.IdDispose);
                     bool setMut = recvMode == PassMode.ThisMut;

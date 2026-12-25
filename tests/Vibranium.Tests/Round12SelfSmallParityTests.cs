@@ -13,8 +13,8 @@ using Xunit;
 namespace Vibranium.Tests;
 
 // Small differences between vib-self and Stage-0: cut C18 inside more expression forms, writes to a captured
-// primary-constructor parameter from a field initializer, IsEmpty on a borrowed Option wrapper, and a reference
-// to a Core wrapper's payload.
+// primary-constructor parameter from a field initializer, writes through a captured parameter from a method,
+// IsEmpty on a borrowed Option wrapper, a reference to a Core wrapper's payload, and the `class?` constraint.
 public sealed class Round12SelfSmallParityTests
 {
     private const string At = "/*at*/";
@@ -109,6 +109,23 @@ public sealed class Round12SelfSmallParityTests
     public Task AFieldInitializerWritesItsOwnStorage(string source, string expected) =>
         Round12RuleWitness.AcceptAsync(source, expected);
 
+    // Changing a captured parameter's contents is not reassigning it: the method's receiver decides.
+    [Theory]
+    [InlineData("var h = new Holder([1]);\nh.Add(2);\nWriteLine(h.Count());\nsealed class Holder(Vec<int> items)\n{\n    [Mut] public void Add(int x) { items += x; }\n    public int Count() => items.Count;\n}\n", "2\n")]
+    [InlineData("var h = new Holder(new Tally(0));\nh.Add(2);\nh.Add(3);\nWriteLine(h.Total());\nsealed class Holder(Tally tally)\n{\n    [Mut] public void Add(int x) { tally += x; }\n    public int Total() => tally.Sum;\n}\npublic struct Tally(int s) { public int Sum = s; public void operator +=(int x) { Sum += x; } }\n", "5\n")]
+    [InlineData("var h = new Holder(new Acc());\nh.Add(4);\nWriteLine(h.Total());\nsealed class Holder(Acc acc)\n{\n    [Mut] public void Add(long x) { acc += x; }\n    public long Total() => acc.Sum;\n}\nsealed class Acc { public long Sum; [Mut] public void operator +=(long v) { Sum += v; } }\n", "4\n")]
+    [InlineData("var h = new Holder(new Grid(1));\nh.Set(6);\nWriteLine(h.Get());\nsealed class Holder(Grid g)\n{\n    [Mut] public void Set(int v) { g[0] = v; }\n    public int Get() => g[0];\n}\npublic struct Grid(int a) { public int A = a; public int this[int i] { readonly get => A + i; [Mut] set { A = value; } } }\n", "6\n")]
+    public Task AMutMethodWritesThroughACapturedParameter(string source, string expected) =>
+        Round12RuleWitness.AcceptAsync(source, expected);
+
+    [Theory]
+    [InlineData("var h = new Holder([1]);\nh.Add(2);\nsealed class Holder(Vec<int> items) { public void Add(int x) { items += x; } }\n")]
+    [InlineData("var h = new Holder(new Tally(0));\nh.Add(2);\nsealed class Holder(Tally tally) { public void Add(int x) { tally += x; } }\npublic struct Tally(int s) { public int Sum = s; public void operator +=(int x) { Sum += x; } }\n")]
+    [InlineData("var h = new Holder(new Acc());\nh.Add(4);\nsealed class Holder(Acc acc) { public void Add(long x) { acc += x; } }\nsealed class Acc { public long Sum; [Mut] public void operator +=(long v) { Sum += v; } }\n")]
+    [InlineData("var h = new Holder(new Grid(1));\nh.Set(6);\nsealed class Holder(Grid g) { public void Set(int v) { g[0] = v; } }\npublic struct Grid(int a) { public int A = a; public int this[int i] { readonly get => A + i; [Mut] set { A = value; } } }\n")]
+    public Task AnUnmarkedMethodCannotWriteThroughACapturedParameter(string source) =>
+        Round12RuleWitness.RejectAsync(source, "VIB004", exact: true);
+
     [Theory]
     [InlineData("Option<int> o = Some(1);\nvar r = o.AsRef();\nWriteLine(r/*at*/.IsEmpty);\n")]
     [InlineData("Option<int> o = Some(1);\nif (o.AsRef()/*at*/.IsEmpty) WriteLine(0);\n")]
@@ -135,6 +152,10 @@ public sealed class Round12SelfSmallParityTests
     [InlineData("var h = new H();\nref readonly int r = ref h.W.Value;\nWriteLine(r);\nsealed class H { public Some<int> W = Some(4); }\n", "4\n")]
     [InlineData("var s = Some(new P(7));\nref readonly P r = ref s.Value;\nWriteLine(r.X);\npublic readonly struct P(int x) { public readonly int X = x; }\n", "7\n")]
     [InlineData("var s = Some(new Box(3));\nref readonly Box b = ref s.Value;\nWriteLine(b.V);\nsealed class Box(int v) { public int V = v; }\n", "3\n")]
+    [InlineData("var s = Some(5);\nref readonly int r = ref G(in s).Value;\nWriteLine(r);\nstatic ref readonly Some<int> G(in Some<int> w) => ref w;\n", "5\n")]
+    [InlineData("var h = new H();\nref readonly int r = ref h.GetW().Value;\nWriteLine(r);\nWriteLine(h.Read());\nsealed class H\n{\n    private Some<int> _w = Some(4);\n    public ref readonly Some<int> W => ref _w;\n    public ref readonly Some<int> GetW() => ref _w;\n    public int Read() { ref readonly int x = ref W.Value; return x; }\n}\n", "4\n4\n")]
+    [InlineData("Option<Some<int>> o = Some(Some(3));\nref readonly int r = ref o.UnwrapMut().Value;\nWriteLine(r);\n", "3\n")]
+    [InlineData("var s = Some(6);\nWriteLine(Get(in s));\nstatic ref readonly T Get<T>(in Some<T> w) => ref w.Value;\n", "6\n")]
     public async Task AReferenceToAWrapperPayloadReadsTheWrapper(string source, string expected)
     {
         var (stage0, analyzer, self, _, _, _) = await CheckAsync(At + source);
@@ -175,10 +196,23 @@ public sealed class Round12SelfSmallParityTests
         }
     }
 
-    // Controls: the reference borrows the wrapper, and a mutable or temporary source is still refused.
-    [Fact]
-    public Task AWrapperBorrowedThroughItsPayloadCannotBeOverwritten() => Round12RuleWitness.RejectAsync(
-        "var s = Some(5);\nref readonly int r = ref s.Value;\ns = Some(6);\nWriteLine(r);\n", "VIB003", exact: true);
+    // Controls: the reference borrows the whole wrapper, however it was reached, and it cannot outlive the
+    // wrapper's owner. A mutable or temporary source is still refused.
+    [Theory]
+    [InlineData("VIB003", "var s = Some(5);\nref readonly int r = ref s.Value;\ns = Some(6);\nWriteLine(r);\n")]
+    [InlineData("VIB003", "var s = Some(new Box(3));\nref readonly Box b = ref s.Value;\nEat(s);\nWriteLine(b.V);\nstatic void Eat(Some<Box> w) { }\nsealed class Box(int v) { public int V = v; }\n")]
+    [InlineData("VIB003", "var s = Some(5);\nref readonly int r = ref s.Value;\nSet(ref s);\nWriteLine(r);\nstatic void Set(ref Some<int> w) => w = Some(6);\n")]
+    [InlineData("VIB003", "var s = Some(5);\nref readonly int r = ref s.Value;\nInit(out s);\nWriteLine(r);\nstatic void Init(out Some<int> w) => w = Some(6);\n")]
+    [InlineData("VIB003", "var h = new H();\nref readonly int r = ref h.W.Value;\nh.W = Some(9);\nWriteLine(r);\nsealed class H { public Some<int> W = Some(1); }\n")]
+    [InlineData("VIB003", "Vec<Some<int>> v = [Some(1)];\nref readonly int r = ref v[0].Value;\nv.Push(Some(2));\nWriteLine(r);\n")]
+    [InlineData("VIB003", "var s = Some(1);\nref Some<int> rs = ref s;\nref readonly int r = ref rs.Value;\nrs = Some(2);\nWriteLine(r);\n")]
+    [InlineData("VIB003", "Option<Some<Box>> o = Some(Some(new Box(1)));\nif (o is Some<Some<Box>>(var sb))\n{\n    ref readonly Box b = ref sb.Value;\n    o = None;\n    WriteLine(b.V);\n}\nsealed class Box(int v) { public int V = v; }\n")]
+    [InlineData("VIB003", "var s = Some(5);\nref readonly int r = ref G(in s).Value;\ns = Some(6);\nWriteLine(r);\nstatic ref readonly Some<int> G(in Some<int> w) => ref w;\n")]
+    [InlineData("VIB003", "Option<Some<int>> o = Some(Some(3));\nref readonly int r = ref o.UnwrapMut().Value;\no = None;\nWriteLine(r);\n")]
+    [InlineData("VIB007", "var h = new H();\nWriteLine(F(h));\nstatic ref readonly int F(H h) => ref h.W.Value;\nsealed class H { public Some<int> W = Some(1); }\n")]
+    [InlineData("VIB007", "ref readonly int r = ref F().W.Value;\nWriteLine(r);\nstatic H F() => new H();\nsealed class H { public Some<int> W = Some(1); }\n")]
+    public Task APayloadReferenceKeepsItsWrapperBorrowed(string id, string source) =>
+        Round12RuleWitness.RejectAsync(source, id, exact: true);
 
     [Theory]
     [InlineData("ref readonly int r = ref F().Value;\nWriteLine(r);\nstatic Some<int> F() => Some(1);\n")]
@@ -202,6 +236,16 @@ public sealed class Round12SelfSmallParityTests
         {
             Directory.Delete(temp, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("var b = Id(new Box());\nWriteLine(b.V);\nstatic T Id<T>(T x) where T : /*at*/class? => x;\nsealed class Box { public int V = 1; }\n", "VIB008", "Nullable constraint 'class?' is banned in Vibranium; use 'class'.")]
+    [InlineData("WriteLine(new Cell<Box>().A);\nsealed class Box { public int V = 1; }\nsealed class Cell<T> where T : /*at*/class? { public int A = 1; }\n", "VIB008", "Nullable constraint 'class?' is banned in Vibranium; use 'class'.")]
+    [InlineData("WriteLine(Id(5));\nstatic T Id<T>(T x) where T : /*at*/notnull => x;\n", "VIB000", "Interface and base-class type constraints are banned in Vibranium.")]
+    public async Task ARejectedConstraintIsReportedOnce(string marked, string id, string message)
+    {
+        var (_, _, self, _, line, column) = await CheckAsync(marked);
+        AssertSelfLine(self, line, column, id, message);
     }
 
     private static void AssertSelfLine((int Exit, string Out, string Err) self, int line, int column, string id, string message)
