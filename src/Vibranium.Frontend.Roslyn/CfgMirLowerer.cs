@@ -1438,14 +1438,17 @@ internal sealed partial class CfgMirLowerer(
         return false;
     }
 
-    private bool IsObviouslySharedReceiver(IOperation op)
+    // `holdsObject`: the walk came from a field of this class instance, so the `readonly` of the field that refers to
+    // the object does not reach the object's fields.
+    private bool IsObviouslySharedReceiver(IOperation op, bool holdsObject = false)
     {
         op = UnwrapImplicitIdentityConversion(op);
         return op switch
         {
             IParameterReferenceOperation pr => pr.Parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter,
             ILocalReferenceOperation lr => lr.Local.RefKind == RefKind.RefReadOnly,
-            IFieldReferenceOperation fr => fr.Field.IsReadOnly || (fr.Instance is not null && IsObviouslySharedReceiver(fr.Instance)),
+            IFieldReferenceOperation fr => (fr.Field.IsReadOnly && !holdsObject) ||
+                (fr.Instance is not null && IsObviouslySharedReceiver(fr.Instance, fr.Instance.Type?.TypeKind == TypeKind.Class)),
             // a [Mut] member and a constructor own their receiver exclusively
             IInstanceReferenceOperation ir => ir.Type?.TypeKind == TypeKind.Class &&
                 _thisLocalId is int self && _locals[self].PassKind == MirPassKind.ImplicitThisShared,

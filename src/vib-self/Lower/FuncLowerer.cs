@@ -9068,9 +9068,10 @@ public static class FuncLowerer
         int instFieldIdx = (foundVar < 0 && foundVar != -2 && !isConstVar && fctx.OwnerTypeId >= 0)
             ? FindBareFieldIndex(fctx.OwnerTypeId, n.A, in types)
             : -1;
-        if (foundVar >= 0 || foundVar == -2 || isConstVar || instFieldIdx >= 0)
+        // A name with type arguments is never a local, parameter or field.
+        if (n.C == 0 && (foundVar >= 0 || foundVar == -2 || isConstVar || instFieldIdx >= 0))
         {
-            if (n.C != 0 || memberHintNameId < 0) return false;
+            if (memberHintNameId < 0) return false;
             int shadowVarTid;
             if (isConstVar || foundVar == -2)
             {
@@ -18402,7 +18403,8 @@ public static class FuncLowerer
     {
         AstNode n = ast.Nodes[exprId];
         if (n.Kind == AstKind.ExprDiscard) return true;
-        if (n.Kind != AstKind.ExprIdent || !Bytes.Eq(names.Text(n.A), "_"u8)) return false;
+        // `(_)` is not a discard in C#: it names a value called `_` (CS0103 when there is none).
+        if (n.Kind != AstKind.ExprIdent || !Bytes.Eq(names.Text(n.A), "_"u8) || ast.Parenthesized.Contains(exprId)) return false;
         int local = fctx.FindVar(n.A, out bool isConst, out _, out _);
         return local == -1 && !isConst && !SourceLexicalScopeChecker.HasField(n.A, fctx.EnclosingOwnerDeclId, in ast);
     }

@@ -180,6 +180,22 @@ public sealed class Round12SelfCtorScopeConditionTests
             public class C(int n) { public int N => n; }
             static class D { public const int K = J + 1; public const int J = 1; }
             """, "VIB000", new[] { ConstantCondition }];
+        yield return ["primary-constructor-does-not-own-a-nested-type", """
+            WriteLine(0);
+            if (/*at*/C.D.K == 2) { }
+            public class C(int n) { public int N => n; public static class D { public const int K = J + 1; public const int J = 1; } }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["primary-constructor-does-not-own-a-nested-enum", """
+            WriteLine(0);
+            if (/*at*/C.E.B == C.E.A) { }
+            public class C(int n) { public int N => n; public enum E { A = 1, B = A + 1 } }
+            """, "VIB000", new[] { ConstantCondition }];
+        yield return ["a-local-named-like-a-generic-type-does-not-hide-it", """
+            int G = 1;
+            WriteLine(G);
+            if (/*at*/G<int>.V == 7) { }
+            public static class G<T> { public const int V = 7; }
+            """, "VIB000", new[] { ConstantCondition }];
     }
 
     [Theory]
