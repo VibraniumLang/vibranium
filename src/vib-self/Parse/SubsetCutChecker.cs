@@ -557,6 +557,7 @@ public static class SubsetCutChecker
         if (node.Kind == AstKind.ExprDefault)
         {
             if (node.A < 0) return true;
+            if (NamesTypeParameter(node.A, in ast, in ta, in context)) return false;
             TokKind primitive = PrimitiveType(node.A, in ast, in names);
             if (primitive != TokKind.Eof) return primitive != TokKind.KwVoid;
             int declaration = FindType(node.A, in ast, in names);
@@ -571,6 +572,7 @@ public static class SubsetCutChecker
         }
         if (node.Kind == AstKind.ExprCast)
         {
+            if (NamesTypeParameter(node.A, in ast, in ta, in context)) return false;
             TokKind primitive = PrimitiveType(node.A, in ast, in names);
             if (primitive == TokKind.KwObject)
                 return ast.Nodes[node.B].Kind == AstKind.ExprNull;
@@ -1067,10 +1069,102 @@ public static class SubsetCutChecker
                     return FindType(entry.TargetNode, in ast, in names);
             }
         }
+        int visible = node.Kind == AstKind.ExprIdent ? FindVisibleType(node.A, node.TokIdx, in ast, in ta, in names, in context) :
+            (node.Kind == AstKind.ExprMember ? FindQualifiedType(in node, in ast, in ta, in names, in context) : -1);
+        if (visible >= 0) return visible;
         int name = node.Kind == AstKind.ExprIdent ? node.A : (node.Kind == AstKind.ExprMember ? node.B : -1);
         for (int t = 0; t < ast.Types.Count; t++)
             if (ast.Types[t].NameId == name) return t;
         return -1;
+    }
+
+    // The type a simple name means at `token`: a nested type of an enclosing type, then from the
+    // inner namespace out a type of that namespace or of one it imports, or -1.
+    private static int FindVisibleType(int name, int token, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context)
+    {
+        int owner = OwnerAt(token, in ast, in ta, in context);
+        int current = owner >= 0 ? ast.Types[owner].NsId : -1;
+        for (; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
+            if (ast.NestedTypes.Get(AstArena.NestedTypeKey(owner, name)) is Some<int> nested) return nested.Value;
+        int source = ta.Tokens[token].SourceId;
+        int step = 0;
+        while (DeclBinder.TryStepEnclosingNamespace(current, ref step, in ast, in names, out int level))
+        {
+            if (ast.TopTypes.Get(AstArena.NestedTypeKey(level, name)) is Some<int> declared) return declared.Value;
+            for (int u = 0; u < ast.Usings.Count; u++)
+            {
+                UsingEntry entry = ast.Usings[u];
+                if (entry.Kind == UsingKinds.Namespace && entry.EnclosingNsId == level && (entry.ScopeLevel == 0 || entry.SourceId == source) &&
+                    ast.TopTypes.Get(AstArena.NestedTypeKey(entry.AliasOrNsId, name)) is Some<int> imported) return imported.Value;
+            }
+        }
+        return -1;
+    }
+
+    // `Namespace.Type`, the namespace found from the inner one out, or `Outer.Type`; -1 when neither.
+    private static int FindQualifiedType(in AstNode node, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context)
+    {
+        var path = new StringBuf(32);
+        if (AppendDottedName(node.A, in ast, in names, ref path))
+        {
+            ReadOnlySpan<byte> wanted = path.AsUtf8();
+            int owner = OwnerAt(node.TokIdx, in ast, in ta, in context);
+            int current = owner >= 0 ? ast.Types[owner].NsId : -1;
+            int step = 0;
+            while (DeclBinder.TryStepEnclosingNamespace(current, ref step, in ast, in names, out int level))
+            {
+                ReadOnlySpan<byte> prefix = level >= 0 ? names.Text(level) : ""u8;
+                int skip = level >= 0 ? prefix.Length + 1 : 0;
+                for (int d = 0; d < ast.DeclaredNamespaces.Count; d++)
+                {
+                    int candidate = ast.DeclaredNamespaces[d];
+                    ReadOnlySpan<byte> full = names.Text(candidate);
+                    if (full.Length != skip + wanted.Length || !full.Slice(skip).StartsWith(wanted) ||
+                        (level >= 0 && (!full.StartsWith(prefix) || full[prefix.Length] != (byte)'.'))) continue;
+                    return ast.TopTypes.Get(AstArena.NestedTypeKey(candidate, node.B)) is Some<int> declared ? declared.Value : -1;
+                }
+            }
+        }
+        int outer = FindExpressionType(node.A, in ast, in ta, in names, in context);
+        if (outer >= 0 && ast.NestedTypes.Get(AstArena.NestedTypeKey(outer, node.B)) is Some<int> nested) return nested.Value;
+        return -1;
+    }
+
+    private static bool AppendDottedName(int expression, in AstArena ast, in Interner names, ref StringBuf path)
+    {
+        AstNode node = ast.Nodes[expression];
+        if (node.Kind == AstKind.ExprMember)
+        {
+            if (!AppendDottedName(node.A, in ast, in names, ref path)) return false;
+            path.AppendAscii((byte)'.');
+            path.Append(names.Text(node.B));
+            return true;
+        }
+        if (node.Kind != AstKind.ExprIdent) return false;
+        path.Append(names.Text(node.A));
+        return true;
+    }
+
+    // Whether a type name is a type parameter of its method or of an enclosing type, which hides
+    // any alias of the name.
+    private static bool NamesTypeParameter(int typeNode, in AstArena ast, in TokenArena ta, in SubsetCutContext context)
+    {
+        AstNode node = ast.Nodes[typeNode];
+        if (node.Kind != AstKind.TypeNamed || node.C != 0 || ast.TypeRefs[node.D].PrefixNsId >= 0) return false;
+        int function = context.Function[node.TokIdx];
+        if (function >= 0)
+        {
+            FuncDecl declaration = ast.Funcs[function];
+            for (int p = 0; p < declaration.TypeParamCount; p++)
+                if (ast.Extra[declaration.TypeParamStart + p] == node.A) return true;
+        }
+        for (int owner = OwnerAt(node.TokIdx, in ast, in ta, in context); owner >= 0; owner = ast.Types[owner].OwnerDeclId)
+        {
+            TypeDecl type = ast.Types[owner];
+            for (int p = 0; p < type.TypeParamCount; p++)
+                if (ast.Extra[type.TypeParamStart + p] == node.A) return true;
+        }
+        return false;
     }
 
     private static void CheckNamedArguments(int callId, in AstArena ast, in TokenArena ta, in Interner names, in SubsetCutContext context, ref DiagnosticBag diags)
