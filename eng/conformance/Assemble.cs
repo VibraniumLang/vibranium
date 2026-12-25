@@ -5,7 +5,11 @@ using System.Linq;
 namespace Vibranium.Conformance;
 
 /// <summary>A generated program plus its provenance.</summary>
-internal sealed record GenProgram(ProgramNode Ast, string Plan, string[] Mutations);
+internal sealed record GenProgram(ProgramNode Ast, string Plan, string[] Mutations)
+{
+    /// <summary>The program holds a shape whose failure is silent without AddressSanitizer.</summary>
+    public bool WantsAsan { get; init; }
+}
 
 internal sealed partial class Gen
 {
@@ -99,7 +103,7 @@ internal sealed partial class Gen
                 muts.Add(m);
             }
         }
-        return new GenProgram(prog, $"{outer}>{inner}" + (third is null ? "" : ">" + third), [.. muts]);
+        return new GenProgram(prog, $"{outer}>{inner}" + (third is null ? "" : ">" + third), [.. muts]) { WantsAsan = _wantsAsan };
     }
 
     public double MutationRate { get; init; } = 0.3;

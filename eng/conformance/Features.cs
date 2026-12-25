@@ -19,6 +19,8 @@ internal sealed record Feature(string Tag, string Kind, string Area, string Desc
 internal static class Features
 {
     private static Feature S(string tag, string area, string desc, string spec, string anchor) => new(tag, "supported", area, desc, spec, [], anchor);
+    /// <summary>A default-profile shape that SPEC rejects with a known ID.</summary>
+    private static Feature D(string tag, string area, string desc, string spec, string expect, string anchor) => new(tag, "vib-reject", area, desc, spec, [expect], anchor);
     private static Feature N(string tag, string area, string desc, string spec, string anchor) => new(tag, "near-miss", area, desc, spec, [], anchor);
     private static Feature B(string tag, string area, string desc, string spec, params string[] expected) => new(tag, "banned", area, desc, spec, expected, "Banned");
     private static Feature C(string tag, string area, string desc, string anchor) => new(tag, "cut", area, desc, "§1 closed subset", ["VIB000"], anchor);
@@ -411,6 +413,31 @@ internal static class Features
         S("uswitch.nonunion-label", "union-switch", "at least one label is not a union case (`Some/None/Ok/Err(..)`), a discard or a designation-free `var`/type pattern", "§3.4", "UnionSwitch"),
         S("uswitch.stmt-nonunion-label", "union-switch", "a switch statement with such a label (root N19: self dropped these labels)", "§3.4", "UnionSwitch"),
         S("uswitch.expr-whole-union-arm", "union-switch", "a switch expression with such an arm", "§3.4", "UnionSwitch"),
+        // family anchors: growth, bounds, argument overlap, shared-place writes, linear exit paths
+        S("fam.growth.empty", "growth", "`Add`/`Push`/`+=`/`Resize`/`Extend`/`Reserve` onto an empty Vec that never allocated (`[]`, `new Vec<T>()`, `new Vec<T>(0)`), for int, long, byte and 32-byte struct elements in a local, field, `ref` parameter, `[Mut]` method, loop or `UnwrapMut` place", "§3.6, §5.4", "Growth"),
+        S("fam.growth.full", "growth", "the same from a Vec at capacity (`new Vec<T>(cap)` filled, or a collection expression)", "§3.6, §5.4", "Growth"),
+        S("fam.growth.cleared", "growth", "the same after `Clear()` or `Truncate(0)`", "§3.6, §5.4", "Growth"),
+        S("fam.growth.struct", "growth", "32-byte unmanaged struct elements", "§2", "Growth"),
+        S("fam.growth.owner", "growth", "the Vec is a class field, also grown by a `[Mut]` method", "§3.1", "Growth"),
+        S("fam.bounds.in-range", "bounds", "reads and writes at `0`, `Length - 1`, `^1`, `^Length` and slices up to the length, on Vec, Vec field, `in Vec`, Span, ReadOnlySpan, `u8` literal, slices, struct element projections and a shrunk or reserved Vec", "§3.2, §3.6", "Bounds"),
+        S("fam.bounds.index-oob", "bounds", "index at the length, one above, `-1`, `^0` or `^(Length + 1)`, read or written: panic `index out of bounds`", "§5.4", "Bounds"),
+        S("fam.bounds.slice-oob", "bounds", "slice or range one past the end or of negative length: panic `slice out of bounds`", "§5.4", "Bounds"),
+        S("fam.bounds.len-oob", "bounds", "`Truncate` past the length, or a negative `Truncate`, `Resize` or capacity: panic", "§5.4", "Bounds"),
+        D("fam.overlap.excl-excl", "overlap", "two exclusive borrows of one root in one call or construction", "§3.3", "VIB002", "Overlap"),
+        D("fam.overlap.excl-shared", "overlap", "an exclusive and a shared borrow of one root, in either order", "§3.3", "VIB002", "Overlap"),
+        S("fam.overlap.shared", "overlap", "two shared borrows of one root", "§3.3", "Overlap"),
+        S("fam.overlap.disjoint", "overlap", "an exclusive borrow next to a borrow of another variable", "§3.3", "Overlap"),
+        S("fam.overlap.type", "overlap", "the helper types of the overlap scenarios", "§3.3", "Overlap"),
+        D("fam.shared.in", "shared-place", "a write through an `in` parameter (class, holder, struct or Vec): `[Mut]` call, field write, `+=`, `++`, element write, `ref`/`out`, `foreach (ref ..)`, `Clear`, `AsSpan`, `Resize`", "§3.1, §3.2", "VIB004", "SharedWrite"),
+        D("fam.shared.readonly-field", "shared-place", "a Vec write through a `readonly` field", "§3.1", "VIB004", "SharedWrite"),
+        D("fam.shared.this", "shared-place", "a write through `this` in an unmarked class method, also through a nested class field", "§3.1", "VIB004", "SharedWrite"),
+        D("fam.shared.pattern", "shared-place", "a write through, or a reassignment of, a shared pattern binding of a class or Vec payload", "§3.4", "VIB004", "SharedWrite"),
+        D("fam.shared.cursor", "shared-place", "an `AsMut()` pattern binding reassigned or passed by `ref`/`out`", "§3.4", "VIB004", "SharedWrite"),
+        S("fam.shared.writable", "shared-place", "the same writes through `ref` parameters, `[Mut]` methods and `AsMut()` bindings", "§3.1, §3.4", "SharedWrite"),
+        S("fam.shared.type", "shared-place", "the helper types of the shared-place scenarios", "§3.1", "SharedWrite"),
+        D("fam.linear.unconsumed", "linear-exit", "a linear local, by-value parameter or unwrapped payload (`Res`, `Option<Res>`, `Result<Res, int>`) not consumed on one path: scope end, one branch, early `return`, `break`, `continue`, loop body, nested block, switch section, overwrite", "§2 linear policy", "VIB006", "LinearExit"),
+        S("fam.linear.consumed", "linear-exit", "the same shapes with the value consumed on every path", "§2 linear policy", "LinearExit"),
+        S("fam.linear.using-exit", "linear-exit", "`using var` disposal order when `break`, `continue`, `return` or a switch leaves its scope", "§2 exact-once disposal", "LinearExit"),
         // activation profile: conditional temporaries
         A("cond.temp-arm-arg", "temporaries", "a temporary `Vec` viewed in one arm of a conditional passed as an argument", "§3.3 temporaries", "CondTemp"),
         A("cond.temp-both-arms", "temporaries", "temporaries viewed in both arms of a conditional argument", "§3.3 temporaries", "CondTemp"),

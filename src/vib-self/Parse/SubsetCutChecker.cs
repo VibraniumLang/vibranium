@@ -471,8 +471,7 @@ public static class SubsetCutChecker
             Token token = ta.Tokens[i];
             TokKind previous = i > 0 ? ta.Tokens[i - 1].Kind : TokKind.Eof;
             TokKind next = i + 1 < ta.Tokens.Count ? ta.Tokens[i + 1].Kind : TokKind.Eof;
-            if (token.Kind == TokKind.KwThis && (previous == TokKind.KwOut ||
-                (previous == TokKind.KwRef && !IsReadOnlyReference(i, in ast, in ta, in context))))
+            if (token.Kind == TokKind.KwThis && IsWritableThisReference(i, in ast, in ta, in context))
                 SubsetCuts.Report(14, token, ref diags);
             if (token.Kind == TokKind.KwThis && (next == TokKind.Comma || next == TokKind.RParen))
             {
@@ -532,6 +531,20 @@ public static class SubsetCutChecker
                  Bytes.Eq(names.Text(ta.Tokens[i - 1].AuxId), "into"u8))))
                 SubsetCuts.Report(11, token, ref diags);
         }
+    }
+
+    // `ref this` and `out this` hand out the receiver itself; `ref this.X` and `ref this[i]` reach a member of it.
+    private static bool IsWritableThisReference(int token, in AstArena ast, in TokenArena ta, in SubsetCutContext context)
+    {
+        int before = token - 1;
+        while (before >= 0 && ta.Tokens[before].Kind == TokKind.LParen) before--;
+        if (before < 0) return false;
+        TokKind keyword = ta.Tokens[before].Kind;
+        if (keyword != TokKind.KwRef && keyword != TokKind.KwOut) return false;
+        int after = token + 1;
+        for (int open = token - 1 - before; open > 0 && after < ta.Tokens.Count && ta.Tokens[after].Kind == TokKind.RParen; open--) after++;
+        if (after < ta.Tokens.Count && (ta.Tokens[after].Kind == TokKind.Dot || ta.Tokens[after].Kind == TokKind.LBracket)) return false;
+        return keyword == TokKind.KwOut || !IsReadOnlyReference(before + 1, in ast, in ta, in context);
     }
 
     private static bool IsReadOnlyReference(int token, in AstArena ast, in TokenArena ta, in SubsetCutContext context)

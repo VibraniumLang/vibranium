@@ -14,7 +14,8 @@ namespace Vibranium.Tests;
 
 // Small differences between vib-self and Stage-0: cut C18 inside more expression forms, writes to a captured
 // primary-constructor parameter from a field initializer, writes through a captured parameter from a method,
-// IsEmpty on a borrowed Option wrapper, a reference to a Core wrapper's payload, and the `class?` constraint.
+// IsEmpty on a borrowed Option wrapper, a reference to a Core wrapper's payload, the `class?` constraint,
+// `foreach (ref ..)` over a member of a class receiver, and references to members of `this`.
 public sealed class Round12SelfSmallParityTests
 {
     private const string At = "/*at*/";
@@ -307,4 +308,73 @@ public sealed class Round12SelfSmallParityTests
             Directory.Delete(temp, recursive: true);
         }
     }
+
+    private static string Items(string body) =>
+        "var p = new P();\np.Go();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\n" +
+        "sealed class P\n{\n    public Vec<int> Items = [1, 2];\n    [Mut] public void Go() { " + body + " }\n}\n";
+
+    // A [Mut] member owns its receiver exclusively, with or without `this.`.
+    [Theory]
+    [InlineData("foreach (ref var e in this.Items) e += 1;", "203\n")]
+    [InlineData("foreach (ref var e in Items) e += 1;", "203\n")]
+    [InlineData("foreach (ref var e in Items.AsSpan()) e += 1;", "203\n")]
+    [InlineData("ref var r = ref this.Items[0]; r += 10;", "1102\n")]
+    [InlineData("Span<int> s = this.Items.AsSpan(); s[0] += 10;", "1102\n")]
+    public Task AMutMethodWritesItsOwnItems(string body, string expected) => Round12RuleWitness.AcceptAsync(Items(body), expected);
+
+    [Theory]
+    [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P\n{\n    public Q Held = new Q();\n    [Mut] public void Go() { foreach (ref var e in this.Held.Items) e += 1; }\n}\n")]
+    [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nstruct Q(Vec<int> items) { public Vec<int> Items = items; }\nsealed class P\n{\n    public Q Held = new Q([1, 2]);\n    [Mut] public void Go() { foreach (ref var e in Held.Items) e += 1; }\n}\n")]
+    [InlineData("var p = new P([1, 2]);\np.Go();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\nstruct P(Vec<int> items)\n{\n    public Vec<int> Items = items;\n    public void Go() { foreach (ref var e in this.Items) e += 1; }\n}\n")]
+    [InlineData("var p = new P();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\nsealed class P\n{\n    public Vec<int> Items = [1, 2];\n    public P() { foreach (ref var e in this.Items) e += 1; }\n}\n")]
+    public Task AnOwnedReceiverWritesNestedItems(string source) => Round12RuleWitness.AcceptAsync(source, "203\n");
+
+    [Theory]
+    [InlineData("public void Go() { foreach (ref var e in this.Items) e += 1; }", "p.Go();")]
+    [InlineData("public void Go() { foreach (ref var e in Items) e += 1; }", "p.Go();")]
+    [InlineData("public Q Held = new Q(); public void Go() { foreach (ref var e in this.Held.Items) e += 1; }", "p.Go();")]
+    [InlineData("public readonly Vec<int> Kept = [1]; [Mut] public void Go() { foreach (ref var e in this.Kept) e += 1; }", "p.Go();")]
+    [InlineData("[Mut] public void Go(in Q other) { foreach (ref var e in other.Items) e += 1; }", "p.Go(new Q());")]
+    public Task ASharedPathStillRefusesARefForeach(string members, string call) => Round12RuleWitness.RejectAsync(
+        "var p = new P();\n" + call + "\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P\n{\n    public Vec<int> Items = [1, 2];\n    " + members + "\n}\n",
+        "VIB004", exact: true);
+
+    [Fact]
+    public Task ARefForeachOverOwnItemsStillHoldsItsLoan() => Round12RuleWitness.RejectAsync(
+        "var p = new P();\np.Go();\nsealed class P\n{\n    public Vec<int> Items = [1, 2];\n    [Mut] public void Go() { foreach (ref var e in Items) Items.Add(1); }\n}\n",
+        "VIB003", exact: true);
+
+    private static string Member(string kind, string body) =>
+        "var p = new P();\np.Go();\nWriteLine(p.N);\n" +
+        kind + " P\n{\n    public int N;\n    " + body + "\n" +
+        "    static void Inc(ref int a) => a += 1;\n    static void Set(out int a) => a = 9;\n}\n";
+
+    // `ref this.N` and `out this.N` reach a member; only `ref this` and `out this` hand out the receiver.
+    [Theory]
+    [InlineData("ref var r = ref this.N; r = 3;", "3\n")]
+    [InlineData("ref var r = ref (this).N; r = 3;", "3\n")]
+    [InlineData("ref var r = ref this.N; r += 2; this.N += 2; this.N++;", "5\n")]
+    [InlineData("Inc(ref this.N);", "1\n")]
+    [InlineData("Set(out this.N);", "9\n")]
+    [InlineData("this.N = 4; ref readonly var r = ref this.N; WriteLine(r);", "4\n4\n")]
+    public async Task AReferenceToAMemberOfThisIsAccepted(string body, string expected)
+    {
+        await Round12RuleWitness.AcceptAsync(Member("sealed class", "[Mut] public void Go() { " + body + " }"), expected);
+        await Round12RuleWitness.AcceptAsync(Member("struct", "public void Go() { " + body + " }"), expected);
+    }
+
+    [Theory]
+    [InlineData("ref var r = ref this.N; r = 3;")]
+    [InlineData("Inc(ref this.N);")]
+    [InlineData("Set(out this.N);")]
+    public Task AnUnmarkedMethodCannotReferenceAMemberForWriting(string body) => Round12RuleWitness.RejectAsync(
+        Member("sealed class", "public void Go() { " + body + " }"), "VIB004", exact: true);
+
+    [Theory]
+    [InlineData("ref P r = ref this; r.N = 3;")]
+    [InlineData("ref P r = ref (this); r.N = 3;")]
+    [InlineData("Take(ref (this));")]
+    public Task HandingOutThisForWritingIsStillCut(string body) => Round12RuleWitness.RejectAsync(
+        "var p = new P();\np.Go();\nstruct P\n{\n    public int N;\n    public void Go() { " + body + " }\n    static void Take(ref P other) => other.N = 1;\n}\n",
+        "VIB000", "Assigning to this is not supported in Vibranium v0.2; assign the fields individually.", banned: true);
 }

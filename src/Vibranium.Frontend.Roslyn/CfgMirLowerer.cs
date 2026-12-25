@@ -1404,7 +1404,7 @@ internal sealed partial class CfgMirLowerer(
         return false;
     }
 
-    private static bool TryGetEnumerableElementType(
+    private bool TryGetEnumerableElementType(
         IInvocationOperation getEnumInv,
         out ITypeSymbol elementType,
         out bool sourceIsReadOnly)
@@ -1438,7 +1438,7 @@ internal sealed partial class CfgMirLowerer(
         return false;
     }
 
-    private static bool IsObviouslySharedReceiver(IOperation op)
+    private bool IsObviouslySharedReceiver(IOperation op)
     {
         op = UnwrapImplicitIdentityConversion(op);
         return op switch
@@ -1446,7 +1446,9 @@ internal sealed partial class CfgMirLowerer(
             IParameterReferenceOperation pr => pr.Parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter,
             ILocalReferenceOperation lr => lr.Local.RefKind == RefKind.RefReadOnly,
             IFieldReferenceOperation fr => fr.Field.IsReadOnly || (fr.Instance is not null && IsObviouslySharedReceiver(fr.Instance)),
-            IInstanceReferenceOperation ir => ir.Type?.TypeKind == TypeKind.Class,
+            // a [Mut] member and a constructor own their receiver exclusively
+            IInstanceReferenceOperation ir => ir.Type?.TypeKind == TypeKind.Class &&
+                _thisLocalId is int self && _locals[self].PassKind == MirPassKind.ImplicitThisShared,
             _ => false,
         };
     }

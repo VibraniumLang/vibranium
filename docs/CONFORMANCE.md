@@ -59,10 +59,18 @@ Every generated program goes through four oracles:
 ## 2. Generator
 
 * **Grammar/AST based.** Programs are typed ASTs (`Ast.cs`) printed deterministically (`Printer.cs`). Tags are computed from the AST structure, not from generator intent, so a minimized program carries exactly the features it still contains.
-* **Anchors.** There are 19 general productions (`SwitchStmt`, `SwitchExpr`, `OutArg`, `Underscore`, `Const`, `LocalFunc`, `StructInit`, `RefParams`, `Collection`, `CondArg`, `Loop`, `Using`, `OptionResult`, `Panic`, `Arith`, `PatternVar`, `ClassInstance`, `Banned`, and from release-7.1 `UnionSwitch`, described below). Each one randomizes its own shape: selector type, labels, guards, placement, container (top-level or class method), static local functions, helper methods and receivers.
-* **Pairwise or better interactions.** Program *i* uses ordered anchor pair *i* mod 361 from a seed-shuffled schedule of all 19×19 pairs, so every ordered pair is covered every 361 programs (324 pairs of 18 anchors before release-7.1). With probability 0.3 a third anchor is nested innermost.
+* **Anchors.** There are 24 general productions (`SwitchStmt`, `SwitchExpr`, `OutArg`, `Underscore`, `Const`, `LocalFunc`, `StructInit`, `RefParams`, `Collection`, `CondArg`, `Loop`, `Using`, `OptionResult`, `Panic`, `Arith`, `PatternVar`, `ClassInstance`, `Banned`, from release-7.1 `UnionSwitch`, described below, and the five family anchors `Growth`, `Bounds`, `Overlap`, `SharedWrite` and `LinearExit`). Each one randomizes its own shape: selector type, labels, guards, placement, container (top-level or class method), static local functions, helper methods and receivers.
+* **Pairwise or better interactions.** Program *i* uses ordered anchor pair *i* mod 576 from a seed-shuffled schedule of all 24×24 pairs, so every ordered pair is covered every 576 programs. With probability 0.3 a third anchor is nested innermost.
+* **Family anchors** (`ProductionsFamilies.cs`). Each covers a whole family of shapes in its own helper functions:
+  Vec growth from every start state (empty, at capacity, shrunk) by every growing call, element size and owner; indexes,
+  slices and lengths at and around the bound on Vec, Span, ReadOnlySpan, `u8` literals, slices and struct elements; pairs
+  of exclusive and shared argument borrows of one root, including receivers and constructors; writes of every kind
+  through every kind of shared place, with the same writes through writable places; and `Res`, `Option<Res>` and
+  `Result<Res, int>` on every exit path. A program holds at most one SPEC-invalid family scenario, so that one missed
+  diagnostic is not hidden by a second of the same ID. A program with a `Growth` anchor also runs its `-O0` legs under
+  ASan/LSan (unless `--exec-rate` is 0), because a short allocation is otherwise silent.
 * **Near-miss mutations** (rate 0.3, `Mutator.cs`): duplicate name, declaration moved after use, initializer dropped, argument modifier changed, declaration embedded as an `if` body, switch terminator or default dropped, cases reversed, scope leak, `const` turned into `var`, `static` removed from a local function. Most mutants are C#-invalid on purpose, and every frontend must reject them.
-* **Bounded and reproducible.** Programs are at most 30 printed lines (the shortest of 12 draws if none fits). Each one is a pure function of `(seed, index)` (SplitMix64), and `replay --seed S --index I` regenerates it exactly with the same tool version. Re-draws for the size bound are derived from the same seed.
+* **Bounded and reproducible.** Programs are at most 30 printed lines, 45 with a family anchor (the shortest of 12 draws if none fits). Each one is a pure function of `(seed, index)` (SplitMix64), and `replay --seed S --index I` regenerates it exactly with the same tool version. Re-draws for the size bound are derived from the same seed.
 * **No hard-coded repros.** Known-root repros are not generator templates. Calibration measures whether the general productions rediscover them.
 * **Extended profile (opt-in, `--profile extended` or `CONF_PROFILE=extended`).** Five more anchors widen coverage:
   `SpanSlice` (spans from collections and `Vec`, `a..b`/`..^k` ranges, `^k` indexes, `Slice`, `foreach`/`ref`
@@ -76,8 +84,8 @@ Every generated program goes through four oracles:
   also carry one deliberate borrow-rule near-miss that is valid C# but invalid Vibranium (catalog kind
   `vib-invalid`, expected ID in the row): the frontends must then agree on the IDs, and `summary.json`/`report`
   count per tag how often every frontend accepted such a program, as a lead to vet by hand. The extended schedule is
-  the 215 ordered pairs of the 24 anchors that contain at least one new anchor (the 361 default pairs are not
-  repeated; 205 pairs of 23 anchors before release-7.1), the optional third anchor is drawn from all 24, and programs
+  the 265 ordered pairs of the 29 anchors that contain at least one new anchor (the 576 default pairs are not
+  repeated), the optional third anchor is drawn from all 29, and programs
   may have up to 45 lines. A (seed, index) pair is reproducible within its profile: pass the same `--profile` to
   `replay`.
 * **Activation profile (opt-in, `--profile activation` or `CONF_PROFILE=activation`).** Nine more anchors target the
@@ -117,8 +125,8 @@ Every generated program goes through four oracles:
   `// <auto-generated/>` and 8% carry the marker line `// vib-conformance: file-name Program.g.cs`, which makes the
   engine compile the program as `Program.g.cs` (text-based, so `run min.cs` keeps the file name); the Analyzer must
   still report in both. The SPEC-invalid scenarios carry `vib-reject` tags checked by the expectation oracle (§1).
-  The schedule is the 440 ordered pairs of the 27 anchors (the default anchors without `Banned`, `UnionSwitch`
-  included, plus the nine) that contain at least one activation anchor or `UnionSwitch` (336 pairs of 25 anchors in
+  The schedule is the 540 ordered pairs of the 32 anchors (the default anchors without `Banned`, `UnionSwitch`
+  included, plus the nine) that contain at least one activation anchor or `UnionSwitch` (416 pairs of 30 anchors in
   release-7); programs may have up to 60 lines.
 
 * **C10–C20 retargeting (release-6).** The cuts C10–C20 (§7.15) made many generated shapes invalid Vibranium. From
@@ -159,7 +167,7 @@ Every generated program goes through four oracles:
   placement (a loan on `h.K` is disjoint from `h.Items`; `before`, `reacquire`, `branch-disjoint`, `loop-reacquire`
   and `nested-use-first` keep no loan live across the invalidation). In addition every accepted program runs under ASan/LSan at `-O0` and `-O3` for both native compilers (100 % sanitizer
   rate) and must match the managed run: this is the soundness oracle of §1, which reports an accepted program that
-  dangles even when every frontend agrees. The schedule is the 336 ordered pairs of the 25 anchors (the default
+  dangles even when every frontend agrees. The schedule is the 416 ordered pairs of the 30 anchors (the default
   anchors without `Banned`, `UnionSwitch` included, plus the seven) that contain at least one soundness anchor or
   `UnionSwitch` (287 pairs of 24 anchors in release-7); programs may have up to 60 lines, and near-miss mutation is
   rarer (10 %), because mutants are mostly C#-invalid and never run. On seed 12 × 1,500, 1,158 of the 1,331 unmutated
@@ -548,6 +556,22 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `type.multi-ctor` | declarations | control for C9: two constructors without chaining | decided C9 scope | accept; managed = Stage-0 native = self native | DeclCuts (activation) |
 | `decl.ctor-static-call` | declarations | control for N15: a constructor assigns its fields and calls a static method with its parameter | §2 zero-safety | accept; managed = Stage-0 native = self native | DeclCuts (activation) |
 | `flow.unreachable-section` | flow | borrow/move checks follow Roslyn reachability: a `default:` section that Roslyn proves unreachable (earlier value cases cover the input, CS0162) is not flow-checked, code after `return` and code after an unconditional Panic (`when false` and `if (false)` are cut C19 since 2026-11-17); a use after move there is accepted, the same body in a reachable `default:` is VIB001 | §3.7(3) | accept; managed = Stage-0 native = self native | matrix probes only |
+| `fam.growth.empty` | growth | `Add`/`Push`/`+=`/`Resize`/`Extend`/`Reserve` onto an empty Vec that never allocated (`[]`, `new Vec<T>()`, `new Vec<T>(0)`), for int, long, byte and 32-byte struct elements in a local, field, `ref` parameter, `[Mut]` method, loop or `UnwrapMut` place | §3.6, §5.4 | accept; managed = Stage-0 native = self native | Growth |
+| `fam.growth.full` | growth | the same from a Vec at capacity (`new Vec<T>(cap)` filled, or a collection expression) | §3.6, §5.4 | accept; managed = Stage-0 native = self native | Growth |
+| `fam.growth.cleared` | growth | the same after `Clear()` or `Truncate(0)` | §3.6, §5.4 | accept; managed = Stage-0 native = self native | Growth |
+| `fam.growth.struct` | growth | 32-byte unmanaged struct elements | §2 | accept; managed = Stage-0 native = self native | Growth |
+| `fam.growth.owner` | growth | the Vec is a class field, also grown by a `[Mut]` method | §3.1 | accept; managed = Stage-0 native = self native | Growth |
+| `fam.bounds.in-range` | bounds | reads and writes at `0`, `Length - 1`, `^1`, `^Length` and slices up to the length, on Vec, Vec field, `in Vec`, Span, ReadOnlySpan, `u8` literal, slices, struct element projections and a shrunk or reserved Vec | §3.2, §3.6 | accept; managed = Stage-0 native = self native | Bounds |
+| `fam.bounds.index-oob` | bounds | index at the length, one above, `-1`, `^0` or `^(Length + 1)`, read or written: panic `index out of bounds` | §5.4 | accept; managed = Stage-0 native = self native | Bounds |
+| `fam.bounds.slice-oob` | bounds | slice or range one past the end or of negative length: panic `slice out of bounds` | §5.4 | accept; managed = Stage-0 native = self native | Bounds |
+| `fam.bounds.len-oob` | bounds | `Truncate` past the length, or a negative `Truncate`, `Resize` or capacity: panic | §5.4 | accept; managed = Stage-0 native = self native | Bounds |
+| `fam.overlap.shared` | overlap | two shared borrows of one root | §3.3 | accept; managed = Stage-0 native = self native | Overlap |
+| `fam.overlap.disjoint` | overlap | an exclusive borrow next to a borrow of another variable | §3.3 | accept; managed = Stage-0 native = self native | Overlap |
+| `fam.overlap.type` | overlap | the helper types of the overlap scenarios | §3.3 | accept; managed = Stage-0 native = self native | Overlap |
+| `fam.shared.writable` | shared-place | the same writes through `ref` parameters, `[Mut]` methods and `AsMut()` bindings | §3.1, §3.4 | accept; managed = Stage-0 native = self native | SharedWrite |
+| `fam.shared.type` | shared-place | the helper types of the shared-place scenarios | §3.1 | accept; managed = Stage-0 native = self native | SharedWrite |
+| `fam.linear.consumed` | linear-exit | the same shapes with the value consumed on every path | §2 linear policy | accept; managed = Stage-0 native = self native | LinearExit |
+| `fam.linear.using-exit` | linear-exit | `using var` disposal order when `break`, `continue`, `return` or a switch leaves its scope | §2 exact-once disposal | accept; managed = Stage-0 native = self native | LinearExit |
 
 #### retired
 
@@ -637,6 +661,14 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `snd.expect-conflict` | soundness | a later use keeps the loan live across a conflicting invalidation of its owner (placements after, branch, loop, switch, after-loop, nested-use-last, scope-exit) | §3.2 borrows | C#-valid, SPEC rejects with VIB003 | Snd* (soundness) |
 | `snd.expect-use-after-move` | soundness | the loan is re-acquired from an owner that an earlier statement moved (placements reacquire, loop-reacquire with a moving invalidator) | §4 VIB001 | C#-valid, SPEC rejects with VIB001 | Snd* (soundness) |
 | `snd.expect-field-move` | soundness | a `Vec` field is moved out of a class (`var it = h.Items;`), whatever the placement | §4 VIB005 | C#-valid, SPEC rejects with VIB005 | Snd* (soundness) |
+| `fam.overlap.excl-excl` | overlap | two exclusive borrows of one root in one call or construction | §3.3 | C#-valid, SPEC rejects with VIB002 | Overlap |
+| `fam.overlap.excl-shared` | overlap | an exclusive and a shared borrow of one root, in either order | §3.3 | C#-valid, SPEC rejects with VIB002 | Overlap |
+| `fam.shared.in` | shared-place | a write through an `in` parameter (class, holder, struct or Vec): `[Mut]` call, field write, `+=`, `++`, element write, `ref`/`out`, `foreach (ref ..)`, `Clear`, `AsSpan`, `Resize` | §3.1, §3.2 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
+| `fam.shared.readonly-field` | shared-place | a Vec write through a `readonly` field | §3.1 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
+| `fam.shared.this` | shared-place | a write through `this` in an unmarked class method, also through a nested class field | §3.1 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
+| `fam.shared.pattern` | shared-place | a write through, or a reassignment of, a shared pattern binding of a class or Vec payload | §3.4 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
+| `fam.shared.cursor` | shared-place | an `AsMut()` pattern binding reassigned or passed by `ref`/`out` | §3.4 | C#-valid, SPEC rejects with VIB004 | SharedWrite |
+| `fam.linear.unconsumed` | linear-exit | a linear local, by-value parameter or unwrapped payload (`Res`, `Option<Res>`, `Result<Res, int>`) not consumed on one path: scope end, one branch, early `return`, `break`, `continue`, loop body, nested block, switch section, overwrite | §2 linear policy | C#-valid, SPEC rejects with VIB006 | LinearExit |
 
 #### banned
 
@@ -737,8 +769,8 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 
 ### 5.1 Pairwise interactions
 
-Every ordered pair of the 19 generator anchors is scheduled once per 361 programs (18 anchors and 324 programs before
-release-7.1's `UnionSwitch`). The matrix shows, for the candidate 45-minute campaign (seed 4242, 18 anchors), `C#-valid programs / programs` per ordered pair (outer anchor in the
+Every ordered pair of the 24 generator anchors is scheduled once per 576 programs (the matrix below dates from 18
+anchors). The matrix shows, for the candidate 45-minute campaign (seed 4242, 18 anchors), `C#-valid programs / programs` per ordered pair (outer anchor in the
 row, inner anchor in the column), with the number of programs that had any disagreement in **bold**. Column
 headers abbreviate the anchor names in the rows (`SwExpr` = `SwitchExpr`, `SwStmt` = `SwitchStmt`, `Ref` = `RefParams`, and so on).
 324 of 324 ordered pairs were covered by 12655 programs.
@@ -2470,7 +2502,7 @@ All the questions raised here have been decided. The catalog, the matrix (§5.2)
 
 * **Scope of the grammar.** The generator covers the catalog in §5 and nothing else. The default profile does not generate Std APIs, `[Mut]` receivers beyond the class-instance anchor, `OptionRef`/`OptionMut`, `Span` slicing and ranges or `foreach` over UTF-8 views. The extended profile adds those, as statement templates with their own tags, but only in the shapes listed in §2. The activation profile adds `[LifetimeOf]` and appending to a file, also only in the shapes of §2. Other file access, processes, sockets, `Interner`, accepted user generic declarations (the one generated generic class is the C8 rejection shape; C4 is covered only by the matrix), user `ref struct`s and multi-file programs are generated by no profile, and the cuts decided after C21 (for example C22, list patterns; see [RULES.md](RULES.md)) have no row in §5. Clean results say nothing about them.
 * **Known differences elsewhere.** `known-roots.json` covers only this tool's programs and probes. Other known Stage-0/self differences are pinned in the test suite, for example in `Round12SelfRbWrapTests`, `Round12SelfOutLeakTests` and `Round12SelfRefCycleTests`.
-* **Program size.** Programs have at most 30 printed lines (45 in the extended profile, 60 in the activation and soundness profiles; deterministic re-draws), so deep nesting and long-range interactions are only sampled through the optional third anchor.
+* **Program size.** Programs have at most 30 printed lines (45 with a family anchor or in the extended profile, 60 in the activation and soundness profiles; deterministic re-draws), so deep nesting and long-range interactions are only sampled through the optional third anchor.
 * **Extended templates are coarser than the AST anchors.** The extended anchors print whole statements as raw lines. The reducer can delete those lines but cannot simplify inside them, so extended buckets are less minimal. Their tags come from the template rather than from the parse.
 * **The expectation oracle is only as good as its expected IDs.** vib-reject rows encode SPEC and the decided
   call-activation model (§7.12–7.14) as the IDs a frontend must report. A shared deviation outside those rows is still
