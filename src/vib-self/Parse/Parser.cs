@@ -139,10 +139,18 @@ public static class Parser
         for (int i = 0; i < ast.Types.Count; i++)
         {
             TypeDecl td = ast.Types[i];
-            if (td.OwnerDeclId < 0 || td.TypeParamCount != 0) continue;
-            long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
-            if (!ast.NestedTypes.Get(key).IsSome) ast.NestedTypes.Set(key, i);
+            if (td.TypeParamCount != 0) continue;
+            if (td.OwnerDeclId >= 0)
+            {
+                long key = AstArena.NestedTypeKey(td.OwnerDeclId, td.NameId);
+                if (!ast.NestedTypes.Get(key).IsSome) ast.NestedTypes.Set(key, i);
+            }
+            else if (td.UnitKind == UnitKinds.App)
+            {
+                ast.TopTypes.Set(AstArena.NestedTypeKey(td.NsId, td.NameId), i);
+            }
         }
+        SourceLexicalScopeChecker.CollectTopLevelNames(ref ast);
         CapturePrimaryParams(in ta, ref names, ref ast, ref diags);
         ValidateFrameworkAttributeUses(ref ast, in ta, in names, ref diags);
         SubsetCutChecker.Check(in ast, in ta, in names, in ctx.ExpressionStarts, ref diags);

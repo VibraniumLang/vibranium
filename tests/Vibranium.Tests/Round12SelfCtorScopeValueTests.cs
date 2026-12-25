@@ -50,6 +50,98 @@ public sealed class Round12SelfCtorScopeValueTests
             public class C { public Foo Box => new Foo(3); public int R() => Box.N; }
             public class D { public Foo Box = new Foo(3); public int R() => Box.N + 1; }
             """, "3\n4\n"];
+        yield return ["folded-reads-of-a-member-named-like-unrelated-type", """
+            WriteLine(new C().R());
+            WriteLine(new D().R());
+            WriteLine(new P(new Foo(3)).R());
+            public static class Box { public const int N = 9; }
+            public struct Foo { public int N; public Foo(int n) { N = n; } }
+            public class C
+            {
+                public Foo Box = new Foo(3);
+                public long R() => (long)Box.N * 100 + -Box.N;
+            }
+            public class D
+            {
+                static Foo Box => new Foo(3);
+                readonly int k = Box.N + 1;
+                public int R() => (Box.N + 0) switch { 3 => k, _ => 0 };
+            }
+            public class P(Foo Box)
+            {
+                static int Read(in int x) => x;
+                public int R()
+                {
+                    ReadOnlySpan<int> a = [Box.N + 1];
+                    return Read(Box.N + 1) * 10 + a[0];
+                }
+            }
+            """, "297\n4\n44\n"];
+        yield return ["member-typed-as-another-type-of-its-name", """
+            WriteLine(new App.F().R());
+            WriteLine(new App.P().R());
+            WriteLine(new App.P().Call());
+            WriteLine(new App.S().R());
+            namespace Lib
+            {
+                public readonly struct Color(int n)
+                {
+                    public readonly int N = n;
+                    public int Show() => N * 10;
+                }
+            }
+            namespace App
+            {
+                public static class Color { public const int N = 9; public static int Show() => 1; }
+                public class F { public Lib.Color Color = new Lib.Color(3); public int R() => Color.N + 1; }
+                public class P
+                {
+                    public Lib.Color Color => new Lib.Color(3);
+                    public int R() => Color.N;
+                    public int Call() => Color.Show();
+                }
+                public class S
+                {
+                    public Lib.Color Color { set { } get => new Lib.Color(3); }
+                    public int R() => Color.N + 1;
+                }
+            }
+            """, "4\n3\n30\n4\n"];
+        yield return ["member-named-like-a-numeric-type", """
+            WriteLine(new H().R());
+            WriteLine(new H().F());
+            public readonly struct Limits(int lo, int hi)
+            {
+                public readonly int MinValue = lo;
+                public readonly int MaxValue = hi;
+            }
+            public readonly struct Reals(double max) { public readonly double MaxValue = max; }
+            public class H
+            {
+                public Limits Byte = new Limits(1, 2);
+                public Reals Double = new Reals(1.5);
+                public int R() => Byte.MaxValue + 1;
+                public int F() => unchecked((int)(Double.MaxValue * 4.0));
+            }
+            """, "3\n6\n"];
+        yield return ["inaccessible-members-are-not-imported", """
+            using static Limits;
+            using static Checks;
+            using static Props;
+            using static Nested;
+            WriteLine(T.F());
+            WriteLine(N.U.G());
+            static class Limits { public const int Max = 9; }
+            static class Checks { static int Max() => 3; public static int Twice() => Max() * 2; }
+            static class Props { static int Max => 4; public static int Four() => Max; }
+            static class Nested { enum Max { A } public static int One() => 1; }
+            static class T { public static int F() => Max + Twice() + Four() + One(); }
+            namespace N
+            {
+                using static Checks;
+                static class U { public static int G() => Max + Twice(); }
+            }
+            """, "20\n15\n"];
         yield return ["property-named-like-its-type", """
             WriteLine(new C().R());
             public struct Point { public const int Zero = 0; public int X; public Point(int x) { X = x; } }
@@ -104,6 +196,7 @@ public sealed class Round12SelfCtorScopeValueTests
 
     private const string NotConstantField = "Initializer of 'const' field must be a compile-time constant expression (CS0133).";
     private const string Unresolved = "Unresolved or captured identifier in Vibranium.";
+    private const string Narrowing = "Cannot implicitly convert numeric expression to target type in Vibranium.";
 
     // vib-self accepted each of these. The diagnostic is reported at the /*at*/ mark.
     public static IEnumerable<object[]> CSharpInvalid()
@@ -117,6 +210,16 @@ public sealed class Round12SelfCtorScopeValueTests
                 public const int /*at*/X = Box.N;
             }
             """, "CS1061", NotConstantField];
+        yield return ["member-named-like-unrelated-type-is-not-its-constant", """
+            WriteLine(new C().R());
+            public static class Box { public const int N = 9; }
+            public struct Foo { public int N; public Foo(int n) { N = n; } }
+            public class C
+            {
+                public Foo Box = new Foo(300);
+                public byte R() { byte b = Box/*at*/.N; return b; }
+            }
+            """, "CS0266", Narrowing];
         yield return ["static-body-primary-parameter-over-outer-const", """
             WriteLine(Outer.C.F());
             static class Outer
@@ -151,6 +254,31 @@ public sealed class Round12SelfCtorScopeValueTests
             static class A { public const int K = 9; }
             static class T { public static int F() => /*at*/K; }
             """, "CS8801", Unresolved];
+        yield return ["set-only-property-over-type-root-in-const", """
+            WriteLine(1);
+            static class Box { public const int N = 9; }
+            public struct Foo { public int N; }
+            static class C
+            {
+                public static Foo Box { set { } }
+                public const int /*at*/X = Box.N;
+            }
+            """, "CS0154", NotConstantField];
+        yield return ["top-level-out-variable-over-imported-const", """
+            using static A;
+            if (Try(out var K)) WriteLine(K);
+            WriteLine(T.F());
+            static bool Try(out int v) { v = 5; return true; }
+            static class A { public const int K = 9; }
+            static class T { public static int F() => /*at*/K; }
+            """, "CS8801", Unresolved];
+        yield return ["global-type-over-imported-const", """
+            using static Lib.Far;
+            WriteLine(App.T.F());
+            namespace Lib { static class Far { public const int K = 9; } }
+            static class K { }
+            namespace App { static class T { public static int F() => /*at*/K; } }
+            """, "CS0119", Unresolved];
     }
 
     [Theory]

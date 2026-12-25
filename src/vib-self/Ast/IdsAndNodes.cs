@@ -838,6 +838,8 @@ public struct AstArena
     public Vec<int> DeclaredNamespaces;
     public Vec<int> TopStmts;
     public IntMap<int> NestedTypes; // arity-0 nested types by NestedTypeKey, filled by the parser
+    public IntMap<int> TopTypes; // arity-0 top-level app types by NestedTypeKey(namespace, name), filled by the parser
+    public IntMap<int> TopNames; // names the top-level statements and their functions declare, filled by the parser
     public Vec<int> TopLocalFuncs;
     public Vec<int> SourceUnitKinds;
     public Vec<int> SourceUsingStarts;
@@ -863,6 +865,8 @@ public struct AstArena
         TopStmts = new Vec<int>();
         TopLocalFuncs = new Vec<int>();
         NestedTypes = new IntMap<int>(0);
+        TopTypes = new IntMap<int>(0);
+        TopNames = new IntMap<int>(0);
         SourceUnitKinds = new Vec<int>(32);
         SourceUsingStarts = new Vec<int>(32);
         SourceUsingCounts = new Vec<int>(32);

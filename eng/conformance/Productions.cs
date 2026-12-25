@@ -51,7 +51,7 @@ internal sealed partial class Gen
 
     /// <summary>
     /// Anchors added by the activation profile: borrow plus move in one call or assignment (the Round-11 call-activation
-    /// model), views returned through parameters, conditional temporaries, constant float to native-integer
+    /// model), views returned through parameters, conditional temporaries, float to integer
     /// conversions, Std append to a pipe, the declaration cuts C5–C9, and (release-7.1) moved and reassigned views.
     /// </summary>
     public static readonly Anchor[] ActivationAnchors =
