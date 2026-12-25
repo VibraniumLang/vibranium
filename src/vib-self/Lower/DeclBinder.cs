@@ -1101,7 +1101,10 @@ public static class DeclBinder
     }
 
     // C# accessibility of a member of `ownerDeclId`, with these modifiers, from code in `callerOwnerDeclId`.
-    public static bool IsMemberAccessibleFrom(int callerOwnerDeclId, int ownerDeclId, int flags, in AstArena ast, in BinderCtx bctx)
+    public static bool IsMemberAccessibleFrom(int callerOwnerDeclId, int ownerDeclId, int flags, in AstArena ast, in BinderCtx bctx) =>
+        IsMemberAccessibleFrom(callerOwnerDeclId, ownerDeclId, flags, in ast, bctx.CompilingStdItself);
+
+    public static bool IsMemberAccessibleFrom(int callerOwnerDeclId, int ownerDeclId, int flags, in AstArena ast, bool compilingStdItself)
     {
         for (int d = callerOwnerDeclId; d >= 0; d = ast.Types[d].OwnerDeclId)
         {
@@ -1110,7 +1113,7 @@ public static class DeclBinder
         if ((flags & DeclFlags.Private) != 0 || (flags & (DeclFlags.Public | DeclFlags.Internal)) == 0) return false;
         TypeDecl owner = ast.Types[ownerDeclId];
         int callerUnit = callerOwnerDeclId >= 0 ? ast.Types[callerOwnerDeclId].UnitKind : UnitKinds.App;
-        return bctx.CompilingStdItself || owner.UnitKind == callerUnit ||
+        return compilingStdItself || owner.UnitKind == callerUnit ||
             ((flags & DeclFlags.Public) != 0 && (owner.Flags & DeclFlags.Public) != 0);
     }
 
@@ -6654,14 +6657,14 @@ public static class DeclBinder
         return -1;
     }
 
-    public static bool HasInstanceMember(int nameId, int declId, int callerOwnerDeclId, in AstArena ast, in Interner names, in BinderCtx bctx)
+    public static bool HasInstanceMember(int nameId, int declId, int callerOwnerDeclId, in AstArena ast, in Interner names, bool compilingStdItself)
     {
         TypeDecl owner = ast.Types[declId];
         for (int f = 0; f < owner.FieldCount; f++)
         {
             FieldDecl fld = ast.Fields[owner.FieldStart + f];
             if (fld.NameId == nameId && (fld.Flags & (DeclFlags.Static | DeclFlags.IsCapturedPrimaryParam)) == 0 &&
-                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fld.Flags, in ast, in bctx)) return true;
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fld.Flags, in ast, compilingStdItself)) return true;
         }
         ReadOnlySpan<byte> text = names.Text(nameId);
         int skip = DeclFlags.Static | DeclFlags.IsLocalFunc | DeclFlags.IsCtor | DeclFlags.IsTopLevelMain | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign;
@@ -6671,7 +6674,7 @@ public static class DeclBinder
             if ((fd.Flags & skip) != 0) continue;
             int kind = (fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0 ? MemberProperty : MemberMethod;
             if (Bytes.Eq(MemberNameText(owner.FuncStart + m, kind, in ast, in names), text) &&
-                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fd.Flags, in ast, in bctx)) return true;
+                IsMemberAccessibleFrom(callerOwnerDeclId, declId, fd.Flags, in ast, compilingStdItself)) return true;
         }
         return false;
     }
