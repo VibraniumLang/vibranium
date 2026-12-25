@@ -133,6 +133,33 @@ public sealed class Round12SelfFalseRejectTests
             public static int Twice(int x) => x * 2;
         }
         """, "7\n8\n2\n9\n7\n")]
+    // A method or getter of a payload runs on a copy (Stage-0 reads the payload into a temporary), so the wrapper
+    // keeps its value.
+    [InlineData("""
+        var c = Some(new Counter());
+        c.Value.Bump();
+        WriteLine(c.Value.N);
+        var p = Some(new Point(3, 4));
+        WriteLine(p.Value.Sum);
+        var s = Some(new StringBuf());
+        s.Value.Append("x");
+        WriteLine(1);
+        struct Counter { public int N; public void Bump() => N += 1; }
+        public struct Point(int x, int y) { public int X = x; public int Y = y; public int Sum => X + Y; }
+        """, "0\n7\n1\n")]
+    // A change behind a class field, or in a field of the payload, is not a change of the readonly wrapper field.
+    [InlineData("""
+        var a = Some(new P(new Box(1)));
+        a.Value.B.V = 5;
+        var b = Some(new P(new Box(1)));
+        b.Value.B.Bump();
+        var c = Some(new Q([1]));
+        c.Value.Items.Add(2);
+        WriteLine(1);
+        public struct P(Box b) { public Box B = b; }
+        public struct Q(Vec<int> items) { public Vec<int> Items = items; }
+        public sealed class Box(int v) { public int V = v; [Mut] public void Bump() => V += 1; }
+        """, "1\n")]
     public Task Accept(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 
     // `new` on a member that hides nothing is warning CS0109, which C# does not promote.
@@ -156,7 +183,6 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value.AsSpan()[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
     [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
     [InlineData("Some<Vec<int>> some = Some(MkV());\nforeach (ref var x in some.Value) x = 1;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
-    [InlineData("Some<Counter> some = Some(new Counter());\nsome.Value.Bump();\nstruct Counter { public int N; public void Bump() => N += 1; }\n", "VIB004")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
 
     [Theory]

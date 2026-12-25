@@ -578,7 +578,13 @@ public static class OwnershipChecker
                             }
                             curLin[slid] = 0;
                         }
-                        if (mir.Locals[fn.LocalStart + slid].Mode != PassMode.Out)
+                        // A returned place is read before the exits run. A class owner it goes through stays
+                        // initialized for that read; the escape check refuses the dangling reference (VIB007).
+                        MirLocal exited = mir.Locals[fn.LocalStart + slid];
+                        bool returnedThrough = blk.Term.Kind == MirTermKind.Return && blk.Term.B >= 0 &&
+                            mir.Places[blk.Term.B].LocalId == slid && types.Items[exited.TypeId].Kind == TypeKinds.Class &&
+                            (exited.Flags & (MirLocalFlags.IsRefLocal | MirLocalFlags.IsBorrowedBind)) == 0;
+                        if (exited.Mode != PassMode.Out && !returnedThrough)
                         {
                             SetRuntimeState(slid, InitUninit, in slots, ref curInit);
                         }
