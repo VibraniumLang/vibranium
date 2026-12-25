@@ -44,6 +44,7 @@ public static class Lexer
         var defines = new StrMap<int>(8);
         var condStack = new Vec<int>(8);
         var condStarts = new Vec<int>(8);
+        var regions = new Vec<int>(4);
         bool atLineStart = true;
         bool seenRealToken = false;
 
@@ -91,12 +92,6 @@ public static class Lexer
                             closed = true;
                             break;
                         }
-                        if (TryMatchLineTerminator(src, i, n, out int blkNlStep))
-                        {
-                            atLineStart = true;
-                            i += blkNlStep;
-                            continue;
-                        }
                         i += 1;
                     }
                     if (!closed)
@@ -104,6 +99,10 @@ public static class Lexer
                         diags.Report(VibCodes.Unsupported, sourceId, cStart, n - cStart, "Unterminated block comment."u8);
                         i = n;
                     }
+                    // A directive cannot follow a comment on its line (CS1040), a `/** */` doc comment aside.
+                    bool docComment = cStart + 3 < n && src[cStart + 2] == (byte)'*' &&
+                        src[cStart + 3] != (byte)'*' && src[cStart + 3] != (byte)'/';
+                    if (!docComment) atLineStart = false;
                     continue;
                 }
             }
@@ -118,7 +117,7 @@ public static class Lexer
                     diags.Report(VibCodes.Unsupported, sourceId, badStart, i - badStart, "Preprocessor directives must appear as the first non-whitespace character on a line."u8);
                     continue;
                 }
-                i = HandleActivePreprocessorDirective(src, sourceId, i, seenRealToken, ref scratch, ref defines, ref condStack, ref condStarts, ref rejectedConditionalFile, ref diags);
+                i = HandleActivePreprocessorDirective(src, sourceId, i, seenRealToken, ref scratch, ref defines, ref condStack, ref condStarts, ref regions, ref rejectedConditionalFile, ref diags);
                 // Continue lexing the active C# branch after C5 so other cuts
                 // in that branch remain visible to the per-file cut prepass.
                 atLineStart = true;
@@ -262,6 +261,8 @@ public static class Lexer
             int unclosedPos = condStarts[condStarts.Count - 1];
             diags.Report(VibCodes.Unsupported, sourceId, unclosedPos, 3, "Unterminated '#if' preprocessor directive."u8);
         }
+        if (regions.Count > 0)
+            diags.Report(VibCodes.Unsupported, sourceId, regions[regions.Count - 1], 1, "'#region' has no matching '#endregion' (CS1038)."u8);
 
         arena.Tokens.Push(new Token(TokKind.Eof, sourceId, n, 0, -1, 0));
     }
@@ -555,6 +556,7 @@ public static class Lexer
             i += 2;
             long val = 0;
             bool hexOvf = false;
+            bool hexDigits = false;
             while (i < n)
             {
                 byte b = src[i];
@@ -567,8 +569,11 @@ public static class Lexer
                 if (hd < 0) break;
                 if (((ulong)val >> 60) != 0UL) hexOvf = true;
                 val = (val << 4) | (long)hd;
+                hexDigits = true;
                 i += 1;
             }
+            bool badHex = !hexDigits || src[i - 1] == (byte)'_';
+            if (badHex) ReportInvalidNumber(sourceId, start, i - start, ref diags);
             TokKind kind = ConsumeIntSuffix(src, ref i, val, isHexOrBin: true, out int hexAux);
             if (hexOvf) hexAux |= 4;
             arena.Tokens.Push(new Token(kind, sourceId, start, i - start, hexAux, val));
@@ -581,6 +586,7 @@ public static class Lexer
             i += 2;
             long val = 0;
             bool binOvf = false;
+            bool binDigits = false;
             while (i < n)
             {
                 byte b = src[i];
@@ -592,8 +598,11 @@ public static class Lexer
                 if (b != (byte)'0' && b != (byte)'1') break;
                 if (((ulong)val >> 63) != 0UL) binOvf = true;
                 val = (val << 1) | (long)(uint)(b - (byte)'0');
+                binDigits = true;
                 i += 1;
             }
+            bool badBin = !binDigits || src[i - 1] == (byte)'_';
+            if (badBin) ReportInvalidNumber(sourceId, start, i - start, ref diags);
             TokKind kind = ConsumeIntSuffix(src, ref i, val, isHexOrBin: true, out int binAux);
             if (binOvf) binAux |= 4;
             arena.Tokens.Push(new Token(kind, sourceId, start, i - start, binAux, val));
@@ -606,6 +615,8 @@ public static class Lexer
             i += 1;
         }
 
+        bool badSeparator = i > start && src[i - 1] == (byte)'_';
+        bool emptyExponent = false;
         bool isFloat = false;
         if (i + 1 < n && src[i] == (byte)'.' && src[i + 1] >= (byte)'0' && src[i + 1] <= (byte)'9')
         {
@@ -615,6 +626,7 @@ public static class Lexer
             {
                 i += 1;
             }
+            if (src[i - 1] == (byte)'_') badSeparator = true;
         }
 
         if (i < n && (src[i] == (byte)'e' || src[i] == (byte)'E'))
@@ -625,11 +637,19 @@ public static class Lexer
             {
                 i += 1;
             }
+            if (i < n && src[i] == (byte)'_') badSeparator = true;
+            else emptyExponent = !(i < n && src[i] >= (byte)'0' && src[i] <= (byte)'9');
             while (i < n && ((src[i] >= (byte)'0' && src[i] <= (byte)'9') || src[i] == (byte)'_'))
             {
                 i += 1;
             }
+            if (src[i - 1] == (byte)'_') badSeparator = true;
         }
+
+        if (emptyExponent)
+            diags.Report(VibCodes.Unsupported, sourceId, start, i - start, "Invalid real literal: the exponent needs digits (CS0595)."u8);
+        else if (badSeparator)
+            ReportInvalidNumber(sourceId, start, i - start, ref diags);
 
         if (i < n && (src[i] == (byte)'f' || src[i] == (byte)'F' || src[i] == (byte)'d' || src[i] == (byte)'D' || src[i] == (byte)'m' || src[i] == (byte)'M'))
         {
@@ -684,6 +704,9 @@ public static class Lexer
         arena.Tokens.Push(new Token(intKind, sourceId, start, i - start, decAux, decVal));
         return i;
     }
+
+    private static void ReportInvalidNumber(int sourceId, int start, int length, ref DiagnosticBag diags) =>
+        diags.Report(VibCodes.Unsupported, sourceId, start, length, "Invalid number: a prefix needs digits after it, and '_' may only stand between digits (CS1013)."u8);
 
     private static void NormalizeFloatLiteral(ReadOnlySpan<byte> raw, ref Vec<byte> outBytes)
     {
@@ -1958,6 +1981,108 @@ public static class Lexer
         return src[p] == (byte)'/' && p + 1 < lineEnd && src[p + 1] == (byte)'/';
     }
 
+    private static void SkipPpWhitespace(ReadOnlySpan<byte> src, ref int p, int lineEnd)
+    {
+        while (p < lineEnd && TryMatchInlineWhitespace(src, p, lineEnd, out int wsLen)) p += wsLen;
+    }
+
+    // Only white space and a '//' comment may follow a directive.
+    private static bool IsAtPpLineEnd(ReadOnlySpan<byte> src, int p, int lineEnd)
+    {
+        SkipPpWhitespace(src, ref p, lineEnd);
+        return IsAtPpEndOfDirective(src, p, lineEnd);
+    }
+
+    private static bool MatchPpWord(ReadOnlySpan<byte> src, ref int p, int lineEnd, ReadOnlySpan<byte> word)
+    {
+        SkipPpWhitespace(src, ref p, lineEnd);
+        int end = p;
+        while (end < lineEnd && IsIdentPart(src[end])) end += 1;
+        if (!Bytes.Eq(src.Slice(p, end - p), word)) return false;
+        p = end;
+        return true;
+    }
+
+    private static bool MatchPpByte(ReadOnlySpan<byte> src, ref int p, int lineEnd, byte expected)
+    {
+        SkipPpWhitespace(src, ref p, lineEnd);
+        if (p >= lineEnd || src[p] != expected) return false;
+        p += 1;
+        return true;
+    }
+
+    private static bool ScanPpNumber(ReadOnlySpan<byte> src, ref int p, int lineEnd, long max, out long value)
+    {
+        SkipPpWhitespace(src, ref p, lineEnd);
+        value = 0;
+        int start = p;
+        while (p < lineEnd && src[p] >= (byte)'0' && src[p] <= (byte)'9')
+        {
+            if (value <= max) value = value * 10L + (long)(src[p] - (byte)'0');
+            p += 1;
+        }
+        return p > start && value >= 1 && value <= max;
+    }
+
+    private static bool ScanPpFileName(ReadOnlySpan<byte> src, ref int p, int lineEnd)
+    {
+        if (!MatchPpByte(src, ref p, lineEnd, (byte)'"')) return false;
+        while (p < lineEnd && src[p] != (byte)'"') p += 1;
+        if (p >= lineEnd) return false;
+        p += 1;
+        return true;
+    }
+
+    private static bool ScanPpPosition(ReadOnlySpan<byte> src, ref int p, int lineEnd, out long line, out long column)
+    {
+        line = 0;
+        column = 0;
+        if (!MatchPpByte(src, ref p, lineEnd, (byte)'(')) return false;
+        if (!ScanPpNumber(src, ref p, lineEnd, 16707565L, out line)) return false;
+        if (!MatchPpByte(src, ref p, lineEnd, (byte)',')) return false;
+        if (!ScanPpNumber(src, ref p, lineEnd, 65536L, out column)) return false;
+        return MatchPpByte(src, ref p, lineEnd, (byte)')');
+    }
+
+    // `#line N ["file"]`, `#line default`, `#line hidden` or the C# 10 span form.
+    private static bool IsValidLineDirective(ReadOnlySpan<byte> src, int p, int lineEnd)
+    {
+        bool spaced = p < lineEnd && TryMatchInlineWhitespace(src, p, lineEnd, out _);
+        if (MatchPpWord(src, ref p, lineEnd, "default"u8) || MatchPpWord(src, ref p, lineEnd, "hidden"u8))
+            return IsAtPpLineEnd(src, p, lineEnd);
+        SkipPpWhitespace(src, ref p, lineEnd);
+        if (p < lineEnd && src[p] == (byte)'(')
+        {
+            // The span form needs white space before '(', the character offset and the file name.
+            if (!spaced) return false;
+            if (!ScanPpPosition(src, ref p, lineEnd, out long startLine, out long startColumn)) return false;
+            if (!MatchPpByte(src, ref p, lineEnd, (byte)'-')) return false;
+            if (!ScanPpPosition(src, ref p, lineEnd, out long endLine, out long endColumn)) return false;
+            if (endLine < startLine || (endLine == startLine && endColumn < startColumn)) return false;
+            if (p >= lineEnd || !TryMatchInlineWhitespace(src, p, lineEnd, out _)) return false;
+            SkipPpWhitespace(src, ref p, lineEnd);
+            if (p < lineEnd && src[p] >= (byte)'0' && src[p] <= (byte)'9')
+            {
+                if (!ScanPpNumber(src, ref p, lineEnd, 65536L, out _)) return false;
+                if (p >= lineEnd || !TryMatchInlineWhitespace(src, p, lineEnd, out _)) return false;
+            }
+            return ScanPpFileName(src, ref p, lineEnd) && IsAtPpLineEnd(src, p, lineEnd);
+        }
+        if (!ScanPpNumber(src, ref p, lineEnd, (long)int.MaxValue, out _)) return false;
+        bool separated = p < lineEnd && TryMatchInlineWhitespace(src, p, lineEnd, out _);
+        SkipPpWhitespace(src, ref p, lineEnd);
+        if (p < lineEnd && src[p] == (byte)'"' && (!separated || !ScanPpFileName(src, ref p, lineEnd))) return false;
+        return IsAtPpLineEnd(src, p, lineEnd);
+    }
+
+    private static bool IsValidNullableDirective(ReadOnlySpan<byte> src, int p, int lineEnd)
+    {
+        if (!MatchPpWord(src, ref p, lineEnd, "enable"u8) && !MatchPpWord(src, ref p, lineEnd, "disable"u8) &&
+            !MatchPpWord(src, ref p, lineEnd, "restore"u8)) return false;
+        if (!MatchPpWord(src, ref p, lineEnd, "warnings"u8)) _ = MatchPpWord(src, ref p, lineEnd, "annotations"u8);
+        return IsAtPpLineEnd(src, p, lineEnd);
+    }
+
     private static int HandleActivePreprocessorDirective(
         ReadOnlySpan<byte> src,
         int sourceId,
@@ -1967,6 +2092,7 @@ public static class Lexer
         ref StrMap<int> defines,
         ref Vec<int> condStack,
         ref Vec<int> condStarts,
+        ref Vec<int> regions,
         ref bool rejectedConditionalFile,
         ref DiagnosticBag diags)
     {
@@ -2109,10 +2235,37 @@ public static class Lexer
             return nextLine;
         }
 
-        if (Bytes.Eq(kw, "nullable"u8) || Bytes.Eq(kw, "pragma"u8) ||
-            Bytes.Eq(kw, "region"u8) || Bytes.Eq(kw, "endregion"u8) ||
-            Bytes.Eq(kw, "line"u8) || Bytes.Eq(kw, "warning"u8))
+        if (Bytes.Eq(kw, "pragma"u8) || Bytes.Eq(kw, "warning"u8))
         {
+            return nextLine;
+        }
+
+        if (Bytes.Eq(kw, "region"u8))
+        {
+            regions.Push(hashPos);
+            return nextLine;
+        }
+
+        if (Bytes.Eq(kw, "endregion"u8))
+        {
+            if (regions.Count == 0)
+                diags.Report(VibCodes.Unsupported, sourceId, hashPos, lineEnd - hashPos, "'#endregion' has no matching '#region' (CS1028)."u8);
+            else
+                regions.Pop();
+            return nextLine;
+        }
+
+        if (Bytes.Eq(kw, "line"u8))
+        {
+            if (!IsValidLineDirective(src, p, lineEnd))
+                diags.Report(VibCodes.Unsupported, sourceId, hashPos, lineEnd - hashPos, "Malformed '#line' directive (CS1576)."u8);
+            return nextLine;
+        }
+
+        if (Bytes.Eq(kw, "nullable"u8))
+        {
+            if (!IsValidNullableDirective(src, p, lineEnd))
+                diags.Report(VibCodes.Unsupported, sourceId, hashPos, lineEnd - hashPos, "Malformed '#nullable' directive (CS8637/CS8668)."u8);
             return nextLine;
         }
 

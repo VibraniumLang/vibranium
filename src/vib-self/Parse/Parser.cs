@@ -683,7 +683,9 @@ public static class Parser
                 for (int i = 0; i < ctx.CurrentUsings.Count; i++)
                 {
                     UsingEntry prev = ast.Usings[ctx.CurrentUsings[i]];
-                    if (prev.ScopeLevel == scopeLevel && prev.Kind == UsingKinds.Alias && prev.AliasOrNsId == aliasId)
+                    // A compilation-unit alias shares its declaration space with the global aliases (CS1537).
+                    if ((prev.ScopeLevel == scopeLevel || (scopeLevel == 1 && prev.ScopeLevel == 0)) &&
+                        prev.Kind == UsingKinds.Alias && prev.AliasOrNsId == aliasId)
                     {
                         diags.ReportTok(VibCodes.Unsupported, aliasTok, "Duplicate 'using' alias in the same scope."u8);
                         break;
@@ -2037,6 +2039,11 @@ public static class Parser
         var tpNames = new Vec<int>();
         var tpFlags = new Vec<int>();
         ParseOptionalTypeParamList(ref ctx, in ta, ref names, ref ast, ref diags, ref tpNames, ref tpFlags);
+        for (int i = 0; i < tpNames.Count; i++)
+        {
+            if (tpNames[i] == nameId)
+                diags.ReportTok(VibCodes.Unsupported, nameTok, "A type parameter cannot have the name of its containing type (CS0694)."u8);
+        }
 
         var primaryParams = new Vec<ParamDecl>();
         bool hasPrimaryCtor = false;
@@ -3122,7 +3129,11 @@ public static class Parser
             var lifetimes = new Vec<int>();
             ParseAttributes(ref ctx, in ta, ref names, ref ast, ref diags, AttrTypeParam, ref flags, ref native, ref lifetimes);
             CompleteAttributeTargets(attrStart, ast.FrameworkAttributeUses.Count, AttrTypeParam, 0, in ast, in ta, ref diags);
-            int rawTpId = ExpectDeclaredIdent(ref ctx, in ta, ref names, ref diags, "Expected type parameter name."u8, out _);
+            int rawTpId = ExpectDeclaredIdent(ref ctx, in ta, ref names, ref diags, "Expected type parameter name."u8, out Token tpTok);
+            for (int i = 0; rawTpId >= 0 && i < tpNames.Count; i++)
+            {
+                if (tpNames[i] == rawTpId) diags.ReportTok(VibCodes.Unsupported, tpTok, "Duplicate type parameter (CS0692)."u8);
+            }
             tpNames.Push(rawTpId >= 0 ? rawTpId : 0);
             tpFlags.Push(0);
             if (!Match(ref ctx, in ta, TokKind.Comma)) break;
@@ -3138,18 +3149,32 @@ public static class Parser
         in Vec<int> tpNames,
         ref Vec<int> tpFlags)
     {
+        var constrained = new Vec<byte>(tpNames.Count);
+        constrained.Resize(tpNames.Count, 0);
         while (Match(ref ctx, in ta, TokKind.KwWhere))
         {
-            int tpNameId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected type parameter after 'where'."u8, out _);
+            int tpNameId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected type parameter after 'where'."u8, out Token subject);
             int tpIdx = -1;
             for (int i = 0; i < tpNames.Count; i++)
             {
                 if (tpNames[i] == tpNameId) { tpIdx = i; break; }
             }
+            if (tpNames.Count == 0)
+                diags.ReportTok(VibCodes.Unsupported, subject, "Constraints are only allowed on a generic declaration (CS0080)."u8);
+            else if (tpIdx < 0)
+                diags.ReportTok(VibCodes.Unsupported, subject, "A 'where' clause names no type parameter of this declaration (CS0699)."u8);
+            else if (constrained[tpIdx] != 0)
+                diags.ReportTok(VibCodes.Unsupported, subject, "A type parameter has a second 'where' clause; list its constraints in one (CS0409)."u8);
+            else
+                constrained[tpIdx] = 1;
             Expect(ref ctx, in ta, TokKind.Colon, ref diags, "Expected ':' in where clause."u8);
+            int position = 0;
             while (true)
             {
                 Token cTok = Peek(in ctx, in ta, 0);
+                if (position > 0 && (cTok.Kind == TokKind.KwClass || cTok.Kind == TokKind.KwStruct ||
+                    (cTok.Kind == TokKind.Ident && Bytes.Eq(names.Text(cTok.AuxId), "unmanaged"u8))))
+                    diags.ReportTok(VibCodes.Unsupported, cTok, "'class', 'struct' and 'unmanaged' cannot be combined or repeated, and come first (CS0449)."u8);
                 if (cTok.Kind == TokKind.Ident && Bytes.Eq(names.Text(cTok.AuxId), "allows"u8))
                 {
                     Advance(ref ctx, in ta);
@@ -3188,6 +3213,7 @@ public static class Parser
                     diags.ReportTok(VibCodes.Unsupported, cTok, "Interface and base-class type constraints are banned in Vibranium."u8);
                 }
                 if (!Match(ref ctx, in ta, TokKind.Comma)) break;
+                position += 1;
             }
         }
     }
