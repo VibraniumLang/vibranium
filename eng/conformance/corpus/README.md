@@ -72,7 +72,7 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
     pre5, `*.c6p5.txt`) every `s3p` probe gets the same IDs from all three frontends, {VIB003, VIB007} for
     `s3p_01`, `s3p_04`, `s3p_05`, `s3p_09`, `s3p_10` and `s3p_11` to `s3p_15`, and the controls are unchanged.
   * Assignment-value cascade (release-7.1, roots N17 and N18, CONFORMANCE.md §6.19 and §7 item 19):
-    `probes/cascade/` holds /roslyn-n16's 83 probes (`C*`, `AV*`, `v4r*` and the adversarial `A*`) and seven of
+    `probes/cascade/` holds 83 hand-written probes (`C*`, `AV*`, `v4r*` and the adversarial `A*`) and seven of
     this tool's (`av_*`), each with its candidate 6 pre8 output (`*.c6p8.txt`, `run --exec`, before both fixes). A
     plain move of a `Span<int>`/`OptionMut<T>` then a use of the source gives {VIB001, VIB003} in the Analyzer and
     Stage-0 and {VIB001} in self (`C01`, `C09`, `C16`, `C28`, `av_01`, `av_04`); a view reassigned in a loop while
@@ -94,7 +94,7 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
   * Switches over unions (release-7.1, roots N19 and N20, CONFORMANCE.md §6.20 and §7 item 20):
     `probes/union-switch/` holds 49 probes `us01`–`us51` (no `us30`, `us36`), each a helper `Us(int p)` called on
     the None/Err path, a payload path whose guards fail and one whose guards hold, with its candidate 6 pre8 output
-    (`*.c6p8.txt`, `run --exec`, before self-fix-v). N19: self drops every switch-statement label that is not a union
+    (`*.c6p8.txt`, `run --exec`, before the first N19 fix). N19: self drops every switch-statement label that is not a union
     case, so its native run prints another value (`us01`, `us02`, `us04`, `us05`, `us08`, `us15`, `us20`, `us24`,
     `us29`, `us31`, `us32`, `us42`), panics with "index out of bounds" (exit 101) where an exhaustive switch reaches
     its `unreachable` block (`us03`, `us09`), crashes (SIGSEGV, `us33`, a class payload) or loops (`us21`,
@@ -102,17 +102,17 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
     `var w` (`us11`, `us13`, `us14`, `us41`) and whole-union arms of switch expressions (`us16`, `us18`, `us23`,
     `us34`, `us37`) that Stage-0 accepts. Agreeing controls: `us12`, `us17`, `us25`, `us35`, `us38`, `us39`,
     `us50` and the linear `us43`, `us45`, `us47`, `us48`, `us49` (one arm per case, no guard); `us40` (a case type
-    with a designation on an owner place) is VIB005 everywhere. N20 (open): a linear payload matched from a call by
+    with a designation on an owner place) is VIB005 everywhere. N20 (not yet fixed on pre8): a linear payload matched from a call by
     a switch with any `when` guard, a case tested twice or a `not` label (`us06`, `us07`, `us10`, `us22`, `us26`,
     `us27`, `us28`, `us44`, `us46`, `us51`) is {VIB001, VIB006} in the Analyzer and Stage-0 and accepted by self;
-    `us19` is {VIB001, VIB006} everywhere. The `*.pre9.txt` outputs are from candidate 6 pre9 (self-fix-v in): every
+    `us19` is {VIB001, VIB006} everywhere. The `*.pre9.txt` outputs are from candidate 6 pre9 (first N19 fix in): every
     non-linear probe agrees, and of the N20 group self now gives {VIB006} for the `not` forms (`us06`, `us07`, `us10`,
     `us19`, `us22`) and still accepts the others. The residual of N19 on pre9 has its own probes `r01`–`r12`
     (`*.pre9.txt`): self reports VIB001 on a later use of an owned `!Copy` place after a switch statement whose labels
     are all whole-union labels plus `default:` (`r01`, `r03`–`r05`, `r07`, `r08`), and agrees without the later use
     (`r02`), with a `Copy` payload (`r06`), in the expression form (`r09`), with `case NoneType:` instead of `default:`
-    (`r10`), with a variant arm (`r11`) or with `default:` alone (`r12`). On candidate 6 pre13 (`*.pre13.txt`, self-fix-w and roslyn-linear-switch
-    in) all 61 probes get the same result from all three and every accepted probe prints the managed output natively:
+    (`r10`), with a variant arm (`r11`) or with `default:` alone (`r12`). On candidate 6 pre13 (`*.pre13.txt`, with the N19 residual and
+    N20 fixed) all 61 probes get the same result from all three and every accepted probe prints the managed output natively:
     the residual probes are accepted everywhere, and the N20 group is exactly {VIB006} everywhere.
   * Switches over a linear union (release-7.1, decided root N20, CONFORMANCE.md §5.2 and §7 item 20):
     `probes/linear-switch/` holds 59 probes over `Option<R>`/`Result<R, int>` with `R : IDisposable`, named
@@ -121,7 +121,7 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
     (exactly VIB006, accept, or `equal`: the same IDs from all three for place scrutinees), `*.pre9.txt` the candidate 6
     pre9 output (`run --exec`) and `VERDICTS.tsv` the comparison: 41 as expected, 18 waiting on N20 (11 with Analyzer
     and Stage-0 {VIB001, VIB006} and self accepting the guarded or twice-tested forms, 7 with self {VIB006} for `not`).
-    On candidate 6 pre13 (`*.pre13.txt`, `VERDICTS.pre13.tsv`; roslyn-linear-switch and self-fix in) all 59 are as
+    On candidate 6 pre13 (`*.pre13.txt`, `VERDICTS.pre13.tsv`; N20 fixed) all 59 are as
     expected: 20 exactly {VIB006}, 18 accepted with equal native output, 21 with equal ID sets on a place scrutinee.
   * Slow native leg (release-7, CONFORMANCE.md §1): `to_03_slow_loop`, a valid 8-billion-iteration `ulong` loop that
     the managed run finishes in about 9 s and an `-O0` binary needs about 25 s for. Both native legs are reported as
@@ -185,19 +185,19 @@ tool (`Vibranium.Conformance.csproj` removes `corpus/**`). Scratch paths are rep
   candidate 6 pre5, with the Roslyn-side N16 fix and N16 set to `fixed`: no bucket in any of them (the activation
   run has the N16 shape and no `regression:N16`).
 * `c6p8-ci-default-seed1/`, `c6p8-ci-activation-seed1/` and `c6p8-ci-soundness-seed1/` are the release-7.1 `ci`
-  gates on candidate 6 pre8 (before roslyn-assign-value-cascade and self-fix-v; CONFORMANCE.md §6.19, §6.20). Every
+  gates on candidate 6 pre8 (before the N17, N18 and first N19 fixes; CONFORMANCE.md §6.19, §6.20). Every
   bucket is attributed: default 8 `new:N19`; activation 10 `new:N17`, 1 `new:N18` and 7 `new:N19`; soundness 11
   `new:N19` (output mismatches, two self loops kept unminimized as `run-timeout`, one ASan report). The release-7.1
   streams differ from release-7's in every profile (`UnionSwitch`). Their `report.md` was rendered with the statuses
-  of that run; re-rendered with the final `known-roots.json`, the N17 and N18 buckets show as `regression:` and the
-  N19 buckets as `known:N19`.
+  of that run; re-rendered with the final `known-roots.json`, the N17, N18 and N19 buckets show as
+  `regression:`.
 * `c6p9-ci-default-seed1/`, `c6p9-ci-activation-seed1/` and `c6p9-ci-soundness-seed1/` are the same gates on
-  candidate 6 pre9 (roslyn-assign-value-cascade, self-fix-s and self-fix-v in; CONFORMANCE.md §6.21): default 1 and
+  candidate 6 pre9 (with those fixes; CONFORMANCE.md §6.21): default 1 and
   activation 2 `known:N19` buckets, all the residual (self VIB001 on a later use of the place after
   `case not NoneType: .. default: ..`); soundness has no bucket (80 programs run at `-O0` and `-O3` under ASan/LSan);
   no N17 or N18 bucket.
 * `c6p13-ci-default-seed1/`, `c6p13-ci-activation-seed1/` and `c6p13-ci-soundness-seed1/` are the same gates on
-  candidate 6 pre13 (self-fix-w, roslyn-linear-switch and self-fix-o in; release-7.2, CONFORMANCE.md §6.22): no
+  candidate 6 pre13 (with the N19 residual and N20 fixed; release-7.2, CONFORMANCE.md §6.22): no
   bucket in any of them (65, 40 and 80 programs run natively; the soundness ones at `-O0` and `-O3` under ASan/LSan).
 * `c6-default-7700/`, `c6-activation-7701/` and `c6-soundness-7702/` are the release-7 root-finding campaign on
   candidate 6 (pre1, before the N16 fix; CONFORMANCE.md §6.18): 40,000, 35,000 and 25,000 programs with execution, 6
@@ -214,4 +214,4 @@ the default, extended and soundness streams are unchanged.
 
 To re-run a bucket: `eng/conformance/run-conformance.sh run eng/conformance/corpus/<run>/buckets/<id>/min.cs --exec`
 (for activation buckets add `--tags` with the `minTags` of `info.json`, so the expectation oracle runs).
-To regenerate the original program: `eng/conformance/run-conformance.sh replay --seed <seed> --index <index> --exec`, with the seed and index from `info.json` (add `--profile <profile>` from `info.json` for extended and activation runs).
+To regenerate the original program: `eng/conformance/run-conformance.sh replay --seed <seed> --index <index> --exec`, with the seed and index from `info.json` (add `--profile <profile>` from `info.json` for runs of a profile other than the default).

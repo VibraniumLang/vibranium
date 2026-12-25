@@ -1,20 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
-using System.Text;
 using System.Threading.Tasks;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analysis;
 using Vibranium.Compiler.Core;
-using Vibranium.Analyzer;
-using Vibranium.Backend.Llvm;
-using Vibranium.Cli;
-using Vibranium.Frontend.Roslyn;
 using Xunit;
 
 namespace Vibranium.Tests;
@@ -888,109 +876,5 @@ public sealed class Round12N141Tests
     [Theory]
     [MemberData(nameof(SoundRows))]
     public Task SoundRows_Stage0AndAnalyzerAcceptWithNativeParity(string shape, string source, string expectedOut) =>
-        AssertStage0CleanAsync(shape, source, expectedOut);
-
-    // Copy of Round12N139N138Tests.AssertStage0CleanAsync and RunProcess (private there), so that this file stays standalone:
-    // no C# diagnostics; Stage-0 and the Analyzer accept; the managed run gives the expected exit, stdout and stderr;
-    // `opt-18 -passes=verify` exits 0; clang-18 -O0 and -O3 with -fsanitize=address,leak, run with
-    // ASAN_OPTIONS=detect_leaks=1:halt_on_error=1, equal the managed run. vib-self is deliberately not run (see the header).
-    private static async Task AssertStage0CleanAsync(
-        string shape,
-        string source,
-        string expectedOut,
-        int expectedExit = 0,
-        string expectedErr = "")
-    {
-        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r12-n141-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(temp);
-        try
-        {
-            string src = Path.Combine(Round11AuditAssertions.RepoRoot, "src");
-            string path = Path.Combine(temp, "Program.cs");
-            File.WriteAllText(path, source, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-            var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round12N141", includeStd: true, sysroot: src);
-            var csharp = compilation.GetDiagnostics().Where(d => d.Severity >= DiagnosticSeverity.Warning).ToArray();
-            Assert.True(csharp.Length == 0, $"{shape}: unexpected C# diagnostics:\n" + string.Join("\n", csharp.Select(d => d.ToString())));
-
-            var stage0Diags = VibraniumFrontend.CompileAndCheck(compilation).Diagnostics;
-            Assert.True(stage0Diags.Count == 0, $"{shape}: Stage-0 rejected:\n" + string.Join("\n", stage0Diags.Select(d => d.ToString())));
-
-            var analyzerDiags = await compilation
-                .WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer()))
-                .GetAnalyzerDiagnosticsAsync();
-            Assert.True(analyzerDiags.Length == 0, $"{shape}: Analyzer rejected:\n" + string.Join("\n", analyzerDiags.Select(d => d.ToString())));
-
-            string managedDll = Path.Combine(temp, "Round12N141Managed.dll");
-            string bootstrap = Path.Combine(src, "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap),
-                new CSharpParseOptions(LanguageVersion.CSharp15),
-                path: bootstrap));
-            var emit = managedCompilation.Emit(managedDll);
-            Assert.True(emit.Success, $"{shape}: managed emit failed:\n" + string.Join("\n", emit.Diagnostics));
-
-            File.Copy(typeof(Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round12N141Managed.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
-
-            var managed = RunProcess(Round11AuditAssertions.DotnetExe, withAsan: false, managedDll);
-            Assert.True(managed == (expectedExit, expectedOut, expectedErr),
-                $"{shape}: managed output mismatch\nexpected: exit={expectedExit} out=[{expectedOut}] err=[{expectedErr}]\nactual:   exit={managed.Exit} out=[{managed.Out}] err=[{managed.Err}]");
-
-            var stage0Ir = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
-            Assert.True(stage0Ir.Success && stage0Ir.LlvmIr is not null, $"{shape}: Stage-0 emit-ll failed:\n" + string.Join("\n", stage0Ir.Errors));
-
-            string irPath = Path.Combine(temp, "stage0.ll");
-            File.WriteAllText(irPath, stage0Ir.LlvmIr, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-            var verify = RunProcess("opt-18", withAsan: false, "-passes=verify", "-disable-output", irPath);
-            Assert.True(verify.Exit == 0, $"{shape}: opt-18 verify failed:\n{verify.Err}");
-
-            foreach (string optimization in new[] { "-O0", "-O3" })
-            {
-                string native = Path.Combine(temp, $"native{optimization}");
-                var build = RunProcess("clang-18", withAsan: false, optimization, irPath, "-o", native, "-fsanitize=address,leak");
-                Assert.True(build.Exit == 0, $"{shape}: clang-18 {optimization} failed:\n{build.Err}");
-
-                var actual = RunProcess(native, withAsan: true);
-                Assert.True(actual == managed,
-                    $"{shape}: native {optimization} ASan/LSan differs from managed:\nmanaged: exit={managed.Exit} out=[{managed.Out}] err=[{managed.Err}]\nnative:  exit={actual.Exit} out=[{actual.Out}] err=[{actual.Err}]");
-            }
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
-    }
-
-    private static (int Exit, string Out, string Err) RunProcess(string command, bool withAsan, params string[] args)
-    {
-        var start = new ProcessStartInfo(command)
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        if (withAsan)
-        {
-            start.Environment["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1";
-        }
-        foreach (string arg in args)
-        {
-            start.ArgumentList.Add(arg);
-        }
-        using var process = Process.Start(start)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(120000))
-        {
-            process.Kill(entireProcessTree: true);
-            process.WaitForExit();
-            Assert.Fail($"{command} exceeded 120 seconds.");
-        }
-        return (process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
-    }
+        Stage0Parity.AssertCleanAsync(shape, source, expectedOut);
 }

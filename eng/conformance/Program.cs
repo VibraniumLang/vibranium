@@ -35,8 +35,9 @@ if (mode is "help" or "--help")
           fuzz            --seed S --count N | --minutes M  [--workers 4] [--out DIR] [--exec-rate 0.5] [--asan-rate 0.05]
                           [--profile default|extended|activation|soundness]  extended adds Span/Option-slot/[Mut]/UTF-8/Std anchors;
                                                             activation adds call-activation, view-return, conditional
-                                                            temporary, float->nint, Std append, C5-C9 and generated-code
-                                                            anchors with the vib-reject expectation oracle
+                                                            temporary, float->integer, Std append, moved-view, C5-C9
+                                                            and generated-code anchors with the vib-reject
+                                                            expectation oracle
                           [--self inproc|process] [--reduce-budget 250] [--reduce-budget-exec 80] [--max-min 6] [--roots FILE]
                           [--fail-on none|new|open|any]     exit 1 when such buckets exist (CI gate)
                           [--no-exec]                       frontend checks only: no native build or run (any profile)
@@ -169,6 +170,11 @@ switch (mode)
     }
     case "matrix":
     {
+        if (!Engine.BannedWrongIdsSelfTest())
+        {
+            Console.Error.WriteLine("matrix: the banned-wrong-id self-test failed");
+            return 1;
+        }
         using var self = new SelfOracle(tc, true);
         var engine = new Engine(tc, new SdkOracle(tc), new Stage0Oracle(tc), self, Path.Combine(work, "w"));
         var rows = MatrixProbes.Rows.Select(r => (Tag: r.Tag, Expected: Features.Expected.TryGetValue(r.Tag, out var e) ? string.Join("|", e) : "accept", r.Source))
@@ -217,6 +223,10 @@ switch (mode)
                 if (got.Any(g => g == "accept" || !g.Split(',').Any(want.Contains)))
                 {
                     return "violation";
+                }
+                if (!want.Any(w => got.All(g => g.Split(',').Contains(w))))
+                {
+                    return "violation"; // every frontend rejects, but they share no expected ID
                 }
                 return got.All(g => g.Split(',').All(want.Contains)) ? "OK" : "OK*";
             }
