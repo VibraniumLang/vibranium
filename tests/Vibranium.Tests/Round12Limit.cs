@@ -96,8 +96,8 @@ internal static class Round12Limit
             Assert.True(step.Succeeded && quiet, $"{line}\nExpected exit 0 and no diagnostics.\n{step.Command}\n{step.Streams}");
         });
 
-    // Reject row: that diagnostic within the deadline, not a crash and not a hang. A use of the refused type may add
-    // follow-on lines, which must be VIB000 as well.
+    // Reject row: that diagnostic within the deadline, not a crash and not a hang. vib-self may add
+    // that a member of the refused type does not resolve; any other line, an internal error included, fails the row.
     internal static void Reject(ITestOutputHelper output, string profile, string compiler, string message) =>
         InTemp(profile, (temp, path, counts, _) =>
         {
@@ -106,11 +106,12 @@ internal static class Round12Limit
             var reported = $"{step.Out}\n{step.Err}".Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Where(text => !text.StartsWith("phase:", StringComparison.Ordinal))
                 .ToArray();
-            bool only = reported.All(text => text.Contains("VIB000", StringComparison.Ordinal))
-                && reported.Any(text => text.Contains(message, StringComparison.Ordinal));
+            bool only = reported.Any(text => text.Contains(message, StringComparison.Ordinal))
+                && reported.All(text => text.Contains("VIB000", StringComparison.Ordinal)
+                    && (text.Contains(message, StringComparison.Ordinal) || text.Contains("inaccessible member access", StringComparison.Ordinal)));
             bool finished = compiler != "analyzer" || step.Out.Contains(AnalyzerDone, StringComparison.Ordinal);
             Assert.True(!step.TimedOut && step.Exit == 1 && only && finished,
-                $"{line}\nExpected exit 1, '{message}' and nothing but VIB000.\n{step.Command}\n{step.Streams}");
+                $"{line}\nExpected exit 1 and VIB000 with '{message}', with no other line than a member access that does not resolve.\n{step.Command}\n{step.Streams}");
         });
 
     // Execution row: the .NET run and the Stage-0 and vib-self native binaries all print the expected output. All three
