@@ -14,25 +14,27 @@ concurrency:
 
 jobs:
   trial:
-    name: "Trial ${{ matrix.profile }}"
+    name: "Trial ${{ matrix.profile }} ${{ matrix.seed }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        profile: [default, activation, soundness]
+        profile: [default, activation, soundness, extended]
+        seed: ["101", "202"]
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-toolchain
       - name: Fuzz
         env:
           CONF_FAIL_ON: open
-          CONF_COUNT: "900"
+          CONF_COUNT: "3000"
+          CONF_SEED: "${{ matrix.seed }}"
           CONF_PROFILE: "${{ matrix.profile }}"
           CONF_OUT: "${{ runner.temp }}/out"
         run: ./eng/conformance/run-conformance.sh ci
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: "gen-${{ matrix.profile }}"
+          name: "gen-${{ matrix.profile }}-${{ matrix.seed }}"
           path: "${{ runner.temp }}/out"
