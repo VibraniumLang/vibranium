@@ -1,0 +1,26 @@
+name: Evidence Replay
+on:
+  push:
+    branches:
+      - "tmp/replay*"
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-toolchain
+      - name: Replay
+        run: |
+          mkdir -p "$RUNNER_TEMP/replay"
+          one() { ./eng/conformance/run-conformance.sh replay --seed "$1" --index "$2" --profile extended --exec --asan > "$RUNNER_TEMP/replay/$2.txt" 2>&1 || true; export CONF_SKIP_BUILD=1; }
+          one 6000644098006300789 6359
+          one 5843594945467200309 5106
+          one 5843594945467200309 2666
+          one 4892676730022081803 1481
+      - uses: actions/upload-artifact@v7
+        with:
+          name: replay
+          path: "${{ runner.temp }}/replay"
