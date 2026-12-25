@@ -173,7 +173,7 @@ public sealed class Round12SelfRefCycleConservativeTests
         int local = Assert.Single(Enumerable.Range(0, body.LocalCount), i => mir.Locals[body.LocalStart + i].NameId == r);
         // Only Run allocates: 0 is `padding`, and `view`'s allocation must share r's number.
         Assert.Equal(new[] { 0, local }, mir.Insts.AsReadOnlySpan().ToArray()
-            .Where(i => i.Op == MirOp.StackSpan).Select(i => i.C).Order().ToArray());
+            .Where(i => i.Op == MirOp.StackSpan).Select(i => i.C).ToArray());
         await Round12SwitchGuardBorrowTests.AssertRoslynIdsAsync("stack-allocation-id-collision", source, "VIB003");
         SelfRefCycleParity.AssertSelfIds("stack-allocation-id-collision", source, "VIB003");
     }

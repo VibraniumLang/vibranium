@@ -8,5 +8,4 @@
 # Empty on candidate c6 (tree6 pre14). The c6 replay (run on pre12, whose vib-self sources and native stage2 are
 # the same as pre14's) rejects, on managed and native self, all 7,658 C#-invalid programs that campaigns 3-5, their
 # repros, the frozen sets and the hand shapes contain; every top-level corpus file is rejected, and the CI gate runs
-# without --known-open. Shapes from campaign-6 that self still accepts (N1-N5) wait in corpus/pending/, which is not
-# gated, until their fixes land; they are not listed here, so new shapes of their keys still fail the gate.
+# without --known-open. The campaign-6 shapes (N1-N5) are fixed since and gated in corpus/.

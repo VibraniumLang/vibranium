@@ -1530,7 +1530,9 @@ public static class FuncLowerer
         in TypeTable types,
         ref DiagnosticBag diags)
     {
-        if (exprId < 0 || fctx.ThisLocalId < 0 || fctx.IsCtor || fctx.OwnerTypeId < 0)
+        // A field initializer names a captured parameter as the primary constructor's parameter local;
+        // other members reach it as a field through `this`.
+        if (exprId < 0 || fctx.OwnerTypeId < 0 || (!fctx.InFieldInitializer && (fctx.ThisLocalId < 0 || fctx.IsCtor)))
         {
             return;
         }
@@ -1540,7 +1542,7 @@ public static class FuncLowerer
             return;
         }
         int lid = fctx.FindVar(n.A, out bool isConst, out _, out _);
-        if (lid >= 0 || isConst)
+        if (isConst || (lid >= 0 && (!fctx.InFieldInitializer || (fctx.Locals[lid].Flags & MirLocalFlags.IsParam) == 0)))
         {
             return;
         }
@@ -1868,7 +1870,7 @@ public static class FuncLowerer
                         int retInnerExpr = (ast.Nodes[n.A].Kind == AstKind.ExprUnary && (TokKind)ast.Nodes[n.A].A == TokKind.KwRef) ? ast.Nodes[n.A].B : n.A;
                         CheckNotDirectCapturedPrimaryParamWrite(retInnerExpr, "Cannot return mutable reference to a captured primary-constructor parameter."u8, in fctx, in ast, in ta, in types, ref diags);
                     }
-                    int retPl = LowerPlace(n.A, fctx.ReturnRefMut, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                    int retPl = LowerRefBindingSource(n.A, fctx.ReturnRefMut, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                     CheckSourceReferencePlace(retPl, fctx.ReturnTypeId, fctx.ReturnRefMut, tokIdx, in fctx, in ta, in types, in mir, ref diags);
                     EmitScopeExitsDownTo(1, tokIdx, ref fctx, ref mir);
                     fctx.Terminate(new MirTerm(MirTermKind.Return, -1, retPl, 0, 0, 0, 0, tokIdx));
@@ -3994,7 +3996,7 @@ public static class FuncLowerer
                 int refInner = (ast.Nodes[initExpr].Kind == AstKind.ExprUnary && (TokKind)ast.Nodes[initExpr].A == TokKind.KwRef) ? ast.Nodes[initExpr].B : initExpr;
                 CheckNotDirectCapturedPrimaryParamWrite(refInner, "Cannot take mutable reference to a captured primary-constructor parameter."u8, in fctx, in ast, in ta, in types, ref diags);
             }
-            int targetPl = LowerPlace(initExpr, isMut, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int targetPl = LowerRefBindingSource(initExpr, isMut, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int targetType = mir.Places[targetPl].TypeId;
             CheckSourceReferencePlace(targetPl, declaredRefType, isMut, tokIdx, in fctx, in ta, in types, in mir, ref diags);
             if (types.IsView(targetType))
@@ -4850,6 +4852,30 @@ public static class FuncLowerer
     private static bool IsPayloadMember(in TypeInfo wrapper, int member, in BinderCtx bctx) =>
         ((wrapper.Kind == TypeKinds.SomeWrap || wrapper.Kind == TypeKinds.OkWrap) && member == bctx.IdValue) ||
         (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
+
+    // The source of a ref local or ref return. A Core wrapper is laid out as its payload, so `ref s.Value` is the
+    // wrapper's own storage typed as the payload. Every other source is an ordinary place.
+    private static int LowerRefBindingSource(int exprId, bool isMut, ref FuncLowerCtx fctx, in AstArena ast,
+        in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir, ref DiagnosticBag diags)
+    {
+        AstNode n = ast.Nodes[exprId];
+        if (n.Kind == AstKind.ExprUnary && n.C == 0 && (TokKind)n.A == TokKind.KwRef) n = ast.Nodes[n.B];
+        if (!isMut && n.Kind == AstKind.ExprMember && (n.B == bctx.IdValue || n.B == bctx.IdError) &&
+            IsPlaceExpression(n.A, in ast, in fctx, in types))
+        {
+            int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+            TypeInfo wrapper = types.Items[wrapperType];
+            if (IsPayloadMember(in wrapper, n.B, in bctx))
+            {
+                int basePl = LowerPlace(n.A, false, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+                MirPlace bp = mir.Places[basePl];
+                var projs = new Vec<MirProj>(bp.ProjCount);
+                for (int i = 0; i < bp.ProjCount; i++) projs.Push(mir.Projs[bp.ProjStart + i]);
+                return mir.AddPlace(bp.LocalId, projs.AsReadOnlySpan(), wrapper.A);
+            }
+        }
+        return LowerPlace(exprId, isMut, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+    }
 
     // Like parentheses, an unchecked expression does not change the inner expression's value category.
     // A lowering path that peels it must keep its overflow context while evaluating the inner expression.
@@ -8755,15 +8781,13 @@ public static class FuncLowerer
 
     // In `Color.X`, where a value `Color` has the type `Color`, only a static member or nested type X
     // means the type. Anything else, an extension method included, is called on the value.
-    private static bool NamesStaticMember(int nameId, int declId, in AstArena ast, in Interner names)
+    private static bool NamesStaticMember(int nameId, int declId, int callerOwner, in AstArena ast, in Interner names, in BinderCtx bctx)
     {
+        // Without a member name, as in a type test, the name stays the type.
+        if (nameId < 0) return true;
         if (DeclBinder.FindOwnerMember(nameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone)
-            return !DeclBinder.HasInstanceMember(nameId, declId, in ast, in names);
-        for (int t = 0; t < ast.Types.Count; t++)
-        {
-            if (ast.Types[t].OwnerDeclId == declId && ast.Types[t].NameId == nameId) return true;
-        }
-        return false;
+            return !DeclBinder.HasInstanceMember(nameId, declId, callerOwner, in ast, in names, in bctx);
+        return ast.GenericNestedTypes.Get(AstArena.NestedTypeKey(declId, nameId)).IsSome;
     }
 
     private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1);
@@ -8913,7 +8937,7 @@ public static class FuncLowerer
             if ((svti.Kind == TypeKinds.Enum || svti.Kind == TypeKinds.Struct || svti.Kind == TypeKinds.Class) && svti.C == 0)
             {
                 int candDecl = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (candDecl >= 0 && candDecl == svti.A && NamesStaticMember(memberHintNameId, candDecl, in ast, in names))
+                if (candDecl >= 0 && candDecl == svti.A && NamesStaticMember(memberHintNameId, candDecl, curOwner, in ast, in names, in bctx))
                 {
                     declId = candDecl;
                     concreteTypeId = shadowVarTid;
@@ -8938,10 +8962,12 @@ public static class FuncLowerer
         if (selected >= 0)
         {
             if (DeclBinder.ValueHidesTypeName(n.A, selected, in ast, in names, in bctx)) return false;
-            if (memberHintNameId >= 0 && DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind == DeclBinder.MemberProperty)
+            // A property or constant declared with its own type's name is that type only for a static member.
+            int kind = DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind;
+            if (memberHintNameId >= 0 && (kind == DeclBinder.MemberProperty || kind == DeclBinder.MemberField))
             {
                 int namesake = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (namesake >= 0 && !NamesStaticMember(memberHintNameId, namesake, in ast, in names)) return false;
+                if (namesake >= 0 && !NamesStaticMember(memberHintNameId, namesake, curOwner, in ast, in names, in bctx)) return false;
             }
         }
 
@@ -9374,10 +9400,17 @@ public static class FuncLowerer
                     seenKeys.Push(key);
                     int prevCount = tierCands.Count;
                     CollectTypeMethodCandidates(stDeclId, calleeNameId, allowInstance: false, allowStatic: true, isCtor: false, ref fctx, in ast, in bctx, ref tierCands);
+                    // `using static` imports no extension method under its simple name.
+                    int kept = prevCount;
                     for (int c = prevCount; c < tierCands.Count; c++)
                     {
+                        int candidate = tierCands[c];
+                        if ((ast.Funcs[candidate].Flags & DeclFlags.IsExtension) != 0) continue;
+                        tierCands[kept] = candidate;
+                        kept += 1;
                         tierOwnerTids.Push(ast.Types[stDeclId].TypeParamCount > 0 ? stTid : -1);
                     }
+                    tierCands.Truncate(kept);
                 }
                 else if (!seenPrelude && bk == 3 && bctx.UsingBoundId[uIdx] == BuiltinStaticIds.Prelude)
                 {
@@ -12140,6 +12173,12 @@ public static class FuncLowerer
         // Option / OptionRef / OptionMut properties (`IsSome`, `IsEmpty`)
         if (rti.Kind == TypeKinds.Option || rti.Kind == TypeKinds.OptionRef || rti.Kind == TypeKinds.OptionMut)
         {
+            // C# declares IsEmpty on Option<T> only.
+            if (rti.Kind != TypeKinds.Option && Bytes.Eq(names.Text(n.B), "IsEmpty"u8))
+            {
+                diags.ReportTok(VibCodes.Unsupported, tok, "'OptionRef<T>' and 'OptionMut<T>' have no 'IsEmpty' member (CS1061); use IsSome."u8);
+                return mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx));
+            }
             if (Bytes.Eq(names.Text(n.B), "IsSome"u8) || Bytes.Eq(names.Text(n.B), "IsEmpty"u8))
             {
                 int dstTmp = fctx.NewTemp(TypeIds.Bool, tokIdx, ref mir);
@@ -18174,7 +18213,7 @@ public static class FuncLowerer
             TypeInfo lti = types.Items[lhsT];
             if (lti.Kind == TypeKinds.Vec)
             {
-                CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
+                if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                 int vPl = LowerPlace(n.B, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 if (mir.Places[vPl].ProjCount > 0) ReportIfSourceValuePlace(vPl, tokIdx, in fctx, in ta, in mir, ref diags);
                 vPl = ReserveReceiverPlace(vPl, lhsT, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
@@ -18285,7 +18324,7 @@ public static class FuncLowerer
                 }
                 if (chosenFId >= 0)
                 {
-                    CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
+                    if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(n.B, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                     FuncDecl chosenFd = ast.Funcs[chosenFId];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(chosenFd, lhsT, in ast, in types, bctx.IdDispose);
                     bool useTwoPhase = recvMode == PassMode.ThisMut;
@@ -18441,7 +18480,7 @@ public static class FuncLowerer
                 }
                 if (idxSet >= 0)
                 {
-                    CheckNotDirectCapturedPrimaryParamWrite(idxNode.A, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
+                    if (!fctx.InFieldInitializer) CheckNotDirectCapturedPrimaryParamWrite(idxNode.A, "Cannot reassign captured primary-constructor parameter; declare an explicit mutable field instead."u8, in fctx, in ast, in ta, in types, ref diags);
                     FuncDecl setFd = ast.Funcs[idxSet];
                     PassMode recvMode = DeclBinder.GetReceiverPassMode(setFd, collT, in ast, in types, bctx.IdDispose);
                     bool setMut = recvMode == PassMode.ThisMut;
@@ -18834,7 +18873,7 @@ public static class FuncLowerer
             }
         }
         int diagBeforeRhs = diags.Items.Count;
-        int targetPl = LowerPlace(n.C, lhsIsMut, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        int targetPl = LowerRefBindingSource(n.C, lhsIsMut, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
         MirPlace rhsPlace = mir.Places[targetPl];
         int targetType = rhsPlace.TypeId;
         if (lhsIsMut) CheckSourceWritablePlace(targetPl, tokIdx, in fctx, in ta, in types, in mir, ref diags);
