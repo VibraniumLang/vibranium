@@ -8,16 +8,12 @@ using Xunit;
 namespace Vibranium.Tests;
 
 // N131/N138/N139: reuse the Stage-0 tables for vib-self. Accepted rows run natively with ASan/LSan at -O0 and -O3;
-// rejected rows compare exact distinct diagnostic ID sets. Overrides pin known divergences: N130 cursor rebinding,
-// subset cuts, and diagnostic-set differences on programs both frontends reject.
+// rejected rows compare exact distinct diagnostic ID sets. Overrides pin known divergences: subset cuts and
+// diagnostic-set differences on programs both frontends reject.
 internal static class SelfOutLeakParity
 {
     internal static readonly (string Shape, string Ids)[] Overrides =
     [
-        ("a23-cur-assign-new", "VIB004"),      // N130: rebind the cursor to a new value.
-        ("a25-cur-assign-call", "VIB004"),     // N130: rebind the cursor from a call.
-        ("a53-rvcur-assign-new", "VIB004"),    // N130: rebind the rvalue cursor to a new value.
-        ("q1k-assign-re-out-other", "VIB004"), // N130: rebind the cursor from a call with a disjoint out.
         ("lin01-linear-out-param", "VIB000"),  // Pre-existing vib-self subset cut; Stage-0 also reports VIB006.
         ("p68-later-interp-string", "VIB000"), // Pre-existing vib-self subset cut; Stage-0 also reports VIB004.
         ("c08b-n90-in-copy-out-self", "VIB000"),          // Subset cut: `in` argument from a temporary; Stage-0 VIB002.
@@ -127,7 +123,8 @@ public sealed class Round12SelfN139N138RejectTests
     public static IEnumerable<object[]> Rows() => SelfOutLeakParity.Ids(
         Round12N139N138Tests.RefOnCursorBindingWithLaterArgsRows()
             .Concat(Round12N139N138Tests.UnchangedRejectRows())
-            .Concat(Round12N139N138Tests.LargerDiagnosticSetRows()),
+            .Concat(Round12N139N138Tests.LargerDiagnosticSetRows())
+            .Concat(Round12N139N138Tests.CursorReassignmentRows()),
         Round12N139N138Tests.CursorBindingControlRows());
 
     [Theory]
@@ -139,9 +136,6 @@ public sealed class Round12SelfN139N138RejectTests
     {
         (string Shape, string Ids)[] expected =
         [
-            ("a23-cur-assign-new", "VIB004"),
-            ("a25-cur-assign-call", "VIB004"),
-            ("a53-rvcur-assign-new", "VIB004"),
             ("c08-n90-wrap-copy-out-self", "VIB002,VIB003"),
             ("c08b-n90-in-copy-out-self", "VIB000"),
             ("e09-overlap-out-vec-as-rospan", "VIB002,VIB003"),
@@ -152,7 +146,6 @@ public sealed class Round12SelfN139N138RejectTests
             ("lin01-linear-out-param", "VIB000"),
             ("neg11-outvar-out-tail-cond", "VIB002"),
             ("p68-later-interp-string", "VIB000"),
-            ("q1k-assign-re-out-other", "VIB004"),
         ];
         Assert.Equal(expected, SelfOutLeakParity.Overrides.OrderBy(row => row.Shape, StringComparer.Ordinal).ToArray());
         var reEmittedAccepts = Round12N139N138Tests.CursorBindingControlRows()
@@ -163,9 +156,9 @@ public sealed class Round12SelfN139N138RejectTests
         var rejects = Round12OutLeakTests.RejectRows()
             .Concat(Round12N139N138Tests.RefOnCursorBindingWithLaterArgsRows())
             .Concat(Round12N139N138Tests.UnchangedRejectRows())
-            .Concat(Round12N139N138Tests.LargerDiagnosticSetRows());
-        string[] acceptedOnStage0 = ["a23-cur-assign-new", "a25-cur-assign-call", "a53-rvcur-assign-new",
-            "h05-n90-in-arg-out-other-box", "q1k-assign-re-out-other"];
+            .Concat(Round12N139N138Tests.LargerDiagnosticSetRows())
+            .Concat(Round12N139N138Tests.CursorReassignmentRows());
+        string[] acceptedOnStage0 = ["h05-n90-in-arg-out-other-box"];
         foreach ((string shape, string ids) in SelfOutLeakParity.Overrides)
         {
             Assert.DoesNotContain(otherAccepts, row => (string)row[0] == shape);

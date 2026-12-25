@@ -214,6 +214,7 @@ public sealed class Round12LimitBoundsTests
     [Theory]
     [InlineData("Vec<int> v = [1];\nforeach (ref long x in v.AsSpan()) WriteLine(x);\n", "requires the exact element type")]
     [InlineData("double d = 1.0e+999999999999;\nWriteLine((long)d);\n", "error VIB000")]
+    [InlineData("WriteLine(Sub(b: 1, a: 2));\nstatic int Sub(int a, int b) => a - b;\n", "Named arguments out of parameter order")]
     public void SelfStillRejectsWithoutOutput(string source, string message)
     {
         string temp = Directory.CreateTempSubdirectory("vibranium-limit-reject-").FullName;
@@ -267,6 +268,49 @@ public sealed class Round12LimitBoundsTests
         source.Append($"        WriteLine(s{string.Concat(Enumerable.Repeat(".a", doublings))}.x);\n    }}\n}}\n");
         return source.ToString();
     }
+
+    // 10,000 statements with operators are one block of about 60,000 instructions and 50,000 locals, too many for
+    // a liveness table of instructions x locals. In the second row the borrow taken before them is used after them.
+    [Theory]
+    [InlineData("return x;", 0, "")]
+    [InlineData("return x + first;", 1, "error VIB003: Cannot mutate value while borrowed.")]
+    public void SelfChecksTenThousandStatementsWithOperators(string end, int exit, string diagnostic)
+    {
+        var source = new StringBuilder("WriteLine(F(1));\nstatic int F(int x)\n{\n    int y = 1;\n    ref int first = ref y;\n    y = 2;\n");
+        for (int i = 0; i < 9_999; i++) source.Append("    x += (x ^ 5) * 3 + 1;\n");
+        source.Append($"    {end}\n}}\n");
+        string temp = Directory.CreateTempSubdirectory("vibranium-limit-long-").FullName;
+        try
+        {
+            string path = Path.Combine(temp, "Program.cs");
+            File.WriteAllText(path, source.ToString());
+            foreach (var (_, command, prefix) in LimitBounds.Drivers())
+            {
+                var run = Round12RuleWitness.Run(command, null, [.. prefix, "check", path, "--sysroot", LimitBounds.Src]);
+                Assert.True(run.Exit == exit, run.Err);
+                Assert.Equal("", run.Out);
+                Assert.Contains(diagnostic, run.Err, StringComparison.Ordinal);
+                Assert.Equal(exit, Regex.Matches(run.Err, @"VIB\d{3}").Count);
+                if (exit == 0) Assert.Equal("", run.Err);
+                else Assert.Contains("Program.cs(6,", run.Err, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    // The call marks `s` as used while it runs. A mark that outlived the call would make Add see a live borrow.
+    [Fact]
+    public Task ACallsLivenessMarksEndWithTheCall() => Round12RuleWitness.AcceptAsync("""
+        Vec<int> v = [1, 2];
+        ReadOnlySpan<int> s = v.AsReadOnlySpan();
+        Use(s);
+        v.Add(3);
+        WriteLine(v.Count);
+        static void Use(ReadOnlySpan<int> view) => WriteLine(view[0]);
+        """, "1\n3\n");
 
     // `build` stops with the limit alone on stderr, does not run the C compiler and leaves existing files at both
     // output paths as they were. The small twin builds both with clang-18.
@@ -552,26 +596,23 @@ public sealed class Round12LimitProbeTests
     [Fact]
     public void DenseTableLengthsAreCheckedInSixtyFourBits()
     {
-        Assert.Equal(46340 * 46340, OwnershipChecker.DenseLength(46340, 46340, false));
-        Assert.Equal(0, OwnershipChecker.DenseLength(0, int.MaxValue, false));
-        Assert.Equal(int.MaxValue, OwnershipChecker.DenseLength(1, int.MaxValue, false));
-        Assert.Equal(6, OwnershipChecker.DenseLength(2, 2, true));
+        Assert.Equal(46340 * 46340, OwnershipChecker.DenseLength(46340, 46340));
+        Assert.Equal(0, OwnershipChecker.DenseLength(0, int.MaxValue));
+        Assert.Equal(int.MaxValue, OwnershipChecker.DenseLength(1, int.MaxValue));
         // 65536 x 65536 wraps to zero in 32 bits.
-        foreach (var (rows, width, tail) in new[] { (46341, 46341, false), (65536, 65536, false), (int.MaxValue, 1, true), (-1, 1, false), (1, -1, false) })
+        foreach (var (rows, width) in new[] { (46341, 46341), (65536, 65536), (-1, 1), (1, -1) })
         {
-            Assert.Equal(LimitBounds.Method, PanicMessage(() => OwnershipChecker.DenseLength(rows, width, tail)));
+            Assert.Equal(LimitBounds.Method, PanicMessage(() => OwnershipChecker.DenseLength(rows, width)));
         }
     }
 
-    // CheckFunction's first table is blocks x locals. Two later ones can pass int.MaxValue while it stays small:
-    // blocks x initialization slots (one struct local with 50,000 fields) and one block's instructions plus one x
-    // locals. The move pass's own blocks x locals table repeats the first product, so no input passes the first
-    // check and fails that one.
+    // CheckFunction's first table is blocks x locals. A later one can pass int.MaxValue while it stays small:
+    // blocks x initialization slots (one struct local with 50,000 fields). The move pass's own blocks x locals
+    // table repeats the first product, so no input passes the first check and fails that one.
     [Theory]
-    [InlineData(50_000, 50_000, 0, 0)]
-    [InlineData(50_000, 1, 0, 50_000)]
-    [InlineData(1, 50_000, 50_000, 0)]
-    public void OversizedCheckerTablesStop(int blocks, int locals, int instructions, int fields)
+    [InlineData(50_000, 50_000, 0)]
+    [InlineData(50_000, 1, 50_000)]
+    public void OversizedCheckerTablesStop(int blocks, int locals, int fields)
     {
         var ast = new AstArena(1);
         ast.Funcs.Push(default);
@@ -581,9 +622,8 @@ public sealed class Round12LimitProbeTests
         var mir = new MirModuleArena(8);
         mir.FuncInstances.Push(new FuncInstance(0, -1, 0, 0, 0, 0, TypeIds.Void, 0, -1));
         for (int i = 0; i < locals; i++) mir.Locals.Push(new MirLocal(-1, local, PassMode.ByValue, 0, 0));
-        for (int i = 0; i < instructions; i++) mir.Insts.Push(new MirInst(MirOp.KeepBorrowAlive, -1, -1, 0, 0, 0, 0, 0, 0, 0));
         var end = new MirTerm(MirTermKind.Return, -1, -1, 0, 0, 0, 0, 0);
-        for (int i = 0; i < blocks; i++) mir.Blocks.Push(new MirBlock(0, instructions, end));
+        for (int i = 0; i < blocks; i++) mir.Blocks.Push(new MirBlock(0, 0, end));
         var function = new MirFunc(0, 0, locals, 0, blocks, 0, 0);
         // The borrow pass reads a block's terminator token before the initialization table is sized.
         var tokens = new TokenArena(1);

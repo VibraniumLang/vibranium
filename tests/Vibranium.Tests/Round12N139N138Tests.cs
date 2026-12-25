@@ -1,16 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Vibranium.Analyzer;
-using Vibranium.Backend.Llvm;
 using Vibranium.Cli;
 using Vibranium.Frontend.Roslyn;
 using Xunit;
@@ -1002,34 +999,6 @@ public sealed class Round12N139N138Tests
             }
             """ + "\n" + SharedHelpers, "2\nTrue\n1\n", 0, ""];
 
-        yield return ["a23-cur-assign-new", """
-            Option<Box> o = Some(new Box(1));
-            var m = o.AsMut();
-            if (m is Some<Box>(var b))
-            {
-                b = new Box(7);
-                WriteLine(b.V);
-            }
-            WriteLine(o is Some<Box>(var z) ? z.V : -1);
-            """ + "\n" + SharedHelpers, "7\n1\n", 0, ""];
-
-        yield return ["a25-cur-assign-call", """
-            Option<Box> o = Some(new Box(1));
-            var m = o.AsMut();
-            if (m is Some<Box>(var b))
-            {
-                b = K.Mk(7);
-                WriteLine(b.V);
-            }
-            WriteLine(o is Some<Box>(var z) ? z.V : -1);
-            """ + "\n" + SharedHelpers, "7\n1\n", 0, ""];
-
-        yield return ["a53-rvcur-assign-new", """
-            Option<Box> o = Some(new Box(3));
-            if (o.AsMut() is Some<Box>(var b)) { b = new Box(7); WriteLine(b.V); }
-            WriteLine(o.Unwrap().V);
-            """ + "\n" + SharedHelpers, "7\n3\n", 0, ""];
-
         yield return ["g01-owned-rvalue-ref-later", """
             if (K.MkOpt(1) is Some<Box>(var b)) WriteLine(K.Rf(ref b, 2) + b.V);
             """ + "\n" + SharedHelpers, "11\n", 0, ""];
@@ -1091,8 +1060,39 @@ public sealed class Round12N139N138Tests
             WriteLine(s.M());
             struct S8(Box a) { public Box A = a; public long M() => K.Rf(ref A, 2); }
             """ + "\n" + SharedHelpers, "2\n", 0, ""];
+    }
 
-        // Rows added from the plan reviews (Opus P2-1 / P3-3, Fable F1 / F3 / F4); values measured by the reviewers and re-measured here.
+    // N130: assigning a cursor binding from a constructor, call or intrinsic is VIB004, like any other assignment.
+    public static IEnumerable<object[]> CursorReassignmentRows()
+    {
+        yield return ["a23-cur-assign-new", """
+            Option<Box> o = Some(new Box(1));
+            var m = o.AsMut();
+            if (m is Some<Box>(var b))
+            {
+                b = new Box(7);
+                WriteLine(b.V);
+            }
+            WriteLine(o is Some<Box>(var z) ? z.V : -1);
+            """ + "\n" + SharedHelpers, "VIB004@5:5"];
+
+        yield return ["a25-cur-assign-call", """
+            Option<Box> o = Some(new Box(1));
+            var m = o.AsMut();
+            if (m is Some<Box>(var b))
+            {
+                b = K.Mk(7);
+                WriteLine(b.V);
+            }
+            WriteLine(o is Some<Box>(var z) ? z.V : -1);
+            """ + "\n" + SharedHelpers, "VIB004@5:9"];
+
+        yield return ["a53-rvcur-assign-new", """
+            Option<Box> o = Some(new Box(3));
+            if (o.AsMut() is Some<Box>(var b)) { b = new Box(7); WriteLine(b.V); }
+            WriteLine(o.Unwrap().V);
+            """ + "\n" + SharedHelpers, "VIB004@2:38"];
+
         yield return ["q1k-assign-re-out-other", """
             Option<Box> o = Some(new Box(1));
             var spare = new Box(4);
@@ -1104,7 +1104,39 @@ public sealed class Round12N139N138Tests
                 WriteLine(b.V + t.V);
             }
             WriteLine(K.V(in o) + spare.V);
-            """ + "\n" + SharedHelpers, "5\n5\n", 0, ""];
+            """ + "\n" + SharedHelpers, "VIB004@7:9"];
+
+        yield return ["n130-cur-assign-intrinsic", """
+            Option<Box> o = Some(new Box(1));
+            Option<Box> spare = Some(new Box(7));
+            var m = o.AsMut();
+            if (m is Some<Box>(var b))
+            {
+                b = spare.Take().Unwrap();
+                WriteLine(b.V);
+            }
+            WriteLine(o is Some<Box>(var z) ? z.V : -1);
+            """ + "\n" + SharedHelpers, "VIB004@6:9"];
+    }
+
+    // N130 controls: an owned binding may be reassigned, and a cursor binding's fields may be written from a call.
+    public static IEnumerable<object[]> ReassignmentControlRows()
+    {
+        yield return ["n130-owned-assign-call", """
+            if (K.MkOpt(1) is Some<Box>(var b))
+            {
+                b = K.Mk(7);
+                WriteLine(b.V);
+            }
+            """ + "\n" + SharedHelpers, ""];
+
+        yield return ["n130-cur-field-from-call", """
+            Option<Box> o = Some(new Box(1));
+            var m = o.AsMut();
+            if (m is Some<Box>(var b)) b.V = Seven();
+            WriteLine(o is Some<Box>(var z) ? z.V : -1);
+            static int Seven() => 7;
+            """ + "\n" + SharedHelpers, ""];
     }
 
     // R1: N139 fixed rows, accepted on base and `VIB004` now at the `ref`/`out` argument.
@@ -1510,7 +1542,7 @@ public sealed class Round12N139N138Tests
                 WriteLine(K.Rf(ref b, 2) + b.V);
             }
             WriteLine(K.V(in o) + spare.V);
-            """ + "\n" + SharedHelpers, "VIB004@7:20"];
+            """ + "\n" + SharedHelpers, "VIB004@6:5 VIB004@7:20"];
 
         yield return ["xa17-refret-compound", """
             Option<Box> o = Some(new Box(1));
@@ -1532,7 +1564,7 @@ public sealed class Round12N139N138Tests
                 WriteLine(K.Rf(ref b, 2) + b.V);
             }
             WriteLine(o is Some<Box>(var z) ? z.V : -1);
-            """ + "\n" + SharedHelpers, "VIB004@6:20"];
+            """ + "\n" + SharedHelpers, "VIB004@5:5 VIB004@6:20"];
     }
 
     // R2 single-argument / last-position / out twins, R4 user ref locals, R5 assignment and move, R6 shared bindings, R7 N138 reject controls: unchanged.
@@ -1994,17 +2026,23 @@ public sealed class Round12N139N138Tests
     [Theory]
     [MemberData(nameof(SelfAssignFromOutFixedRows))]
     public Task SelfAssignFromOut_Stage0AsanLsanCleanAtO0AndO3(string shape, string source, string expectedOut, int expectedExit, string expectedErr) =>
-        AssertStage0CleanAsync(shape, source, expectedOut, expectedExit, expectedErr);
+        Stage0Parity.AssertCleanAsync(shape, source, expectedOut, expectedExit, expectedErr);
 
     [Theory]
     [MemberData(nameof(SelfAssignControlRows))]
     public Task SelfAssignControls_Stage0AsanLsanCleanAtO0AndO3(string shape, string source, string expectedOut, int expectedExit, string expectedErr) =>
-        AssertStage0CleanAsync(shape, source, expectedOut, expectedExit, expectedErr);
+        Stage0Parity.AssertCleanAsync(shape, source, expectedOut, expectedExit, expectedErr);
 
     [Theory]
     [MemberData(nameof(CursorBindingControlRows))]
     public Task CursorBindingControls_Stage0AsanLsanCleanAtO0AndO3(string shape, string source, string expectedOut, int expectedExit, string expectedErr) =>
-        AssertStage0CleanAsync(shape, source, expectedOut, expectedExit, expectedErr);
+        Stage0Parity.AssertCleanAsync(shape, source, expectedOut, expectedExit, expectedErr);
+
+    [Theory]
+    [MemberData(nameof(CursorReassignmentRows))]
+    [MemberData(nameof(ReassignmentControlRows))]
+    public Task CursorReassignment_Stage0AndAnalyzerMatch(string shape, string source, string expected) =>
+        AssertRoslynDiagnosticsAsync(shape, source, expected);
 
     [Theory]
     [MemberData(nameof(RefOnCursorBindingWithLaterArgsRows))]
@@ -2058,109 +2096,6 @@ public sealed class Round12N139N138Tests
         {
             Directory.Delete(dir, recursive: true);
         }
-    }
-
-    // Copy of Round12OutLeakTests.AssertStage0CleanAsync and RunProcess (private there): no C# diagnostics; Stage-0 and the
-    // Analyzer accept; the managed run gives the expected exit, stdout and stderr; `opt-18 -passes=verify` exits 0; clang-18
-    // -O0 and -O3 with -fsanitize=address,leak, run with ASAN_OPTIONS=detect_leaks=1:halt_on_error=1, equal the managed run.
-    private static async Task AssertStage0CleanAsync(
-        string shape,
-        string source,
-        string expectedOut,
-        int expectedExit = 0,
-        string expectedErr = "")
-    {
-        string temp = Path.Combine(Path.GetTempPath(), $"vibranium-r12-n139n138-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(temp);
-        try
-        {
-            string src = Path.Combine(Round11AuditAssertions.RepoRoot, "src");
-            string path = Path.Combine(temp, "Program.cs");
-            File.WriteAllText(path, source, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-            var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "Round12N139N138", includeStd: true, sysroot: src);
-            var csharp = compilation.GetDiagnostics().Where(d => d.Severity >= DiagnosticSeverity.Warning).ToArray();
-            Assert.True(csharp.Length == 0, $"{shape}: unexpected C# diagnostics:\n" + string.Join("\n", csharp.Select(d => d.ToString())));
-
-            var stage0Diags = VibraniumFrontend.CompileAndCheck(compilation).Diagnostics;
-            Assert.True(stage0Diags.Count == 0, $"{shape}: Stage-0 rejected:\n" + string.Join("\n", stage0Diags.Select(d => d.ToString())));
-
-            var analyzerDiags = await compilation
-                .WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(new VibraniumDiagnosticAnalyzer()))
-                .GetAnalyzerDiagnosticsAsync();
-            Assert.True(analyzerDiags.Length == 0, $"{shape}: Analyzer rejected:\n" + string.Join("\n", analyzerDiags.Select(d => d.ToString())));
-
-            string managedDll = Path.Combine(temp, "Round12N139N138Managed.dll");
-            string bootstrap = Path.Combine(src, "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
-            var managedCompilation = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(
-                File.ReadAllText(bootstrap),
-                new CSharpParseOptions(LanguageVersion.CSharp15),
-                path: bootstrap));
-            var emit = managedCompilation.Emit(managedDll);
-            Assert.True(emit.Success, $"{shape}: managed emit failed:\n" + string.Join("\n", emit.Diagnostics));
-
-            File.Copy(typeof(Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "Round12N139N138Managed.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
-
-            var managed = RunProcess(Round11AuditAssertions.DotnetExe, withAsan: false, managedDll);
-            Assert.True(managed == (expectedExit, expectedOut, expectedErr),
-                $"{shape}: managed output mismatch\nexpected: exit={expectedExit} out=[{expectedOut}] err=[{expectedErr}]\nactual:   exit={managed.Exit} out=[{managed.Out}] err=[{managed.Err}]");
-
-            var stage0Ir = VibraniumCompilerDriver.CheckAndEmitIr(compilation, new LlvmEmitOptions(AddressSanitizer: true));
-            Assert.True(stage0Ir.Success && stage0Ir.LlvmIr is not null, $"{shape}: Stage-0 emit-ll failed:\n" + string.Join("\n", stage0Ir.Errors));
-
-            string irPath = Path.Combine(temp, "stage0.ll");
-            File.WriteAllText(irPath, stage0Ir.LlvmIr, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-            var verify = RunProcess("opt-18", withAsan: false, "-passes=verify", "-disable-output", irPath);
-            Assert.True(verify.Exit == 0, $"{shape}: opt-18 verify failed:\n{verify.Err}");
-
-            foreach (string optimization in new[] { "-O0", "-O3" })
-            {
-                string native = Path.Combine(temp, $"native{optimization}");
-                var build = RunProcess("clang-18", withAsan: false, optimization, irPath, "-o", native, "-fsanitize=address,leak");
-                Assert.True(build.Exit == 0, $"{shape}: clang-18 {optimization} failed:\n{build.Err}");
-
-                var actual = RunProcess(native, withAsan: true);
-                Assert.True(actual == managed,
-                    $"{shape}: native {optimization} ASan/LSan differs from managed:\nmanaged: exit={managed.Exit} out=[{managed.Out}] err=[{managed.Err}]\nnative:  exit={actual.Exit} out=[{actual.Out}] err=[{actual.Err}]");
-            }
-        }
-        finally
-        {
-            Directory.Delete(temp, recursive: true);
-        }
-    }
-
-    private static (int Exit, string Out, string Err) RunProcess(string command, bool withAsan, params string[] args)
-    {
-        var start = new ProcessStartInfo(command)
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        if (withAsan)
-        {
-            start.Environment["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1";
-        }
-        foreach (string arg in args)
-        {
-            start.ArgumentList.Add(arg);
-        }
-        using var process = Process.Start(start)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        if (!process.WaitForExit(120000))
-        {
-            process.Kill(entireProcessTree: true);
-            process.WaitForExit();
-            Assert.Fail($"{command} exceeded 120 seconds.");
-        }
-        return (process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
     }
 }
 

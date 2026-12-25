@@ -242,7 +242,7 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
             }
         }
         // Decided parity rule: a program that contains a banned-by-design (or cut) construct must be rejected by
-        // every frontend, and each frontend must report the documented ID of a banned construct it contains.
+        // every frontend, and they must all share the documented ID of a banned construct it contains.
         // Secondary diagnostics after such a fail-closed subset rejection are not compared, so accept/reject and
         // ID-set comparison between Stage-0 and self apply only to programs without banned constructs.
         var bannedTags = o.Tags.Where(Features.Expected.ContainsKey).ToList();
@@ -275,16 +275,16 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
         var expected = bannedTags.SelectMany(t => Features.Expected[t]).ToHashSet(StringComparer.Ordinal);
         string tagKey = string.Join("+", bannedTags.Order(StringComparer.Ordinal));
         var accepted = new List<string>();
-        var wrong = new List<string>();
+        var rejecting = new List<(string Frontend, IEnumerable<DiagLine> Diags)>();
         void Judge(string fe, bool acc, IEnumerable<DiagLine> ds)
         {
             if (acc)
             {
                 accepted.Add(fe);
             }
-            else if (!ds.Any(d => expected.Contains(d.Id)))
+            else
             {
-                wrong.Add(fe + ":" + IdSet(ds));
+                rejecting.Add((fe, ds));
             }
         }
         Judge("analyzer", sdkr.Analyzer.Count == 0, sdkr.Analyzer);
@@ -296,6 +296,7 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
         {
             Judge("self", selfAcc, o.SelfDiags);
         }
+        var wrong = BannedWrongIds(expected, rejecting);
         if (accepted.Count > 0)
         {
             o.Disagreements.Add(new("banned-accepted", string.Join("+", accepted), tagKey, ""));
@@ -312,6 +313,30 @@ internal sealed class Engine(Toolchain tc, SdkOracle sdk, Stage0Oracle stage0, S
             o.Disagreements.Add(new("cut-anchor", string.Join("+", anchor.Select(a => a.Tag).Distinct().Order(StringComparer.Ordinal)), string.Join(" ", anchor.Select(a => a.Tag + ">" + a.Frontend + ":" + a.Got)), ""));
             o.CutAnchorDetail = string.Join(" ; ", anchor.Select(a => a.Tag + ">" + a.Frontend + ": " + a.Detail));
         }
+    }
+
+    /// <summary>
+    /// Empty when the rejecting frontends share an expected ID. Otherwise those that report no expected ID, or all of
+    /// them when each reports one but none is common.
+    /// </summary>
+    private static List<string> BannedWrongIds(IReadOnlySet<string> expected, IReadOnlyList<(string Frontend, IEnumerable<DiagLine> Diags)> rejecting)
+    {
+        if (expected.Any(id => rejecting.All(r => r.Diags.Any(d => d.Id == id))))
+        {
+            return [];
+        }
+        var lacking = rejecting.Where(r => !r.Diags.Any(d => expected.Contains(d.Id))).ToList();
+        return (lacking.Count > 0 ? lacking : rejecting).Select(r => r.Frontend + ":" + IdSet(r.Diags)).ToList();
+    }
+
+    public static bool BannedWrongIdsSelfTest()
+    {
+        var expected = new HashSet<string>(StringComparer.Ordinal) { "VIB000", "VIB008" };
+        static (string Frontend, IEnumerable<DiagLine> Diags) Fe(string name, params string[] ids) =>
+            (name, ids.Select(id => new DiagLine(id, 1, 1, "")).ToList());
+        return BannedWrongIds(expected, [Fe("stage0", "VIB000", "VIB008"), Fe("self", "VIB008")]).Count == 0
+            && BannedWrongIds(expected, [Fe("stage0", "VIB008"), Fe("self", "VIB000")]).Count == 2
+            && BannedWrongIds(expected, [Fe("stage0", "VIB008"), Fe("self", "VIB003")]).SequenceEqual(["self:VIB003"]);
     }
 
     /// <summary>

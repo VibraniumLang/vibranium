@@ -4,9 +4,13 @@ This document defines the v0.2 conformance scope as an explicit feature matrix a
 differential conformance fuzzer in `eng/conformance/` that checks it. The goal is to find frontend
 disagreements with a tool instead of by hand-written probes, so that review rounds converge.
 
-The matrix is generated from the fuzzer's own catalog (`eng/conformance/Features.cs`,
-`vib-conformance features --markdown`), so the generator tags, the expected diagnostics and this
-document cannot drift apart.
+The matrix (§5) comes from the fuzzer's own catalog (`eng/conformance/Features.cs`, printed by
+`vib-conformance features --markdown`). No test compares the two, so update §5 when the catalog changes.
+
+*Names.* Release-N is a development version of this tool; the last one is release-7.2. Frozen tree, candidate, Round-11
+candidate N, combined cut source and candidate 6 preN are pre-release snapshots of the compilers that the recorded
+runs used (§6); they are not in this repository. O1, A1, N8, O11-3 and the like are root causes, most of them listed
+in `eng/conformance/known-roots.json`.
 
 ## 1. What is compared
 
@@ -14,10 +18,10 @@ Every generated program goes through four oracles:
 
 | # | Oracle | How it runs |
 |---|---|---|
-| 1 | **SDK**: pinned Roslyn `5.12.0` with the `Vibranium.App.props` settings, plus the real `Vibranium.Analyzer` | In process: the `net11.0` reference pack, built `Vibranium.Core`/`Vibranium.Std` as metadata, SDK-style implicit global usings, `VibraniumAppBootstrap.cs` under its real source path (as csc gets it; from the A-F3 trust fix on, the Analyzer authenticates the bootstrap by path and content hash, so release-6 no longer gives it the IDE name `obj/__VibraniumAppBootstrap.cs`), `Nullable=enable`, `WarningLevel=11`, and the `<WarningsAsErrors>` list read from the target tree's `Vibranium.App.props` (on Round-11 candidate 4: `CS0183`, `CS0184`, `CS8509`, `CS8519`, `CS8520`, `CS8524`, `CS8778`, `CS8793`, `CS8794`, `CS8846`, `CS9191`, `CS9192`, `CS9193`). Warnings are kept separate because `TreatWarningsAsErrors` turns them into build errors. The analyzer runs through `CompilationWithAnalyzers`, as in MSBuild and the IDE. |
+| 1 | **SDK**: pinned Roslyn `5.12.0` with the `Vibranium.App.props` settings, plus the real `Vibranium.Analyzer` | In process: the `net11.0` reference pack, built `Vibranium.Core`/`Vibranium.Std` as metadata, SDK-style implicit global usings, `VibraniumAppBootstrap.cs` under its real source path (as csc gets it; the Analyzer authenticates the bootstrap by path and content hash), `Nullable=enable`, `WarningLevel=11`, and the `<WarningsAsErrors>` list read from the target tree's `Vibranium.App.props` (`CS0183`, `CS0184`, `CS8509`, `CS8519`, `CS8520`, `CS8524`, `CS8778`, `CS8793`, `CS8794`, `CS8846`, `CS9191`, `CS9192`, `CS9193`). Warnings are kept separate because `TreatWarningsAsErrors` turns them into build errors. The analyzer runs through `CompilationWithAnalyzers`, as in MSBuild and the IDE. |
 | 2 | **Stage-0 `vib check`** | In process, through the same path as the CLI: `VibraniumCompilerDriver.CreateCompilationFromPaths` with Std sources, Roslyn errors, then `VibraniumFrontend.CompileAndCheck`. Its VIB IDs must equal the Analyzer's IDs. |
 | 3 | **Self-hosted `vib-self check`** | The managed `vib-self.dll` in its own `AssemblyLoadContext` (private Core/Std statics), with arguments injected and stdout/stderr captured in memory. `--self process` runs the real `dotnet vib-self.dll` instead. |
-| 4 | **Execution** (only when every frontend accepts) | The managed program (Roslyn emit + `dotnet`) against the Stage-0 native binary (`Llvm18Backend` + the exact `vib build` clang step) and the self native binary (the real `vib-self build`, in process, which runs its own clang command). The three runs must have equal stdout, stderr and exit code; a panic is exit `101` with `panic: <msg>` on stderr. `-O0` is always used; a sampled fraction also runs `-O3` with ASan/LSan. The soundness profile (§2) runs every accepted program at `-O0` and `-O3`, both under ASan/LSan. Each `-O0` binary's `DT_NEEDED` list is checked against the README libc-only contract. From release-7, the IR both native compilers emit for an accepted program is first checked against the static lowering contract (verdict rules below), also with `--no-exec`. |
+| 4 | **Execution** (only when every frontend accepts) | The managed program (Roslyn emit + `dotnet`) against the Stage-0 native binary (`Llvm18Backend` + the exact `vib build` clang step) and the self native binary (the real `vib-self build`, in process, which runs its own clang command). The three runs must have equal stdout, stderr and exit code; a panic is exit `101` with `panic: <msg>` on stderr. About half of these programs are run (`--exec-rate`, default 0.5), always at `-O0`; a sampled fraction (`--asan-rate`, default 0.05) also runs `-O3` with ASan/LSan. The soundness profile (§2) runs every accepted program at `-O0` and `-O3`, both under ASan/LSan. Each `-O0` binary's `DT_NEEDED` list is checked against the README libc-only contract. From release-7, the IR both native compilers emit for an accepted program is first checked against the static lowering contract (verdict rules below), also with `--no-exec`. |
 
 ### Verdict rules
 
@@ -28,11 +32,11 @@ Every generated program goes through four oracles:
 * **Non-terminating programs.** If the managed reference run times out (20 s), the generated program does not terminate (for example a loop step that folds to `0`). If it ends with a CLR stack overflow (exit 134, stderr starting with `Stack overflow`), it recursed without bound, and SPEC excludes call-stack exhaustion from the parity guarantee. Partial outputs are not comparable, so either program is counted in `nonTerminatingSkipped` and not compared. From release-5 on, `summary.json` also lists each skipped program (`nonTerminatingPrograms`: index, plan, reason; up to 200), and `report.md` prints them, so every skip can be replayed and triaged. A frontend hang cannot hide behind this skip: it applies only when the managed CoreCLR run of the Roslyn-compiled program does not finish, a self check that hangs is a `frontend-crash`, and a native run that hangs while the managed run finished is a `run-timeout`.
 * **Native call-stack exhaustion (from release-6).** When the managed run finishes but a native leg ends with SIGSEGV (exit 139) or an ASan `stack-overflow` report, the leg is run again with `ulimit -s unlimited`. If it then matches the managed run, the leg is excused: the program is listed in `nonTerminatingPrograms` with the reason `native stack exhaustion only (...)` and counted in `nativeStackExhausted`, and the other legs are still compared. Deep recursion that fits the CLR's stack but not an 8 MB native stack (self `-O0` frames are larger than Stage-0's) is call-stack exhaustion, which SPEC excludes from the parity guarantee (§6.12). A leg that still differs with an unlimited stack is compared as usual.
 * **Slow native leg (from release-7).** When the managed run finishes (exit 0 or 101) but a native leg exceeds the 20 s budget, the leg is run once more with a 200 s budget. If it then matches the managed run, the leg is excused: the program is listed in `nonTerminatingPrograms` with the reason `native leg slower than the 20 s budget only (...)` and counted in `nativeSlowExcused`, `run --exec` prints the leg as `SLOW: ...` with both run times, and the other legs are still compared. An unoptimized `-O0` binary can be much slower than the CLR's optimizing JIT on a tight loop: the default campaign's only buckets were a loop that ends only when an `int` counter wraps (about 4.3 billion iterations), which took 19–20 s at `-O0`, 3 ms at `-O3` and under 20 s managed, with the same panic and exit 101 everywhere (§6.18). Speed is not part of the parity guarantee. A leg that still times out after 200 s, or that finishes with a different result, is compared as usual. *From release-7.1* there is no slow re-run when an earlier leg of the same program (Stage-0's leg of the same level runs first) matched the managed run in under 2 s: the program is not slow, so the leg hangs. `run --exec` prints it as `TIMEOUT: over the 20 s budget while <leg> matched the managed run in N ms (no slow re-run)`, and it is a `run-timeout`. Without this, each self binary that looped on the N19 class (§6.20) cost 220 s per leg, and the soundness `ci` gate took more than 17 minutes.
-* **Warning-only** programs (valid C#, but with a warning that `TreatWarningsAsErrors` would turn into an error) are compared like valid ones. They are counted by warning ID (§6), so that semantic warnings that behave like `CS9192` are visible. *Decided (§7.5):* seven semantic warnings are promoted to errors from Round-11 candidate 1 on: CS0183, CS0184, CS8519, CS8520, CS8793, CS8794 and CS9191. The oracle reads the promotion list from the target tree, so these programs become C#-invalid there as soon as the tree lists them.
-* **Banned-by-design and cut constructs (decided rule).** A program that contains a banned-by-design or cut construct must be rejected by the Analyzer, Stage-0 and self, and each of them must report the documented ID of a banned construct the program contains (`banned-accepted`, `banned-wrong-id`). Secondary diagnostics reported after such a fail-closed subset rejection are **not** compared between Stage-0 and self. That covers cascades (for example `VIB000` next to `VIB008` for `int?`) and later-phase findings that a frontend skips once the subset check has failed. Full VIB ID-set parity stays required for every program without a banned construct. Analyzer ≡ Stage-0 ID equality (AGENTS.md rule 3) is still checked on every program. SPEC states this rule from `candidate-freeze-3` on.
+* **Warning-only** programs (valid C#, but with a warning that `TreatWarningsAsErrors` would turn into an error) are compared like valid ones. They are counted by warning ID (§6), so that semantic warnings that behave like `CS9192` are visible. The 13 warnings that `Vibranium.App.props` promotes to errors (SPEC §1; seven of them were decided in §7.5) are not in this class: the oracle reads the list from the target tree, so a program with one of them is C#-invalid.
+* **Banned-by-design and cut constructs (decided rule).** A program that contains a banned-by-design or cut construct must be rejected by the Analyzer, Stage-0 and self, and all of them must share the documented ID of at least one banned construct the program contains (`banned-accepted`, `banned-wrong-id`). Secondary diagnostics reported after such a fail-closed subset rejection are **not** compared between Stage-0 and self. That covers cascades (for example `VIB000` next to `VIB008` for `int?`) and later-phase findings that a frontend skips once the subset check has failed. Full VIB ID-set parity stays required for every program without a banned construct. Analyzer ≡ Stage-0 ID equality (AGENTS.md rule 3) is still checked on every program. SPEC §4 states this rule ("Diagnostic parity across compilers").
 * **Cuts C10–C21: exact message at the anchor (from release-6; C21 from release-7).** The tool's own Roslyn scan (`CutScan.cs`) finds the first occurrence of each cut C10–C21 in a program (§7.15) and tags it `cut.*` (catalog kind `cut`, expected VIB000). Besides the banned/cut rule above, every frontend that rejects the program must report, for each cut found, exactly one VIB000 with the cut's exact message at the cut's anchor (line and column). Otherwise the result is `cut-anchor`, with the class `missing` (no VIB000 with that message), `duplicate` (more than one) or `position` (one, at another position). The positions are kept out of the signature (they go into the bucket's oracle file and `report.md`), so one wrong anchor rule makes one bucket. Secondary diagnostics are not compared, as for every banned or cut construct.
 * **Soundness oracle (soundness profile, from release-6).** Expectation-free: a program that the Analyzer, Stage-0 and self all accept must run ASan/LSan-clean at `-O0` and `-O3` for both native compilers, with the managed run's stdout, stderr and exit code. Any `sanitizer`, `output-mismatch` or `native-build-failure` bucket of such a program is an accepted-but-unsafe (or miscompiled) program, whatever SPEC says about the shape, so it does not depend on the frontends being right about the borrow rules: a shared deviation that the differential oracles cannot see shows up as memory misuse at run time. *From release-7* every soundness scenario also carries its static SPEC expectation (`snd.expect-conflict`: a later use keeps the loan live across a conflicting invalidation, VIB003; `snd.expect-use-after-move`: the loan is re-acquired from a moved owner, VIB001; `snd.expect-field-move`: a field moved out of a class, VIB005), checked by the expectation oracle below, so a shared deviation is also a `spec-accepted` bucket before anything runs, including with `--no-exec`.
-* **Expectation oracle (activation profile).** Differential comparison cannot see a SPEC violation that every frontend shares. A program of the activation profile (§2) may carry a *vib-reject* tag: a C#-valid shape that SPEC rejects with a known ID (catalog kind `vib-reject`, §5). If such a program has no banned or cut construct and the Analyzer, Stage-0 and self all accept it, the result is `spec-accepted`. If all three reject it but one of them does not report a tag's expected ID, the result is `spec-wrong-id`. When only some frontends accept, the program is already an `accept-reject` or `analyzer-vs-stage0` disagreement. Like cut tags, vib-reject tags are not emitted for code that Roslyn proves unreachable. The expected IDs come from SPEC and the decided call-activation model (§7). From release-7.1 an *expected-accept* side covers the accepted shapes of the `ViewMove` anchor (§2, §7 item 19): in a C#-valid program without any vib-reject tag, if the Analyzer, Stage-0 and self all report a diagnostic on the line of a `ViewMove` helper (each helper is one line, `static int VmN(int p) { ... }`), the result is `spec-rejected`, a shared over-rejection. Diagnostics on other lines (other anchors, near-miss mutations) do not count.
+* **Expectation oracle (activation and soundness profiles).** Differential comparison cannot see a SPEC violation that every frontend shares. A program of these profiles (§2) may carry a *vib-reject* tag: a C#-valid shape that SPEC rejects with a known ID (catalog kind `vib-reject`, §5). If such a program has no banned or cut construct and the Analyzer, Stage-0 and self all accept it, the result is `spec-accepted`. If all three reject it but one of them does not report a tag's expected ID, the result is `spec-wrong-id`. When only some frontends accept, the program is already an `accept-reject` or `analyzer-vs-stage0` disagreement. Like the C1 and C2 cut tags, vib-reject tags are not emitted for code that Roslyn proves unreachable. The expected IDs come from SPEC and the decided call-activation model (§7). From release-7.1 an *expected-accept* side covers the accepted shapes of the `ViewMove` anchor (§2, §7 item 19): in a C#-valid program without any vib-reject tag, if the Analyzer, Stage-0 and self all report a diagnostic on the line of a `ViewMove` helper (each helper is one line, `static int VmN(int p) { ... }`), the result is `spec-rejected`, a shared over-rejection. Diagnostics on other lines (other anchors, near-miss mutations) do not count.
 * **Static IR lowering contract (from release-7).** When every frontend accepts a program, the tool takes the LLVM IR that Stage-0 (`Llvm18Backend`, as `vib emit-ll`) and self (`vib-self emit-ll`, in process) emit for it and checks the SPEC §5.3 rules that keep C#-defined results out of LLVM's undefined behaviour, without clang and without running anything: `shift-mask` (a non-constant shift count is an `and` with the operand width − 1), `shift-count-out-of-range` (a constant count is below the width), `division-unguarded` (every `sdiv`/`udiv`/`srem`/`urem` by a non-constant divisor has an `icmp eq`/`ne` of the divisor with 0 that reaches a `br i1`, directly or through i1 `and`/`or`/`xor`; two loads of one pointer count as one divisor) and `signed-overflow-unguarded` (every `sdiv`/`srem` by a non-constant divisor or by −1 also tests the divisor against −1 and the dividend against the type's minimum, both reaching a branch). Runtime functions (`@__vib_*`) are skipped. A violation is an `ir-contract` disagreement. It runs in every profile and with `--no-exec`, so a backend that drops a guard or a mask is caught even when no generated input reaches the undefined case (§6.16).
 
 ### Disagreement kinds
@@ -44,7 +48,7 @@ Every generated program goes through four oracles:
 | `analyzer-vs-stage0` | The Analyzer's VIB ID set differs from Stage-0's. |
 | `accept-reject` | On a program without banned constructs, one of Stage-0 and self accepts and the other rejects (`stage0-accepts` / `self-accepts`). |
 | `id-mismatch` | Both reject a program without banned constructs with different VIB ID sets. The signature uses the symmetric difference (`stage0-only:{…} self-only:{…}`), so reduction can drop diagnostics both report. |
-| `banned-accepted` / `banned-wrong-id` | A banned/cut row is accepted, or rejected without its documented ID. |
+| `banned-accepted` / `banned-wrong-id` | A banned/cut row is accepted, or the rejecting frontends share no documented ID of a banned construct in the program. |
 | `cut-anchor` | A frontend rejects a program with a C10–C21 cut but does not report exactly one VIB000 with the cut's exact message at its anchor (`missing`, `duplicate` or `position`; the signature names the cut tag, the frontend and the class). |
 | `spec-accepted` / `spec-wrong-id` | Expectation oracle: every frontend accepts a vib-reject shape, or every frontend rejects it but one lacks the expected ID. The signature names the tag and, for `spec-wrong-id`, the frontend and the IDs it gave (`tag>frontend:IDs`). |
 | `spec-rejected` | Expected-accept oracle (release-7.1): every frontend reports a diagnostic on the line of an accepted `ViewMove` shape. The signature names the accept tags and each frontend's IDs on those lines. |
@@ -58,7 +62,7 @@ Every generated program goes through four oracles:
 * **Anchors.** There are 19 general productions (`SwitchStmt`, `SwitchExpr`, `OutArg`, `Underscore`, `Const`, `LocalFunc`, `StructInit`, `RefParams`, `Collection`, `CondArg`, `Loop`, `Using`, `OptionResult`, `Panic`, `Arith`, `PatternVar`, `ClassInstance`, `Banned`, and from release-7.1 `UnionSwitch`, described below). Each one randomizes its own shape: selector type, labels, guards, placement, container (top-level or class method), static local functions, helper methods and receivers.
 * **Pairwise or better interactions.** Program *i* uses ordered anchor pair *i* mod 361 from a seed-shuffled schedule of all 19×19 pairs, so every ordered pair is covered every 361 programs (324 pairs of 18 anchors before release-7.1). With probability 0.3 a third anchor is nested innermost.
 * **Near-miss mutations** (rate 0.3, `Mutator.cs`): duplicate name, declaration moved after use, initializer dropped, argument modifier changed, declaration embedded as an `if` body, switch terminator or default dropped, cases reversed, scope leak, `const` turned into `var`, `static` removed from a local function. Most mutants are C#-invalid on purpose, and every frontend must reject them.
-* **Bounded and reproducible.** Programs are at most 30 printed lines. Each one is a pure function of `(seed, index)` (SplitMix64), and `replay --seed S --index I` regenerates it exactly. Re-draws for the size bound are derived from the same seed.
+* **Bounded and reproducible.** Programs are at most 30 printed lines (the shortest of 12 draws if none fits). Each one is a pure function of `(seed, index)` (SplitMix64), and `replay --seed S --index I` regenerates it exactly with the same tool version. Re-draws for the size bound are derived from the same seed.
 * **No hard-coded repros.** Known-root repros are not generator templates. Calibration measures whether the general productions rediscover them.
 * **Extended profile (opt-in, `--profile extended` or `CONF_PROFILE=extended`).** Five more anchors widen coverage:
   `SpanSlice` (spans from collections and `Vec`, `a..b`/`..^k` ranges, `^k` indexes, `Slice`, `foreach`/`ref`
@@ -74,11 +78,8 @@ Every generated program goes through four oracles:
   count per tag how often every frontend accepted such a program, as a lead to vet by hand. The extended schedule is
   the 215 ordered pairs of the 24 anchors that contain at least one new anchor (the 361 default pairs are not
   repeated; 205 pairs of 23 anchors before release-7.1), the optional third anchor is drawn from all 24, and programs
-  may have up to 45 lines. The default
-  profile is unchanged: its anchor list, schedule and draws are the same as before, so every default (seed, index)
-  pair still regenerates the same program (checked by replaying four corpus buckets from seeds 4242 and 2026). This
-  held until release-7.1, whose `UnionSwitch` anchor changed the default stream (below).
-  A (seed, index) pair is reproducible within its profile: pass the same `--profile` to `replay`.
+  may have up to 45 lines. A (seed, index) pair is reproducible within its profile: pass the same `--profile` to
+  `replay`.
 * **Activation profile (opt-in, `--profile activation` or `CONF_PROFILE=activation`).** Nine more anchors target the
   Round-11 audit roots without hard-coding their repros:
   `CaCall`, `CaReceiver` and `CaAssign` put a borrow and a move of related places into one call or assignment, over
@@ -93,10 +94,8 @@ Every generated program goes through four oracles:
   `Span<T>` parameter), and from release-7 a collection expression assigned to a by-value `ReadOnlySpan<int>`
   parameter that is then returned (directly, on one branch, as `[]` or as a slice; SPEC §3.7: VIB003 and VIB007,
   tags `view.param-stack-escape` and `view.param-stack-scope-exit`), with the parameter re-sliced from itself as the
-  control. This shape found N16 (§6.17) and makes seeded bug S3 observable (§6.16). It changed the activation
-  stream: an activation (seed, index) pair of release-6 regenerates only with the release-6 tool. The default,
-  extended and soundness streams are unchanged (on candidate 6 the default and soundness `ci` gates have the same
-  validity and execution counts as release-6 on the combined cut source). `CondTemp` passes conditionals whose arms view call temporaries as arguments, or stores one in
+  control. This shape found N16 (§6.17) and makes seeded bug S3 observable (§6.16).
+  `CondTemp` passes conditionals whose arms view call temporaries as arguments, or stores one in
   a local. `FloatNint` converts in-range, out-of-range and special float constants and runtime values to
   `long`/`ulong`/`int`/`uint` (until release-5 to `nint`/`nuint`, which C17 cuts) and prints their bounds. `StdAppend` appends to `/dev/stdout` or
   `/dev/stderr` (a pipe under the harness) as the first statement. `DeclCuts` emits the declaration cuts C5–C9
@@ -120,9 +119,7 @@ Every generated program goes through four oracles:
   still report in both. The SPEC-invalid scenarios carry `vib-reject` tags checked by the expectation oracle (§1).
   The schedule is the 440 ordered pairs of the 27 anchors (the default anchors without `Banned`, `UnionSwitch`
   included, plus the nine) that contain at least one activation anchor or `UnionSwitch` (336 pairs of 25 anchors in
-  release-7); programs may have up to 60 lines. `ViewMove` is appended after every other anchor, so on its own it
-  changed only the activation stream (`gen-stats` seed 12 gave byte-identical statistics for the default, extended
-  and soundness profiles with and without it); `UnionSwitch` then changed every stream (below).
+  release-7); programs may have up to 60 lines.
 
 * **C10–C20 retargeting (release-6).** The cuts C10–C20 (§7.15) made many generated shapes invalid Vibranium. From
   release-6 on no profile generates them (nor, from release-7, the C21 form `: base(...)`); `gen-stats` prints a
@@ -185,14 +182,14 @@ Every generated program goes through four oracles:
   activation and soundness profiles keep every pair that contains it, so on seed 12 × 1,500 it is in 167 default, 188
   activation and 236 soundness programs (11–16 %); the extended profile pairs it with its five anchors. This changed
   every profile's stream: a (seed, index) pair of release-7 regenerates only with the release-7 tool. It targets the
-  N19 class that /self-fix found by hand (§6.20).
+  N19 class (§6.20).
 
 ## 3. Buckets, minimization and known roots
 
 * Coarse signature: `kind | frontends | ids | normalized first message` (paths, quoted names and numbers are normalized; native link failures are keyed by the undefined symbol).
 * **AST delta reduction** (`Reducer.cs`) greedily deletes list children, drops optional children and simplifies nodes, but only keeps a step when the signature is preserved **and** the C# validity class does not get worse. A valid program must stay warning-free, a warning-only program may only lose warning IDs, and an invalid one must stay invalid. Each signature is minimized at most `--max-min` (default 6) times. A program whose tag set contains an already minimized tag set is skipped. From release-7.1 a `run-timeout` bucket, and every execution bucket of a program with a hanging leg, keeps its original program (`min.cs` is `original.cs`, 0 reduction tests): each reduction test would wait out the 20 s budget of the hanging leg.
 * Bucket key = signature + minimized tag set. Each bucket directory holds `min.cs`, `min.oracles.txt` (the exact outputs of every oracle), `original.cs`, `original.oracles.txt` and `info.json` (seed, index, plan, mutations, reduction statistics).
-* **Categories.** Classification uses only `eng/conformance/known-roots.json`: predicates over kind, frontends, IDs, message and minimized tags. A root may have several predicates, and the first matching predicate wins. Programs with a C10–C21 cut get `cut.*` tags from `CutScan.cs` (the same Roslyn scan as the `cut-anchor` check), so the classifier and the expectation oracles treat them like the generator's own cut tags, and the root `R12-CUTS` (status `fixed`, first in `known-roots.json`) attributes their `banned-accepted`, `banned-wrong-id` and `cut-anchor` buckets, so on a tree with the cuts every such bucket is a `regression:R12-CUTS` that fails the CI gate. The root `R12-F3` (four predicates at the end of the file: three for the Stage-0/self ID-set difference after a borrow-rejected move found on the combined cut source, §6.14, and one for the `spec-wrong-id` of the release-7 field-move expectation, decided as F3-clarified, §7.17) has status `fixed` from release-7, because candidate 6 carries the fix: a hit is `regression:R12-F3` and fails the gate. On the combined cut source, which predates the fix, its 7 soundness buckets show as `regression:R12-F3` (expected there); on candidate 6 they are gone (§6.17). The root `N16` (status `fixed`, two predicates right after `R12-CUTS`, found by release-7, §6.17) attributes the Stage-0/self ID-set difference and the `spec-wrong-id` of a collection expression assigned to a by-value view parameter that is then returned (decided: {VIB003, VIB007} everywhere, SPEC §3.7). The Roslyn-side fix is in candidate 6 pre5, so a hit is `regression:N16` and fails the gate; on earlier trees its buckets show as `regression:N16` (expected there). The roots `N17` (three predicates) and `N18` (three predicates), status `fixed` (candidate 6 pre9), right after N16, attribute the assignment-value cascade (§6.19, §7 item 19): `N17` is the Roslyn side (a moved `!Copy` view keeps its borrow and an overwritten view's old borrows still count: an extra VIB003 on a use of the moved source, a false VIB003 on a view reassigned in a loop, VIB003 instead of VIB001 for a source moved by an assignment value and used at the top of the next iteration), `N18` is self (V4: the value of an assignment to a `!Copy` view does not move the destination, so a later use is accepted or lacks VIB001). Their predicates need a `ViewMove` tag, so they cannot absorb other roots. Both fixes (roslyn-assign-value-cascade, self-fix V4) are in candidate 6 pre9, so both roots are `fixed`. The root `N19` (three predicates, status `fixed` from release-7.2, right after N18) attributes the self switch-label class (§6.20, §7 item 20): vib-self drops every switch-statement label over `Option`/`Result` that is not a union case, `_`/default or a designation-free `var`/type pattern (native output, panic or loop: `output-mismatch`, `run-timeout` or `sanitizer` of a self leg on a program tagged `uswitch.stmt-nonunion-label`), and rejects valid whole-union labels and arms that Stage-0 accepts (`accept-reject` `stage0-accepts` with `self:` IDs, and the `id-mismatch` form, on `uswitch.stmt-nonunion-label` or `uswitch.expr-whole-union-arm`). Self-fix-v (V5, candidate 6 pre9) removed the wrong values; a residual false VIB001 after a switch statement with only whole-union labels plus `default:` remained (§6.20) until self-fix-w (candidate 6 pre13), so N19 is `fixed` from release-7.2. The root `N20` (two predicates, status `fixed` from release-7.2, decided as a ban, §7 item 20) is the gap to the decided {VIB006} for a linear union switch with a guarded variant arm, a variant tested twice or a `not` label: the Analyzer and Stage-0 add VIB001 and self accepts the guarded forms (`accept-reject` `self-accepts`, `stage0:(VIB001,)VIB006`), or self gives {VIB006} and Stage-0 {VIB001, VIB006} (`id-mismatch`), on tag `uswitch.payload-linear`. The generator does not emit those shapes, so the matrix rows `decided.linear-switch-*` (§5.2), which name N20, and the probes reach it. Both fixes (roslyn-linear-switch and self-fix) are in candidate 6 pre13, so N20 is `fixed` and a violation of those rows is a plain violation. A root's `status` gives the category: `new` (vetted by probes, not yet triaged) gives `new:<root>`; `open` (triaged, assigned, not fixed) gives `known:<root>`; `fixed` (kept as a regression detector) gives `regression:<root>`; and `cut` (an approved cut that the tree does not implement yet) gives `known-cut:<root>`. A bucket that no predicate explains is `new`. Lifecycle: `new` → `open` → `fixed`. The Round-11 audit roots O11-1 to O11-13 are listed with status `fixed`: they were open on Round-11 candidate 3 (§6.11), and the combined Round-11 fixes (candidate 4) pass the checkpoint-5 matrix (64/64) and the default and activation CI gates with 0 buckets, so the predicates now work as regression detectors. Their predicates come first because they are narrower than the older ones (most need an activation-profile tag). N15 has no predicate: it was decided as a SPEC change (§7.14). On Round-11 candidate 1 every listed root is `fixed`: the Round-10 roots (O1–O11, A1–A3), both cuts, and the fuzzer-found roots N1–N12, so every predicate now works as a regression detector. `report` re-attributes the buckets of a finished run with the current `known-roots.json`, and shows the category recorded during the run next to it when the two differ. A predicate added after vetting therefore applies to earlier runs too.
+* **Categories.** Classification uses only `eng/conformance/known-roots.json`: predicates over kind, frontends, IDs, message and minimized tags. A root may have several predicates, and the first matching predicate wins, so narrower predicates go before broader ones in the file. A root's `status` gives the category: `new` (vetted by probes, not yet triaged) gives `new:<root>`; `open` (triaged, assigned, not fixed) gives `known:<root>`; `fixed` (kept as a regression detector) gives `regression:<root>`; and `cut` (an approved cut that the tree does not implement yet) gives `known-cut:<root>`. A bucket that no predicate explains is `new`. Lifecycle: `new` → `open` → `fixed`. Every root in the file is now `fixed`, so a bucket is either `new` or a `regression:<root>`, and both fail the CI gate. Programs with a C10–C21 cut get `cut.*` tags from `CutScan.cs` (the same Roslyn scan as the `cut-anchor` check), so the classifier and the expectation oracles treat them like the generator's own cut tags, and the root `R12-CUTS` (first in the file) attributes their `banned-accepted`, `banned-wrong-id` and `cut-anchor` buckets. The other roots are described with the run that found them: O1–O11, A1–A3 and CUT2 in §6.2, N1–N14 in §6.7, O11-1 to O11-13 in §6.11, R12-F3 in §6.14 and §7 item 17, N16 in §6.17 and §7 item 18, N17 and N18 in §6.19 and §7 item 19, N19 and N20 in §6.20 and §7 item 20. N15 has no predicate: it was decided as a SPEC change (§7.14). `report` re-attributes the buckets of a finished run with the current `known-roots.json`, and shows the category recorded during the run next to it when the two differ. A predicate added after vetting therefore applies to earlier runs too.
 
 ## 4. How to run
 
@@ -203,36 +200,44 @@ All modes go through `eng/conformance/run-conformance.sh`. By default it builds 
 | `ci` | Fixed-budget gate: exits 1 when buckets match `CONF_FAIL_ON`. `new` = unexplained buckets, roots with status `new`, and regressions of `fixed` roots; `open` = also roots with status `open`; `any` = also `cut` roots; `none` never fails. CI uses `open` (§9). | `CONF_SEED=1`, `CONF_COUNT=300`, `CONF_FAIL_ON=open` |
 | `campaign` | Long run; read `summary.json` and `curve.csv`. In-flight reductions stop 5 minutes after the budget. | `CONF_MINUTES=45`, `CONF_SEED=<epoch>` |
 | `calibrate` | Fixed-seed recall run against `known-roots.json` | `CONF_SEED=2026`, `CONF_COUNT=1000` |
-| `matrix` | One reference probe per banned/cut row, the decided rows (§5.2) and valid controls. Exits 1 when a row is a `violation` or a `probe-error` (release-7; a CI step, §9); the summary goes to stderr. From release-7.1 a decided row may wait on a root of `known-roots.json` (the N20 rows): while that root is not `fixed`, a violation of the row is reported as the root's category (`known:N20`) and fails like a gate bucket of that root under `CONF_FAIL_ON` (default `open`; `new` passes an `open` root); once the root is `fixed` it is a plain violation. An expectation written `=VIB006` is exact (no secondary IDs). The linear-switch rows run like the soundness profile (ASan/LSan at `-O0` and `-O3` for both native compilers). | `CONF_FAIL_ON=open` |
+| `matrix` | One reference probe per banned/cut row, the decided rows (§5.2) and valid controls. Exits 1 when a row is a `violation` or a `probe-error` (release-7; a CI step, §9); the summary goes to stderr. From release-7.1 a decided row may wait on a root of `known-roots.json` (the N20 rows): while that root is not `fixed`, a violation of the row is reported as the root's category (`known:N20`) and fails like a gate bucket of that root under `CONF_FAIL_ON` (default `open`; `new` passes an `open` root); once the root is `fixed`, as N20 is, it is a plain violation. An expectation written `=VIB006` is exact (no secondary IDs). The linear-switch rows run like the soundness profile (ASan/LSan at `-O0` and `-O3` for both native compilers). | `CONF_FAIL_ON=open` |
 | `selfcheck` | Oracle trust: in-process `vib-self` against process-mode `vib-self` (`check` output and `emit-ll` bytes) | 200 programs |
 | `sdk-crosscheck` | Oracle trust: the in-process SDK oracle against a real `dotnet build` with `Vibranium.App.props` + Analyzer (temporary projects in `eng/sdkcheck.tmp`, removed afterwards) | 40 programs |
 | `limits-analyzer`, `limits-emit` | Child modes of the `Round12Limit` xUnit tests (run by them, not by `run-conformance.sh`), one file per process: `limits-analyzer FILE.cs` reports its C# and Analyzer diagnostics; `limits-emit FILE.cs OUT.dll` reports the C# diagnostics and writes the managed program | – |
 | `replay`, `run`, `features`, `gen-stats` | Regenerate one program (`--seed S --index I [--exec] [--profile P]`), run all oracles on a file, print the catalog, show generator quality (C# validity and error/warning IDs; with `--vib` also Stage-0 acceptance per anchor and per near-miss tag) | – |
 
-Other options can be passed after the mode, for example `--workers 6`, `--exec-rate 0.5`, `--asan-rate 0.05`, `--self process`, `--max-min 6`, `--profile extended`, `--profile activation`, `--profile soundness`, `--no-exec` or `--roots FILE`. `CONF_PROFILE=extended`, `CONF_PROFILE=activation` or `CONF_PROFILE=soundness` selects that generator profile for `ci`, `campaign` and `calibrate`. The soundness profile ignores `--exec-rate` and `--asan-rate` (every accepted program runs at `-O0` and `-O3` under ASan/LSan), and `replay --exec`/`run --exec` with `--profile soundness` use the same legs. `--no-exec` (release-7, `fuzz`/`ci`
-and `matrix`) runs the frontend checks, the expectation oracles and the static IR contract only: the compilers emit IR, but
-nothing is compiled by clang or run, in any profile. It is a fast frontend-only mode (no clang, no runs); the seeded-bug kit's `no-exec` protocol uses it (§6.16). `run FILE.cs --tags T1,T2` passes feature tags to the expectation oracles (banned, cut and vib-reject), for example a bucket's minimized tags from `info.json`. `gen-stats --dump DIR` writes every generated program with its plan, tags, C# diagnostics and (with `--vib`) the Stage-0 result, for template work; `gen-stats` also counts the programs that contain a C10–C21 cut (`cut forms (C10–C21)`), which must stay 0. `vib-conformance help` lists all options.
+Other options can be passed after the mode, for example `--workers 6`, `--exec-rate 0.5`, `--asan-rate 0.05`, `--self
+process`, `--max-min 6`, `--profile extended`, `--profile activation`, `--profile soundness`, `--no-exec` or `--roots
+FILE`. `CONF_PROFILE=extended`, `CONF_PROFILE=activation` or `CONF_PROFILE=soundness` selects that generator profile
+for `ci`, `campaign` and `calibrate`. The soundness profile ignores `--exec-rate` and `--asan-rate` (every accepted
+program runs at `-O0` and `-O3` under ASan/LSan), and `replay --exec`/`run --exec` with `--profile soundness` use the
+same legs. `--no-exec` (release-7, `fuzz`/`ci` and `matrix`) runs the frontend checks, the expectation oracles and the
+static IR contract only: the compilers emit IR, but nothing is compiled by clang or run, in any profile. It is a fast
+frontend-only mode. `run FILE.cs --tags T1,T2` passes feature tags to the expectation oracles (banned, cut and
+vib-reject), for example a bucket's minimized tags from `info.json`. `gen-stats --dump DIR` writes every generated
+program with its plan, tags, C# diagnostics and (with `--vib`) the Stage-0 result, for template work; `gen-stats` also
+counts the programs that contain a C10–C21 cut (`cut forms (C10–C21)`), which must stay 0. `vib-conformance help` lists
+the modes and their main options.
 
 Output layout: `summary.json` holds the options (including the profile), throughput, validity counts, the non-terminating programs skipped (index, plan, reason), warning-only counts by ID, signature hit counts, buckets, the first hit of each known root, tag coverage, catalog tags not yet covered (rows of the extended profile are skipped in a default-profile run), the anchor-pair matrix with the schedule size, and, for `vib-invalid` and `vib-reject` tags, how many programs carried each one and how many of those every frontend accepted. Catalog rows of another profile are not listed as uncovered. `curve.csv` has the columns `seconds,programs,signatures,buckets,new,unattributed`, with one row per new signature and per new bucket (`new` counts categories starting with `new`, `unattributed` counts buckets that no predicate explains). `report` renders it per 5 minutes; this is the convergence metric. Each bucket is a `buckets/NNN-hash/` directory.
 
-**Reproducing a bucket:** `run-conformance.sh replay --seed <seed> --index <index> --exec` regenerates the original program and prints every oracle's output. `run-conformance.sh run buckets/NNN-*/min.cs --exec` re-runs the minimized program.
+**Reproducing a bucket:** `run-conformance.sh replay --seed <seed> --index <index> --exec` regenerates the original program and prints every oracle's output (add `--profile <profile>` from `info.json` for a profile other than the default). `run-conformance.sh run buckets/NNN-*/min.cs --exec` re-runs the minimized program.
 
 **Adding a vetted root:** write standalone probes (`run-conformance.sh run probe.cs --exec`, on the target tree and, if available, on an older one), then add a predicate to `known-roots.json`. A predicate gives `kinds`, a regular expression over `frontends`/`ids`/`msg`, and the minimized tags it needs (`tagsAll`, `tagsAny`). Use status `new` for a vetted root, `open` once it is triaged and assigned, and `fixed` once the fix has landed. Keep the predicate after the fix: it then reports `regression:<root>`, which fails the CI gate. The first matching predicate wins, so put narrow predicates first. `run-conformance.sh report --out DIR` re-renders an old run with the new predicates.
 
 ## 5. Feature matrix (v0.2 scope)
 
-The catalog below is printed by `vib-conformance features --markdown`. *Supported* rows must be accepted by
-every frontend with equal execution, *near-miss* rows are C#-invalid shapes that every frontend must reject,
-*vib-invalid* rows are C#-valid shapes that SPEC rejects (the extended profile's near-misses; the frontends must
-agree on the ID set, and the expected ID is in the description), *vib-reject* rows are the activation profile's
-C#-valid shapes that SPEC rejects with the ID in the Expected column (expectation oracle, §1), and *banned*/*cut* rows
-must be rejected with the documented ID (decided rule in §1 and §7). *scenario* rows are the soundness profile's
-coordinates (no expectation: every accepted program must run sanitizer-clean with the managed output, §1), and
-*retired* rows are tags of shapes that the generator no longer emits since the C10–C20 cuts (kept so that older corpus
-buckets keep their meaning; they are never reported as uncovered). The C10–C21 rows are tagged by the tool's own scan
-(`CutScan.cs`), not by a generator production. Rows whose generator ends in `(extended)`, `(activation)` or
-`(soundness)` belong to that profile. Rows without such a suffix belong to every profile (from release-7.1 this includes
-`UnionSwitch`'s `uswitch.*` rows).
+The catalog below is the output of `vib-conformance features --markdown`. *Supported* rows must be accepted by every frontend with equal execution, *near-miss*
+rows are C#-invalid shapes that every frontend must reject, *vib-invalid* rows are C#-valid shapes that SPEC rejects
+(the extended profile's near-misses; the frontends must agree on the ID set, and the expected ID is in the
+description), *vib-reject* rows are C#-valid shapes of the activation and soundness profiles that SPEC rejects with the
+ID in the Expected column (expectation oracle, §1), and *banned*/*cut* rows must be rejected with the documented ID
+(decided rule in §1 and §7). *scenario* rows are the soundness profile's coordinates (no expectation: every accepted
+program must run sanitizer-clean with the managed output, §1), and *retired* rows are tags of shapes that the generator
+no longer emits since the C10–C20 cuts (kept so that older corpus buckets keep their meaning; they are never reported
+as uncovered). The C10–C21 rows are tagged by the tool's own scan (`CutScan.cs`), not by a generator production. Rows
+whose generator ends in `(extended)`, `(activation)` or `(soundness)` belong to that profile. Rows without such a
+suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `uswitch.*` rows).
 
 #### supported
 
@@ -368,7 +373,7 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `span.from-vec` | span | `Span<int>` borrowed from a `Vec<int>` (`AsSpan()`, `Slice`, `v[..]`) | §3.5 Vec table | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
 | `span.vec-range` | span | `v[a..b]` on a `Vec<T>` (implicit Range pattern over `Count` + `Slice`) | §3.5 Vec table | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
 | `span.vec-slice-call` | span | `v.AsSpan()` / `v.Slice(start, length)` | §3.5 Vec table | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
-| `span.vec-after-borrow` | span | the owning `Vec` read after its span borrow ended (NLL) | §3.2, §3.4 | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
+| `span.vec-after-borrow` | span | the owning `Vec` read after its span borrow ended (NLL) | §3.2 | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
 | `span.range` | span | `s[a..b]`, `s[a..]` slicing | §3.5 Span table | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
 | `span.range-from-end` | span | `s[..^k]`, `s[a..^k]` ranges from the end | §3.5 Span table | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
 | `span.index-from-end` | span | `s[^k]` and `r[^1]` reads | §3.2(2) | accept; managed = Stage-0 native = self native | SpanSlice (extended) |
@@ -444,12 +449,12 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `std.bytes-prefix` | Std | `StartsWith(string)` | §3.6 ByteSpanExtensions | accept; managed = Stage-0 native = self native | StdText (extended) |
 | `std.bytes-contains` | Std | `Contains(string)` | §3.6 ByteSpanExtensions | accept; managed = Stage-0 native = self native | StdText (extended) |
 | `std.tryparse` | Std | `int`/`long.TryParse` over `string` and `u8` inputs incl. edge values | §3.5 BCL aliases | accept; managed = Stage-0 native = self native | StdText (extended) |
-| `ca.owner-vec` | call-activation | owner is a `Vec<int>` local | §3.2, §3.4 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
-| `ca.owner-class` | call-activation | owner is a sealed class instance | §3.2, §3.4 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver (activation) |
-| `ca.owner-holder` | call-activation | owner is a class holding a class field `N` and a `Vec<int>` field `Items` (projections) | §3.2, §3.4 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
-| `ca.owner-option` | call-activation | owner is an `Option<T>` of a class | §3.2, §3.4 | accept; managed = Stage-0 native = self native | CaCall (activation) |
-| `ca.owner-linear` | call-activation | owner is an `IDisposable` class (linear) | §2, §3.4 | accept; managed = Stage-0 native = self native | CaCall (activation) |
-| `ca.owner-struct` | call-activation | owner is a readonly struct holding a `Vec<int>` | §3.2, §3.4 | accept; managed = Stage-0 native = self native | CaReceiver (activation) |
+| `ca.owner-vec` | call-activation | owner is a `Vec<int>` local | §3.2, §3.3 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
+| `ca.owner-class` | call-activation | owner is a sealed class instance | §3.2, §3.3 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver (activation) |
+| `ca.owner-holder` | call-activation | owner is a class holding a class field `N` and a `Vec<int>` field `Items` (projections) | §3.2, §3.3 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
+| `ca.owner-option` | call-activation | owner is an `Option<T>` of a class | §3.2, §3.3 | accept; managed = Stage-0 native = self native | CaCall (activation) |
+| `ca.owner-linear` | call-activation | owner is an `IDisposable` class (linear) | §2, §3.3 | accept; managed = Stage-0 native = self native | CaCall (activation) |
+| `ca.owner-struct` | call-activation | owner is a readonly struct holding a `Vec<int>` | §3.2, §3.3 | accept; managed = Stage-0 native = self native | CaReceiver (activation) |
 | `ca.rel-same` | call-activation | the loaned and the moved place are the same local | §3.2 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
 | `ca.rel-ext` | call-activation | the loaned place extends the moved place (`x.N` loaned, `x` moved) | §3.2 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
 | `ca.rel-prefix` | call-activation | the moved place extends the loaned place (`x` loaned, `x.N` moved) | §3.2 | accept; managed = Stage-0 native = self native | CaCall/CaAssign (activation) |
@@ -466,9 +471,9 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `ca.loan-this-in` | call-activation | `this in` extension receiver | §3.2 | accept; managed = Stage-0 native = self native | CaReceiver (activation) |
 | `ca.loan-this-ref` | call-activation | `this ref` extension receiver | §3.2 | accept; managed = Stage-0 native = self native | CaReceiver (activation) |
 | `ca.loan-target` | call-activation | the assignment target is the loan (indexer set, compound index, ref local, field) | §3.2 | accept; managed = Stage-0 native = self native | CaAssign (activation) |
-| `ca.move-bare` | call-activation | move by passing the owner by value | §3.4 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
-| `ca.move-explicit` | call-activation | move through `Move(x)` | §3.4 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
-| `ca.move-consume` | call-activation | move through a consuming call (`o.Unwrap()`) | §3.4 | accept; managed = Stage-0 native = self native | CaCall (activation) |
+| `ca.move-bare` | call-activation | move by passing the owner by value | §3.3 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
+| `ca.move-explicit` | call-activation | move through `Move(x)` | §3.3 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
+| `ca.move-consume` | call-activation | move through a consuming call (`o.Unwrap()`) | §3.3 | accept; managed = Stage-0 native = self native | CaCall (activation) |
 | `ca.form-local` | call-activation | the call is to a static local function | §3.2 | accept; managed = Stage-0 native = self native | CaCall (activation) |
 | `ca.form-static` | call-activation | the call is to a static method | §3.2 | accept; managed = Stage-0 native = self native | CaCall (activation) |
 | `ca.form-instance` | call-activation | the call is to an instance method | §3.2 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver (activation) |
@@ -482,7 +487,7 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `ca.form-assign-field` | call-activation | field assignment whose value moves the owner (`x.N = Take(x)`, `x.N.V = PeekH(x)`) | §3.2 | accept; managed = Stage-0 native = self native | CaAssign (activation) |
 | `ca.control-unrelated` | call-activation | control: the same shapes on distinct owners (accepted; executed) | §3.2 | accept; managed = Stage-0 native = self native | CaCall/CaReceiver/CaAssign (activation) |
 | `ca.control-shared-read-reserved` | call-activation | control: shared reads of the target owner in the value (`x[0] = x.Count + x[1]`) | §3.2 two-phase | accept; managed = Stage-0 native = self native | CaAssign (activation) |
-| `ca.control-own-slot` | call-activation | control: `x = Move(x)` (own slot, legal) | §3.4 | accept; managed = Stage-0 native = self native | CaAssign (activation) |
+| `ca.control-own-slot` | call-activation | control: `x = Move(x)` (own slot, legal) | §3.3 | accept; managed = Stage-0 native = self native | CaAssign (activation) |
 | `view.lifetimeof` | views | `[return: LifetimeOf("x")]` that returns a view of `x` (or a slice of it) | §3.3 LifetimeOf | accept; managed = Stage-0 native = self native | ViewReturn (activation) |
 | `view.lifetimeof-two` | views | `[return: LifetimeOf("x", "y")]` | §3.3 LifetimeOf | accept; managed = Stage-0 native = self native | ViewReturn (activation) |
 | `view.call-site-other-mutated` | views | the call site mutates the input not named by `LifetimeOf` while the result lives | §3.3 | accept; managed = Stage-0 native = self native | ViewReturn (activation) |
@@ -528,47 +533,47 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `uswitch.nonunion-label` | union-switch | at least one label is not a union case (`Some/None/Ok/Err(..)`), a discard or a designation-free `var`/type pattern | §3.4 | accept; managed = Stage-0 native = self native | UnionSwitch |
 | `uswitch.stmt-nonunion-label` | union-switch | a switch statement with such a label (root N19: self dropped these labels) | §3.4 | accept; managed = Stage-0 native = self native | UnionSwitch |
 | `uswitch.expr-whole-union-arm` | union-switch | a switch expression with such an arm | §3.4 | accept; managed = Stage-0 native = self native | UnionSwitch |
-| `cond.temp-arm-arg` | temporaries | a temporary `Vec` viewed in one arm of a conditional passed as an argument | §3.7 temporaries | accept; managed = Stage-0 native = self native | CondTemp (activation) |
-| `cond.temp-both-arms` | temporaries | temporaries viewed in both arms of a conditional argument | §3.7 temporaries | accept; managed = Stage-0 native = self native | CondTemp (activation) |
+| `cond.temp-arm-arg` | temporaries | a temporary `Vec` viewed in one arm of a conditional passed as an argument | §3.3 temporaries | accept; managed = Stage-0 native = self native | CondTemp (activation) |
+| `cond.temp-both-arms` | temporaries | temporaries viewed in both arms of a conditional argument | §3.3 temporaries | accept; managed = Stage-0 native = self native | CondTemp (activation) |
 | `arith.float-int-const` | arith | `unchecked((long)c)` / `(ulong)`, `(int)`, `(uint)` of an in-range float constant (replaces the `nint`/`nuint` forms cut by C17) | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
-| `arith.float-int-const-oob` | arith | the same conversions of an out-of-range float constant (saturating) | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
+| `arith.float-int-const-oob` | arith | the same conversions of an out-of-range float constant (the value that Roslyn folds, not saturated) | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `arith.float-int-const-special` | arith | the same conversions of an infinity or NaN constant | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `arith.float-int-runtime` | arith | the same conversions of a runtime `double`/`float` local | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `arith.int-bounds` | arith | `long.MinValue`/`MaxValue`, `ulong.MaxValue`, `int.MinValue`/`MaxValue`, `uint.MaxValue` | §5 numeric lowering | accept; managed = Stage-0 native = self native | FloatNint (activation) |
 | `std.append-nonseekable` | Std | `File.AppendAllText` / `File.OpenAppend(..).WriteAll` to `/dev/stdout` or `/dev/stderr` (a pipe in the harness) | §3.6 File | accept; managed = Stage-0 native = self native | StdAppend (activation) |
-| `gen.auto-generated-header` | generated | `// <auto-generated/>` first line: the Analyzer must still report | §6 analyzer parity | accept; managed = Stage-0 native = self native | * (activation) |
-| `gen.file-name-g-cs` | generated | the program is compiled as `Program.g.cs`: the Analyzer must still report | §6 analyzer parity | accept; managed = Stage-0 native = self native | * (activation) |
+| `gen.auto-generated-header` | generated | `// <auto-generated/>` first line: the Analyzer must still report | §4 diagnostic parity | accept; managed = Stage-0 native = self native | * (activation) |
+| `gen.file-name-g-cs` | generated | the program is compiled as `Program.g.cs`: the Analyzer must still report | §4 diagnostic parity | accept; managed = Stage-0 native = self native | * (activation) |
 | `pp.region` | declarations | control for C5: `#region`/`#endregion` stay valid | decided C5 scope | accept; managed = Stage-0 native = self native | DeclCuts (activation) |
 | `type.nested-nongeneric` | declarations | control for C8: a class nested in a non-generic class | decided C8 scope | accept; managed = Stage-0 native = self native | DeclCuts (activation) |
 | `type.multi-ctor` | declarations | control for C9: two constructors without chaining | decided C9 scope | accept; managed = Stage-0 native = self native | DeclCuts (activation) |
 | `decl.ctor-static-call` | declarations | control for N15: a constructor assigns its fields and calls a static method with its parameter | §2 zero-safety | accept; managed = Stage-0 native = self native | DeclCuts (activation) |
-| `flow.unreachable-section` | flow | borrow/move checks follow Roslyn reachability: a `default:` section that Roslyn proves unreachable (earlier value cases cover the input, CS0162) is not flow-checked, code after `return` and code after an unconditional Panic (`when false` and `if (false)` are cut C19 since 2026-11-17); a use after move there is accepted, the same body in a reachable `default:` is VIB001 | decided N13 rule (SPEC text pending) | accept; managed = Stage-0 native = self native | matrix probes only |
+| `flow.unreachable-section` | flow | borrow/move checks follow Roslyn reachability: a `default:` section that Roslyn proves unreachable (earlier value cases cover the input, CS0162) is not flow-checked, code after `return` and code after an unconditional Panic (`when false` and `if (false)` are cut C19 since 2026-11-17); a use after move there is accepted, the same body in a reachable `default:` is VIB001 | §3.7(3) | accept; managed = Stage-0 native = self native | matrix probes only |
 
 #### retired
 
 | Tag | Area | Feature | SPEC | Expected | Generator |
 |---|---|---|---|---|---|
-| `local.underscore` | locals | a real local named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `local.underscore-read` | locals | reading a variable named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `param.underscore` | locals | a parameter named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `field.underscore` | locals | a field named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | user-approved v0.2 cut C11 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.guard-const` | switch | `when` guard that is a constant expression of literals (`when 0.0 >= 0.0`); C# folds it like `when true`/`when false` — retired: cut C19; guards are non-constant | user-approved v0.2 cut C19 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.guard-true` | switch | `when true` guard — retired: cut C19; guards are non-constant | user-approved v0.2 cut C19 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.guard-false` | switch | `when false` guard — retired: cut C19; guards are non-constant | user-approved v0.2 cut C19 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.section-local` | switch | declaration directly in a switch section (switch-block declaration space) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | user-approved v0.2 cut C18 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.cross-section-var` | switch | variable declared directly in one section (local or `out var`), assigned and read in a later section — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | user-approved v0.2 cut C18 | accept; managed = Stage-0 native = self native | none (retired) |
-| `switch.cross-section-dup` | switch | the same name declared directly in two sections of one switch block (C# CS0128) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | user-approved v0.2 cut C18 | accept; managed = Stage-0 native = self native | none (retired) |
-| `pattern.relational` | patterns | relational pattern — retired: cut C20; case labels use constant, `or` and `not` patterns; relational tests move to `when` guards or `&&` conditions | user-approved v0.2 cut C20 | accept; managed = Stage-0 native = self native | none (retired) |
-| `pattern.and` | patterns | `and` pattern combinator — retired: cut C20; case labels use constant, `or` and `not` patterns | user-approved v0.2 cut C20 | accept; managed = Stage-0 native = self native | none (retired) |
-| `param.ref-readonly` | params | `ref readonly` parameter (CS9193 promoted) — retired: cut C10; `in` parameters instead | user-approved v0.2 cut C10 | accept; managed = Stage-0 native = self native | none (retired) |
-| `coll.conditional` | collections | conditional between collection expressions — retired: cut C16; a conditional chooses between collection locals instead | user-approved v0.2 cut C16 | accept; managed = Stage-0 native = self native | none (retired) |
-| `coll.conditional-unparenthesized` | collections | `c ? [a] : [b]` without parentheses — retired: cut C16; a conditional chooses between collection locals instead | user-approved v0.2 cut C16 | accept; managed = Stage-0 native = self native | none (retired) |
-| `ca.loan-ref-readonly` | call-activation | `ref readonly` parameter (`in` or `ref` argument) — retired: cut C10; `in` parameters, with an explicit `in` or an implicit by-reference argument (`ca.loan-in-implicit`) | user-approved v0.2 cut C10 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-const` | arith | `unchecked((nint)c)` / `(nuint)` of an in-range float constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-const-oob` | arith | `unchecked((nint)c)` / `(nuint)` of an out-of-range float constant (saturating) — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-const-special` | arith | `unchecked((nint)c)` / `(nuint)` of an infinity or NaN constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.float-nint-runtime` | arith | the same conversions of a runtime `double`/`float` local — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
-| `arith.nint-bounds` | arith | `nint.MinValue`/`MaxValue`, `nuint.MinValue`/`MaxValue` — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | user-approved v0.2 cut C17 | accept; managed = Stage-0 native = self native | none (retired) |
+| `local.underscore` | locals | a real local named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `local.underscore-read` | locals | reading a variable named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `param.underscore` | locals | a parameter named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `field.underscore` | locals | a field named `_` — retired: cut C11; the generator declares no symbol named `_`; the discard forms stay (`assign.underscore`, `out.underscore`, `out.var-discard`, `out.typed-discard`, `pattern.type-discard`, `pattern.discard`) | §1 closed subset (cut C11) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.guard-const` | switch | `when` guard that is a constant expression of literals (`when 0.0 >= 0.0`); C# folds it like `when true`/`when false` — retired: cut C19; guards are non-constant | §1 closed subset (cut C19) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.guard-true` | switch | `when true` guard — retired: cut C19; guards are non-constant | §1 closed subset (cut C19) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.guard-false` | switch | `when false` guard — retired: cut C19; guards are non-constant | §1 closed subset (cut C19) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.section-local` | switch | declaration directly in a switch section (switch-block declaration space) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | §1 closed subset (cut C18) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.cross-section-var` | switch | variable declared directly in one section (local or `out var`), assigned and read in a later section — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | §1 closed subset (cut C18) | accept; managed = Stage-0 native = self native | none (retired) |
+| `switch.cross-section-dup` | switch | the same name declared directly in two sections of one switch block (C# CS0128) — retired: cut C18; a section that declares a local is wrapped in a block (Decut) | §1 closed subset (cut C18) | accept; managed = Stage-0 native = self native | none (retired) |
+| `pattern.relational` | patterns | relational pattern — retired: cut C20; case labels use constant, `or` and `not` patterns; relational tests move to `when` guards or `&&` conditions | §1 closed subset (cut C20) | accept; managed = Stage-0 native = self native | none (retired) |
+| `pattern.and` | patterns | `and` pattern combinator — retired: cut C20; case labels use constant, `or` and `not` patterns | §1 closed subset (cut C20) | accept; managed = Stage-0 native = self native | none (retired) |
+| `param.ref-readonly` | params | `ref readonly` parameter (CS9193 promoted) — retired: cut C10; `in` parameters instead | §1 closed subset (cut C10) | accept; managed = Stage-0 native = self native | none (retired) |
+| `coll.conditional` | collections | conditional between collection expressions — retired: cut C16; a conditional chooses between collection locals instead | §1 closed subset (cut C16) | accept; managed = Stage-0 native = self native | none (retired) |
+| `coll.conditional-unparenthesized` | collections | `c ? [a] : [b]` without parentheses — retired: cut C16; a conditional chooses between collection locals instead | §1 closed subset (cut C16) | accept; managed = Stage-0 native = self native | none (retired) |
+| `ca.loan-ref-readonly` | call-activation | `ref readonly` parameter (`in` or `ref` argument) — retired: cut C10; `in` parameters, with an explicit `in` or an implicit by-reference argument (`ca.loan-in-implicit`) | §1 closed subset (cut C10) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-const` | arith | `unchecked((nint)c)` / `(nuint)` of an in-range float constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-const-oob` | arith | `unchecked((nint)c)` / `(nuint)` of an out-of-range float constant (saturating) — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-const-special` | arith | `unchecked((nint)c)` / `(nuint)` of an infinity or NaN constant — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.float-nint-runtime` | arith | the same conversions of a runtime `double`/`float` local — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
+| `arith.nint-bounds` | arith | `nint.MinValue`/`MaxValue`, `nuint.MinValue`/`MaxValue` — retired: cut C17; the FloatNint anchor converts to `long`/`ulong`/`int`/`uint` (`arith.float-int-*`) | §1 closed subset (cut C17) | accept; managed = Stage-0 native = self native | none (retired) |
 
 #### near-miss
 
@@ -591,18 +596,18 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `optmut.nm-alias` | option slots | `o` read while an `OptionMut` of it is live — expected VIB003 | §3.2 | C#-valid, SPEC rejects: frontends agree on IDs | OptionSlot (extended) |
 | `optref.nm-write` | option slots | field write through an `AsRef()` (shared) binding — expected VIB004 | §3.1 shared pattern binding | C#-valid, SPEC rejects: frontends agree on IDs | OptionSlot (extended) |
 | `optslot.nm-place-write` | option slots | field write through a plain `o is Some<Cell>(var c)` place binding (shared unless `.AsMut()`) — expected VIB004 | §3.1 | C#-valid, SPEC rejects: frontends agree on IDs | OptionSlot (extended) |
-| `optmut.nm-move` | option slots | an `AsMut()` binding passed by value (move out of a borrow) — expected a rejection (ID not fixed by SPEC) | §3 | C#-valid, SPEC rejects: frontends agree on IDs | OptionSlot (extended) |
+| `optmut.nm-move` | option slots | an `AsMut()` binding passed by value (move out of a borrow) — expected VIB005 | §3.4 | C#-valid, SPEC rejects: frontends agree on IDs | OptionSlot (extended) |
 | `optmut.nm-overlap` | option slots | `Two(o.AsMut(), o.AsMut())` — expected VIB002 | §3.3 | C#-valid, SPEC rejects: frontends agree on IDs | OptionSlot (extended) |
 | `mut.nm-from-shared` | [Mut] receivers | unmarked method calling a `[Mut]` method on `this` — expected VIB004 | §3.1 `[Mut]` body verification | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
 | `mut.nm-in-param` | [Mut] receivers | `[Mut]` call through an `in` parameter — expected VIB004 | §3.1 | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
-| `mut.nm-two-phase` | [Mut] receivers | `a.Add(a.Drain())`: exclusive argument under a reserved exclusive receiver — expected VIB002 or VIB003 | §3.2 two-phase | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
+| `mut.nm-two-phase` | [Mut] receivers | `a.Add(a.Drain())`: exclusive argument under a reserved exclusive receiver — expected VIB003 | §3.2 two-phase | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
 | `mut.nm-borrow-live` | [Mut] receivers | `a.Add(1)` while a span of `a.Items` is live — expected VIB003 | §3.2 | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
 | `mut.nm-foreach-mutate` | [Mut] receivers | `foreach (var g in a.Items) a.Add(g)` — expected VIB003 | §3.2 foreach | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
-| `mut.nm-moved` | [Mut] receivers | `var h = a;` moves the class, then `a.Add(1)` — expected VIB001 | §3.4 | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
+| `mut.nm-moved` | [Mut] receivers | `var h = a;` moves the class, then `a.Add(1)` — expected VIB001 | §4 VIB001 | C#-valid, SPEC rejects: frontends agree on IDs | MutReceiver (extended) |
 | `utf8.nm-mutate-owner` | UTF-8 views | `sb.Append(..)` inside `foreach (var l in sb.Lines())` — expected VIB003 | §2 | C#-valid, SPEC rejects: frontends agree on IDs | Utf8View (extended) |
 | `utf8.nm-slice-after-clear` | UTF-8 views | `sb.Clear()` while a slice of `sb` is live — expected VIB003 | §2, §3.2 | C#-valid, SPEC rejects: frontends agree on IDs | Utf8View (extended) |
 | `utf8.nm-view-local` | UTF-8 views | `var lines = text.Lines();` (view in a local) — expected VIB000 | §2 closed foreach views | C#-valid, SPEC rejects: frontends agree on IDs | Utf8View (extended) |
-| `std.nm-map-moved` | Std | `var m2 = m;` moves an `IntMap`, then `m.Set(..)` — expected VIB001 | §3.4 | C#-valid, SPEC rejects: frontends agree on IDs | StdText (extended) |
+| `std.nm-map-moved` | Std | `var m2 = m;` moves an `IntMap`, then `m.Set(..)` — expected VIB001 | §4 VIB001 | C#-valid, SPEC rejects: frontends agree on IDs | StdText (extended) |
 | `std.nm-map-key-borrow` | Std | `m.Set(..)` while a `KeyAt` slice of `m` is live — expected VIB003 | §3.2 | C#-valid, SPEC rejects: frontends agree on IDs | StdText (extended) |
 | `std.nm-buf-borrow` | Std | `sb.Append(..)` while `sb.AsUtf8()` is live — expected VIB003 | §3.2 | C#-valid, SPEC rejects: frontends agree on IDs | StdText (extended) |
 
@@ -610,8 +615,8 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 
 | Tag | Area | Feature | SPEC | Expected | Generator |
 |---|---|---|---|---|---|
-| `ca.borrow-then-move` | call-activation | an earlier argument, receiver or assignment target borrows a place that a later operand of the same call or assignment moves | §3.2 call activation (model; SPEC text pending) | C#-valid, SPEC rejects with VIB003 | CaCall/CaReceiver/CaAssign (activation) |
-| `ca.move-then-use` | call-activation | an earlier argument moves a place that a later argument borrows | §3.4 use after move | C#-valid, SPEC rejects with VIB001 | CaCall (activation) |
+| `ca.borrow-then-move` | call-activation | an earlier argument, receiver or assignment target borrows a place that a later operand of the same call or assignment moves | §3.3 call activation | C#-valid, SPEC rejects with VIB003 | CaCall/CaReceiver/CaAssign (activation) |
+| `ca.move-then-use` | call-activation | an earlier argument moves a place that a later argument borrows | §4 VIB001 | C#-valid, SPEC rejects with VIB001 | CaCall (activation) |
 | `view.lifetimeof-violated` | views | `[return: LifetimeOf("x")]` with a body that may return `y` | §3.3 LifetimeOf | C#-valid, SPEC rejects with VIB007 | ViewReturn (activation) |
 | `view.elision-this-violated` | views | instance method whose elided result is tied to `this` returns the view parameter | §3.3 elision | C#-valid, SPEC rejects with VIB007 | ViewReturn (activation) |
 | `view.elision-ambiguous` | views | two borrowed inputs (views or `OptionRef`) and a returned view without `LifetimeOf` | §3.3 elision | C#-valid, SPEC rejects with VIB007 | ViewReturn (activation) |
@@ -626,12 +631,12 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `view.loop-moved-source-used` | views | a view moved by an assignment value used at the top of the next iteration (a real use after move) | §3.2 item 1 | C#-valid, SPEC rejects with VIB001 | ViewMove (activation) |
 | `view.rebind-old-derived-live` | views | a view derived from the old value (`u = t[..1]`) is still live when the old owner is mutated after the rebinding (a real conflict) | §3.2 | C#-valid, SPEC rejects with VIB003 | ViewMove (activation) |
 | `view.assign-value-then-use` | views | the value of an assignment to a `!Copy` view used as a receiver, an argument or a chain (`(s = b.AsSpan()).Length`, `[0]`, `[1..].Length`, `Len(s = ..)`, `t = s = ..`, `(m = o2.AsMut()).IsSome`), then the view used again: exactly VIB001 | §3.2 item 1 | C#-valid, SPEC rejects with VIB001 | ViewMove (activation) |
-| `cond.temp-escapes-statement` | temporaries | a conditional whose arm views a temporary is stored in a local | §3.7 temporaries | C#-valid, SPEC rejects with VIB007 | CondTemp (activation) |
+| `cond.temp-escapes-statement` | temporaries | a conditional whose arm views a temporary is stored in a local | §3.3 temporaries | C#-valid, SPEC rejects with VIB007 | CondTemp (activation) |
 | `decl.this-call-after-init` | declarations | a constructor calls an instance method on `this` after every field is assigned (decided N15: in v0.2 a constructor may not call an instance method on `this`, read an instance property through `this` or let `this` escape, whatever is assigned) | §2 zero-safety (N15: SPEC aligned to the implementations) | C#-valid, SPEC rejects with VIB008 | DeclCuts (activation) |
 | `decl.this-call-before-init` | declarations | a constructor calls an instance method on `this` before a non-zero-safe field is initialized | §2 zero-safety | C#-valid, SPEC rejects with VIB008 | DeclCuts (activation) |
 | `snd.expect-conflict` | soundness | a later use keeps the loan live across a conflicting invalidation of its owner (placements after, branch, loop, switch, after-loop, nested-use-last, scope-exit) | §3.2 borrows | C#-valid, SPEC rejects with VIB003 | Snd* (soundness) |
-| `snd.expect-use-after-move` | soundness | the loan is re-acquired from an owner that an earlier statement moved (placements reacquire, loop-reacquire with a moving invalidator) | §3.1 moves | C#-valid, SPEC rejects with VIB001 | Snd* (soundness) |
-| `snd.expect-field-move` | soundness | a `Vec` field is moved out of a class (`var it = h.Items;`), whatever the placement | §3.1 moves | C#-valid, SPEC rejects with VIB005 | Snd* (soundness) |
+| `snd.expect-use-after-move` | soundness | the loan is re-acquired from an owner that an earlier statement moved (placements reacquire, loop-reacquire with a moving invalidator) | §4 VIB001 | C#-valid, SPEC rejects with VIB001 | Snd* (soundness) |
+| `snd.expect-field-move` | soundness | a `Vec` field is moved out of a class (`var it = h.Items;`), whatever the placement | §4 VIB005 | C#-valid, SPEC rejects with VIB005 | Snd* (soundness) |
 
 #### banned
 
@@ -657,8 +662,8 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 | `banned.object` | banned | `object` / boxing | §1 | reject with VIB000 | Banned |
 | `banned.checked` | banned | `checked(...)` | §1 | reject with VIB000 | Banned |
 | `banned.inheritance` | banned | class inheritance | §1 | reject with VIB000 | Banned |
-| `banned.object-initializer` | banned | object/collection member initializer `new S { A = 1 }` (listed in SPEC from candidate-freeze-3; freeze-2 frontends already fail closed) | §1 closed subset | reject with VIB000 | Banned |
-| `banned.collection-return-span` | banned | collection expression returned as `ReadOnlySpan<T>`/`Span<T>` on a reachable path (`return [];`, `return [1, 2];`, `=> [1]`); a collection rvalue has its destination's storage and there is no static-data promotion | §3.7 storage contract (decided; SPEC text pending) | reject with VIB007 | Banned |
+| `banned.object-initializer` | banned | object/collection member initializer `new S { A = 1 }` | §1 closed subset | reject with VIB000 | Banned |
+| `banned.collection-return-span` | banned | collection expression returned as `ReadOnlySpan<T>`/`Span<T>` on a reachable path (`return [];`, `return [1, 2];`, `=> [1]`); a collection rvalue has its destination's storage and there is no static-data promotion | §3.7 storage contract | reject with VIB007 | Banned |
 | `banned.default-nonzerosafe` | banned | `default` of a non-zero-safe type (Vec<T>) | §2 zero-safety (1) | reject with VIB008 | Banned |
 
 #### scenario
@@ -709,26 +714,26 @@ buckets keep their meaning; they are never reported as uncovered). The C10–C21
 
 | Tag | Area | Feature | SPEC | Expected | Generator |
 |---|---|---|---|---|---|
-| `cut.localfunc-in-switch-section` | cut | local function declared directly in a switch section (inside a braced block stays valid) | user-approved v0.2 cut (not yet in SPEC) | reject with VIB000 | SwitchStmt/Const |
-| `cut.struct-piecewise-owned` | cut | piecewise init (field assignment or out) of a not-yet-fully-initialized struct with owned/drop fields, directly or nested | user-approved v0.2 cut (not yet in SPEC) | reject with VIB000 | StructInit/RefParams |
-| `cut.generic-pattern` | cut | any pattern other than `var` and discard on a value of open type-parameter type: constant, relational, type and declaration patterns (`x is 0`, `x is > 0 or <= 0`, `x is int`, `x is Box b`, `x is int and > 0`) and switch arms or case labels of those kinds; one VIB000 at the governing expression (`x is var v` and `_` stay valid) | decided v0.2 cut C4 (SPEC/cut list pending) | reject with VIB000 | matrix probes only |
-| `cut.preprocessor` | cut | conditional compilation directives (`#if`, `#elif`, `#else`, `#endif`, `#define`, `#undef`); one VIB000 per file at the first directive keyword (`#region`, `#pragma`, `#nullable` stay valid) | decided v0.2 cut (SPEC/cut list pending) | reject with VIB000 | DeclCuts (activation) |
-| `cut.file-type` | cut | file-local types (`file class`, `file struct`); VIB000 at `file` | decided v0.2 cut (SPEC/cut list pending) | reject with VIB000 | DeclCuts (activation) |
-| `cut.partial` | cut | partial types and members (single-part `partial` classes included; the Std Sys catalog is exempt); VIB000 at `partial` | decided v0.2 cut (SPEC/cut list pending) | reject with VIB000 | DeclCuts (activation) |
-| `cut.nested-in-generic` | cut | a type nested in a generic type (`Outer<T>.Inner`); VIB000 at the nested type's identifier (non-generic nesting stays valid) | decided v0.2 cut (SPEC/cut list pending) | reject with VIB000 | DeclCuts (activation) |
-| `cut.ctor-chaining` | cut | constructor chaining `: this(...)`; VIB000 at `this` (`: base(...)` is C21) | decided v0.2 cut (SPEC/cut list pending) | reject with VIB000 | DeclCuts (activation) |
-| `cut.ref-readonly-param` | cut | C10: a `ref readonly` parameter (method, local function, constructor, operator, indexer); anchor `ref` (`in` parameters and `ref readonly` locals/returns stay) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.underscore-decl` | cut | C11: declaring any symbol named `_` (local, parameter, field, property, method, type, type parameter, label, foreach variable, namespace, using alias, query range variable, tuple element name); anchor `_` (discards stay: `_ = e`, `out _`, `out var _`, `_` patterns) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.optional-param` | cut | C12: a parameter with a default value or `[Optional]`/`[DefaultParameterValue]`; anchor the parameter's first token | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.named-arg-order` | cut | C13: a named argument whose position differs from its parameter's index; anchor the argument name (named arguments in position stay) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.this-assign` | cut | C14: assignment to `this` (simple, compound, deconstruction, prefix/postfix `++`/`--`) and `ref this`/`out this` as a writable ref; anchor `this` | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.conditional-ref` | cut | C15: a conditional ref expression `c ? ref a : ref b`; anchor `?` | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.nested-collection` | cut | C16: a collection expression as an element or spread operand of another collection expression, a `?:` branch or a switch-expression arm value; anchor the inner `[` | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.native-int` | cut | C17: `nint`/`nuint` (and `IntPtr`/`UIntPtr`) in any type position, cast, `sizeof`, generic argument or member access; anchor the type token | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.switch-section-decl` | cut | C18: a statement directly in a switch section that declares a switch-block-scoped local (local declaration, or an out/pattern/deconstruction variable in an expression statement or `if` condition); anchor the statement's first token (a local function reports both C1 and C18) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.constant-condition` | cut | C19: a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or a constant switch selector (literal `true` loop conditions and `for (;;)` stay); anchor the condition's first token | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.relational-and-pattern` | cut | C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard, property, positional and list patterns stay) | user-approved v0.2 cut (2026-11-17) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
-| `cut.base-ctor-call` | cut | C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays) | decided v0.2 cut C21 (2026-11-18) | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.localfunc-in-switch-section` | cut | local function declared directly in a switch section (inside a braced block stays valid) | §1 closed subset | reject with VIB000 | SwitchStmt/Const |
+| `cut.struct-piecewise-owned` | cut | piecewise init (field assignment or out) of a not-yet-fully-initialized struct with owned/drop fields, directly or nested | §1 closed subset | reject with VIB000 | StructInit/RefParams |
+| `cut.generic-pattern` | cut | any pattern other than `var` and discard on a value of open type-parameter type: constant, relational, type and declaration patterns (`x is 0`, `x is > 0 or <= 0`, `x is int`, `x is Box b`, `x is int and > 0`) and switch arms or case labels of those kinds; one VIB000 at the governing expression (`x is var v` and `_` stay valid) | §1 closed subset (cut C4) | reject with VIB000 | matrix probes only |
+| `cut.preprocessor` | cut | conditional compilation directives (`#if`, `#elif`, `#else`, `#endif`, `#define`, `#undef`); one VIB000 per file at the first directive keyword (`#region`, `#pragma`, `#nullable` stay valid) | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
+| `cut.file-type` | cut | file-local types (`file class`, `file struct`); VIB000 at `file` | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
+| `cut.partial` | cut | partial types and members (single-part `partial` classes included; the Std Sys catalog is exempt); VIB000 at `partial` | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
+| `cut.nested-in-generic` | cut | a type nested in a generic type (`Outer<T>.Inner`); VIB000 at the nested type's identifier (non-generic nesting stays valid) | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
+| `cut.ctor-chaining` | cut | constructor chaining `: this(...)`; VIB000 at `this` (`: base(...)` is C21) | §1 closed subset | reject with VIB000 | DeclCuts (activation) |
+| `cut.ref-readonly-param` | cut | C10: a `ref readonly` parameter (method, local function, constructor, operator, indexer); anchor `ref` (`in` parameters and `ref readonly` locals/returns stay) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.underscore-decl` | cut | C11: declaring any symbol named `_` (local, parameter, field, property, method, type, type parameter, label, foreach variable, namespace, using alias, query range variable, tuple element name); anchor `_` (discards stay: `_ = e`, `out _`, `out var _`, `_` patterns) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.optional-param` | cut | C12: a parameter with a default value or `[Optional]`/`[DefaultParameterValue]`; anchor the parameter's first token | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.named-arg-order` | cut | C13: a named argument whose position differs from its parameter's index; anchor the argument name (named arguments in position stay) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.this-assign` | cut | C14: assignment to `this` (simple, compound, deconstruction, prefix/postfix `++`/`--`) and `ref this`/`out this` as a writable ref; anchor `this` | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.conditional-ref` | cut | C15: a conditional ref expression `c ? ref a : ref b`; anchor `?` | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.nested-collection` | cut | C16: a collection expression as an element or spread operand of another collection expression, a `?:` branch or a switch-expression arm value; anchor the inner `[` | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.native-int` | cut | C17: `nint`/`nuint` (and `IntPtr`/`UIntPtr`) in any type position, cast, `sizeof`, generic argument or member access; anchor the type token | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.switch-section-decl` | cut | C18: a statement directly in a switch section that declares a switch-block-scoped local (local declaration, or an out/pattern/deconstruction variable in an expression statement or `if` condition); anchor the statement's first token (a local function reports both C1 and C18) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.constant-condition` | cut | C19: a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or a constant switch selector (literal `true` loop conditions and `for (;;)` stay); anchor the condition's first token | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.relational-and-pattern` | cut | C20: a relational pattern (`< e`, `<= e`, `> e`, `>= e`) or an `and` pattern anywhere; anchor the operator or `and` (`or`, `not`, constant, type, declaration, `var`, discard and positional patterns stay) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
+| `cut.base-ctor-call` | cut | C21: a base constructor initializer `: base(...)`, with or without arguments, on any constructor; anchor `base` (C9 `: this(...)` is a separate cut; a constructor without an initializer stays) | §1 closed subset | reject with VIB000 | matrix probes only; tagged by the C10–C21 scan |
 
 ### 5.1 Pairwise interactions
 
@@ -788,26 +793,26 @@ cuts C5–C9 have their own table below.
 | `banned.object` | `object` / boxing | §1 | VIB000 | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
 | `banned.checked` | `checked(...)` | §1 | VIB000 | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
 | `banned.inheritance` | class inheritance | §1 | VIB000 | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
-| `banned.object-initializer` | object/collection member initializer `new S { A = 1 }` | §1 closed subset (listed from candidate-freeze-3; not in freeze-2's SPEC) | VIB000 | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
+| `banned.object-initializer` | object/collection member initializer `new S { A = 1 }` | §1 closed subset | VIB000 | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
 | `banned.default-nonzerosafe` | `default` of a non-zero-safe type (Vec<T>) | §2 zero-safety (1) | VIB008 | VIB008 / VIB008 / VIB008 | OK | VIB008 / VIB008 / VIB008 | OK | VIB008 / VIB008 / VIB008 | OK |
-| `banned.collection-return-span` (corpus r6) | `return [];` of an enum-typed `ReadOnlySpan<T>` on a reachable path | §3.7 storage contract (decided; SPEC text pending) | VIB007 | not run | — | VIB007 / VIB007 / VIB007 | OK | VIB007 / VIB007 / VIB007 | OK |
-| `banned.collection-return-span` (corpus r7) | `return [1, 2];` of a `ReadOnlySpan<int>` on a reachable path | §3.7 storage contract (decided; SPEC text pending) | VIB007 | not run | — | VIB007 / VIB007 / VIB007 | OK | VIB007 / VIB007 / VIB007 | OK |
-| `cut.localfunc-in-switch-section` | local function declared directly in a switch section | user-approved v0.2 cut | VIB000 | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
-| `cut.struct-piecewise-owned` | piecewise init of a not-yet-initialized struct with owned fields | user-approved v0.2 cut | VIB000 | accept / accept / VIB001 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | `x is 0` on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | `x is > 0 or <= 0` (T = long) on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000,VIB001 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | `x is int` (T = int and long) on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | `x is Box b` on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | `x is int and > 0` on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | switch arm `> 0 =>` on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | switch arm `int i =>` on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `cut.generic-pattern` | `case 5:` on `T x` on a value of open type-parameter type | decided v0.2 cut C4 (SPEC/cut list pending) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
-| `control.localfunc-in-braced-section-block` | valid control next to a cut | user-approved v0.2 cut | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.struct-plain-fieldwise` | valid control next to a cut | user-approved v0.2 cut | accept | accept / accept / VIB001 | violation | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.struct-owned-overwrite-after-full-init` | valid control next to a cut | user-approved v0.2 cut | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.generic-var-pattern` | `x is var v` on `T x`: valid control next to C4 | decided v0.2 cut C4 | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.generic-discard-arm` | switch arm `_ =>` on `T x`: valid control next to C4 | decided v0.2 cut C4 | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
-| `control.generic-var-arm` | switch arm `var v =>` on `T x`: valid control next to C4 | decided v0.2 cut C4 | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
+| `banned.collection-return-span` (corpus r6) | `return [];` of an enum-typed `ReadOnlySpan<T>` on a reachable path | §3.7 storage contract | VIB007 | not run | — | VIB007 / VIB007 / VIB007 | OK | VIB007 / VIB007 / VIB007 | OK |
+| `banned.collection-return-span` (corpus r7) | `return [1, 2];` of a `ReadOnlySpan<int>` on a reachable path | §3.7 storage contract | VIB007 | not run | — | VIB007 / VIB007 / VIB007 | OK | VIB007 / VIB007 / VIB007 | OK |
+| `cut.localfunc-in-switch-section` | local function declared directly in a switch section | §1 closed subset (cut C1) | VIB000 | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
+| `cut.struct-piecewise-owned` | piecewise init of a not-yet-initialized struct with owned fields | §1 closed subset (cut C2) | VIB000 | accept / accept / VIB001 | violation | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | `x is 0` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | `x is > 0 or <= 0` (T = long) on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000,VIB001 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | `x is int` (T = int and long) on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | VIB000 / VIB000 / VIB000 | OK | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | `x is Box b` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | `x is int and > 0` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | switch arm `> 0 =>` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | switch arm `int i =>` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `cut.generic-pattern` | `case 5:` on `T x` on a value of open type-parameter type | §1 closed subset (cut C4) | VIB000 | not run | — | accept / accept / VIB000 | violation | VIB000 / VIB000 / VIB000 | OK |
+| `control.localfunc-in-braced-section-block` | valid control next to a cut | §1 closed subset (cut C1) | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.struct-plain-fieldwise` | valid control next to a cut | §1 closed subset (cut C2) | accept | accept / accept / VIB001 | violation | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.struct-owned-overwrite-after-full-init` | valid control next to a cut | §1 closed subset (cut C2) | accept | accept / accept / accept | OK | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.generic-var-pattern` | `x is var v` on `T x`: valid control next to C4 | §1 closed subset (cut C4) | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.generic-discard-arm` | switch arm `_ =>` on `T x`: valid control next to C4 | §1 closed subset (cut C4) | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
+| `control.generic-var-arm` | switch arm `var v =>` on `T x`: valid control next to C4 | §1 closed subset (cut C4) | accept | not run | — | accept / accept / accept | OK | accept / accept / accept | OK |
 
 OK* means every frontend reports the documented ID, but secondary IDs differ. Under the decided rule (§7.1) those are not compared.
 
@@ -847,7 +852,7 @@ The decided rule (§7.11) is that borrow, move and definite-assignment checks ru
 reachable. A `default:` section after value cases that cover the input is unreachable (Roslyn warns CS0162), so a use
 after move or an overlapping borrow inside it is not an error; the same code in a reachable `default:` is. Stage-0 and the
 Analyzer check the unreachable section on Round-11 candidate 1, so the three decided rows are violations there. The
-owner's fix (`/fix-r10-stage0-da`) is in Round-11 candidate 2, where all four rows are OK; they are now regression
+fix is in Round-11 candidate 2, where all four rows are OK; they are now regression
 probes. Corpus probes `z1`, `z2`, `z3` and `z7` (control) are the same shapes.
 
 | Row | Expected | Round-11 candidate 1: Analyzer / Stage-0 / self | Verdict | Round-11 candidate 2: Analyzer / Stage-0 / self | Verdict |
@@ -862,12 +867,12 @@ probes. Corpus probes `z1`, `z2`, `z3` and `z7` (control) are the same shapes.
 The decided cuts C5–C9 reject, with one VIB000 per cut per file at the first occurrence: conditional compilation
 directives (C5, at the directive keyword; `#region`, `#pragma` and `#nullable` stay valid), file-local types (C6, at
 `file`), partial types and members (C7, at `partial`; the Std Sys catalog is exempt), a type nested in a generic type
-(C8, at the nested type's identifier; nesting in a non-generic type stays valid) and constructor chaining
-`: this(...)` (C9, at `this`; `: base(...)` keeps its own rule). The probes are the Round-11 audit repros `pp1`,
-`fl1`, `y11`, `pp8` and `y02` with a single-part `partial class` and an `#if` inside a method body added, and three
-controls. Round-11 candidate 3 does not implement the cuts yet (O11-8a, O11-8b, O11-9), so every cut row is a
-violation there; the second and third C5 rows also print different output natively, because the native builds define
-no symbols (`DEBUG`, `NET11_0_OR_GREATER`) while the managed build does. The controls are OK.
+(C8, at the nested type's identifier; nesting in a non-generic type stays valid) and constructor chaining `: this(...)`
+(C9, at `this`; `: base(...)` is C21, below). The probes are the Round-11 audit repros `pp1`, `fl1`, `y11`, `pp8` and
+`y02` with a single-part `partial class` and an `#if` inside a method body added, and three controls. Round-11
+candidate 3 did not implement the cuts (O11-8a, O11-8b, O11-9), so every cut row is a violation there (all are OK from
+candidate 4 on, §6.12); the second and third C5 rows also print different output natively, because the native builds
+define no symbols (`DEBUG`, `NET11_0_OR_GREATER`) while the managed build does. The controls are OK.
 
 | Row | Construct | Expected | Round-11 candidate 3: Analyzer / Stage-0 / self | Verdict |
 |---|---|---|---|---|
@@ -1040,28 +1045,23 @@ ASan/LSan at `-O0` and `-O3` for both native compilers.
 | `decided.linear-switch-expr-guarded-discard-control` | `Some<R>(var v) => Eat(v), _ when p < 2 => 3, _ => 7` | accept | accept / accept / accept | OK | accept / accept / accept | OK |
 
 With the release-7.1 tool the matrix has 144 rows. On candidate 6 pre9, 133 are OK, 5 OK* and 6 `known:N20`, so
-`matrix` exits 1 under the default `--fail-on open` and 0 under `CONF_FAIL_ON=new` (§9). The managed run and the four
+`matrix` exited 1 under the default `--fail-on open` and 0 under `CONF_FAIL_ON=new` (§9). The managed run and the four
 ASan/LSan native runs of every control agree. The 59 probes of `probes/linear-switch/` cover the same shapes on place,
-rvalue and `Move(o)` scrutinees (41 as expected, 18 waiting on N20). On candidate 6 pre13 (roslyn-linear-switch and
-self-fix in) all 144 rows pass (139 OK, 5 OK*) and all 59 probes are as expected (§6.22).
+rvalue and `Move(o)` scrutinees (41 as expected, 18 waiting on N20). On candidate 6 pre13 all 144 rows pass (139 OK, 5
+OK*) and all 59 probes are as expected (§6.22).
 
 ## 6. Results
 
-All runs used 3–5 workers on a shared, heavily loaded 24-core WSL2 machine (load 15–40), under the
-`heavy` slot limit. "Frozen" is the Round-10 review tree. "Candidate" is the integration tree
-`candidate-freeze-2` (manifest digest `e0df31e9…a8`, 1017/1017 tests), copied read-only. "Round-11 candidate 1" (r11c1)
-is the integration tree after the Round-11 fixes (manifest `candidate-r11-1.sha256`, 711 files, digest
-`6d535fd0…1c60`, 1572/1572 tests); §6.9 has its results. "Round-11 candidate 2" (r11c2) adds the Stage-0 N13 fix,
-the self N13/N14 fix and this tool's release-3 (manifest `candidate-r11-2.sha256`, 1460 files, digest `2fa59a8f…ef29`,
-1625/1625 tests); §6.10 has its results. The later freezes 3–5 differ
-from freeze-2 only in documentation (`AGENTS.md`, `README.md`, `docs/ROADMAP*.md`, `docs/SPEC.md`); all 52 `src/` C#
-files are identical, so the compiler results below apply to them unchanged. Every run's
-`summary.json`, `curve.csv`, `report.md` and buckets are in `eng/conformance/corpus/`. The tables in §6.2–§6.4 show categories
-as they were at the first delivery, when N1–N10 had status `new`. Every root of those runs is now `fixed`: the Round-10 roots, both
-cuts, N1–N12 from Round-11 candidate 1 on, and N13 and N14 from Round-11 candidate 2 on (§3, §6.7). `report` renders
-the corpus runs with the current statuses. So in every re-rendered
-report a bucket of a fixed root shows as `regression:` (found on that tree, fixed later), with the category of the run
-in brackets.
+This section records the runs made while the tool was developed. Each one describes the snapshot it ran on, as it was
+then ("reproduces", "accepts" and root statuses included), not the current tree. "Frozen" is the Round-10 review tree.
+"Candidate" (also freeze-2) is the integration tree after it. "Round-11 candidate 1" (r11c1) adds the Round-11 fixes
+(§6.9), and "Round-11 candidate 2" (r11c2) the N13 and N14 fixes (§6.10). Later snapshots are introduced where they
+first appear. The runs used 3–6 workers on a shared, loaded 24-core machine.
+
+`eng/conformance/corpus/` has the `summary.json`, `curve.csv`, `report.md` and buckets (for some runs only a selection)
+of most runs; its `README.md` lists them. The tables in §6.2–§6.4 show categories as they were when N1–N10 had status
+`new`. `report` renders the corpus runs with the current statuses, so a bucket of a fixed root shows as `regression:`,
+with the category of the run in brackets.
 
 ### 6.1 Oracle trust
 
@@ -1137,7 +1137,7 @@ After the status change (N1–N10 `open`, the Round-10 roots and cuts `fixed`), 
   `for (int i = 0; i < 3; i += 0)`, or a nested anchor that writes the loop counter). The managed reference times out,
   so the run reported `managed-crash timeout` and compared partial outputs.
 
-Fixes made after the run, before delivery:
+Fixes made after the run:
 
 1. A managed timeout now marks the program as non-terminating. Its native legs are skipped, it is counted in
    `summary.json` (`nonTerminatingSkipped`), and it is not a disagreement. Replaying indexes 3001 and 6019 with the
@@ -1293,12 +1293,14 @@ compared like valid programs (§1). In the campaign:
 * Other warnings also have a few self rejections: 8 of 343 CS0162 programs, 1 of 82 CS0168, 2 of 59 CS0219 and 1 of 2
   CS8520. Each of them carries one of the `accept-reject` signatures above, which belong to N1, N2 and N9. A different
   root hiding behind the same coarse signature cannot be excluded (§8).
-* Whether semantic warnings such as CS9191, CS8793 and CS8794/CS8520 should be promoted like CS9192 is a question for
-  the owner. *Decided (§7.5): they are being promoted to errors, together with CS0183, CS0184 and CS8519.*
+* Semantic warnings such as CS9191, CS8793, CS8794 and CS8520 have since been promoted to errors like CS9192, together
+  with CS0183, CS0184 and CS8519 (§7.5).
 
 ### 6.7 New roots found by the fuzzer (N1–N14)
 
-Each root was vetted with standalone probes (`corpus/probes/`, with outputs on each tree). Roslyn and the Analyzer are clean unless stated otherwise. "Candidate" is the integration tree (freeze manifest digest `e0df31e9…a8`). N11 and N12 were found by the extended-profile campaign on that tree (§6.8). **N1–N12 are all fixed on Round-11 candidate 1** (§6.9): every probe below now gives the expected result (`*.r11c1.txt`), and the predicates in `known-roots.json` have status `fixed`. N13 and N14 were found on Round-11 candidate 1 (N13 follows a rule decided after it was found, §7.11). **Both are fixed on Round-11 candidate 2** (§6.10): every N13 and N14 probe gives the expected result there (`*.r11c2.txt`), and both have status `fixed`.
+Each root was vetted with standalone probes (`corpus/probes/`, with outputs on each tree). Roslyn and the Analyzer are clean unless stated otherwise. "Candidate" is freeze-2. N11 and N12 were found by the extended-profile campaign on that tree (§6.8), N13 and N14 on Round-11 candidate 1 (N13 follows a rule decided after it was found, §7.11). **All of them are fixed**: N1–N12 on Round-11 candidate 1 (§6.9), N13 and N14 on Round-11 candidate 2 (§6.10). Every probe below gives the expected result there (`*.r11c1.txt`, `*.r11c2.txt`), and the predicates in `known-roots.json` have status `fixed`.
+
+Many of the examples use forms that v0.2 has cut since (`ref readonly` parameters, a variable named `_`, `nint`, constant guards and conditions, relational and `and` patterns; §7 item 15). The C#-valid ones among them are now rejected with the cut's VIB000.
 
 **N1: self rejects a `ref` argument for a `ref readonly` / `in` parameter.** *Candidate: fixed for `ref readonly`; the `in` form still reproduces, but that program is warning-only (CS9191).*
 
@@ -1360,7 +1362,7 @@ static int F(int k)
 ```
 
 * C# parses `(nint)-2` as a binary minus on the type name (`nint` is a contextual keyword) and reports `CS0119 'nint' is a type, which is not valid in the given context`. Stage-0 reports CS0119. Self accepts.
-* Found on the frozen tree by the first calibration run (programs 610 and 967). The generator now prints negative `nint` literals as `(nint)(-2)` 85 % of the time, so the like-for-like runs hit it rarely.
+* Found on the frozen tree by the first calibration run (programs 610 and 967). The generator then printed negative `nint` literals as `(nint)(-2)` 85 % of the time, so the like-for-like runs hit it rarely. Since cut C17 it prints no `nint` at all.
 
 **N5: self skips a switch-expression arm it deems unreachable.** *Candidate: still reproduces.*
 
@@ -1583,16 +1585,16 @@ non-terminating). All 205 ordered pairs of the extended schedule were covered, e
 | N6, N7 | 6 each | 3109 / 636, 2630 / 521 | |
 | N4 | 3 | 3909 / 800 | one bucket shows Roslyn's CS0075 for `(nint)-2`; a predicate was added |
 | N10 | 2 | 12481 / 1768 | |
-| **N11** (new) | 2 | 987 / 286 | §6.7; routed to `/source-validity` |
-| **N12** (new) | 2 | 18649 / 2562 | §6.7; routed to `/source-validity` |
+| **N11** (new) | 2 | 987 / 286 | §6.7 |
+| **N12** (new) | 2 | 18649 / 2562 | §6.7 |
 | CUT2 | 1 | 8773 / 1399 | tool artefact, see below |
 | none | 4 | 20809 | tool artefact, see below |
 
 N5 and N9 were not hit. **Tool artefacts, fixed in the tool after the run:**
 
 * *Cut shape in dead code* (bucket 054, `regression:CUT2`). The piecewise owned-struct init sat in a `case … when
-  false:` section. Every frontend accepts it, because they all apply the cut in their flow analysis, and so does a
-  cut shape after `return`, in `if (false)` or after an unconditional Panic (probes `c2u_*`). The same shape in
+  false:` section. Every frontend accepts it, because they all apply this cut (C2) in their flow analysis. They also
+  accept it after `return`, in `if (false)` or after an unconditional Panic (probes `c2u_*`). The same shape in
   reachable code is rejected with VIB000 everywhere (`c2u_reachable_section`). The tagger now emits no `cut.*` tag
   for code that Roslyn proves unreachable or that follows an unconditional Panic (§7.10).
 * *Unbounded recursion* (buckets 073/075 and 091/094: one program each, two signatures). A generated local function
@@ -1612,7 +1614,7 @@ rising at minute 75 (15 by the end). The extended profile had not converged afte
 ### 6.9 Round-11 candidate 1
 
 Round-11 candidate 1 (r11c1) contains the fixes for N1–N12, cut C4 and the seven warning promotions (§7). Every run
-below used this delivery's tool with 3 workers; the two campaigns ran at the same time.
+below used the same tool version with 3 workers; the two campaigns ran at the same time.
 
 * **Gate.** `Vibranium.slnx` (with the tool) builds with 0 warnings and 0 errors, and so do the `Release` builds of
   `vib-self` and the tool.
@@ -1700,16 +1702,16 @@ and no compiler disagreement at all, across 113,425 programs (21,624 executed).
 
 ### 6.11 Round-11 candidate 3: activation profile recall
 
-Round-11 candidate 3 (r11c3) is the tree the Round-11 audit (Opus and Astra repros, roots O11-1 to O11-14) was run
+Round-11 candidate 3 (r11c3) is the tree the Round-11 audit (roots O11-1 to O11-14) was run
 against; its conformance tool is release-4. The activation profile (§2) was written from the audit's root
 descriptions and the call-activation model, not from its repro files, and the question was whether it rediscovers
 the audit roots, in particular O11-1 to O11-4, and how fast. The O11 predicates in `known-roots.json` were written
-from the ledger descriptions before the run (status `open` then; release-5 lists them as `fixed`, §3, so the stored
+from the audit's descriptions before the run (status `open` then; release-5 lists them as `fixed`, §3, so the stored
 `report.md` shows `regression:O11-…` where the run recorded `known:O11-…`).
 
 * **Gate.** `Vibranium.slnx` builds with 0 warnings and 0 errors, as does the `Release` build of the tool. Four default and two extended corpus programs replay
   identically, so the default and extended profiles are unchanged. The matrix (§5.2, 64 rows) gives 48 OK, 8 OK* and
-  8 violations, the 8 C5–C9 cut rows that candidate 3 does not implement yet (O11-8a, O11-8b, O11-9).
+  8 violations, the 8 C5–C9 cut rows that candidate 3 did not implement (O11-8a, O11-8b, O11-9).
 * **Smoke run** (seed 8282, 200 programs, 4 minutes): 71 buckets; O11-1 to O11-13 were all hit, O11-1 with the first
   program.
 * **Recall run** (seed 8181, 60 minutes, 3 workers, `corpus/r11c3-activation-8181/`): 13,484 programs (224.7 per
@@ -1750,7 +1752,8 @@ to another error (9, O11-6), Stage-0's extra VIB000 for `nint` bounds next to an
 * O11-1 has a self side that Stage-0 does not share: self accepts `Eat(in x, Move(x))`, `x.R(Move(x))` on a readonly
   struct and `new W(in x, Move(x))`, where Stage-0 reports VIB003 (bucket 110). Pre-model IDs show up as
   `spec-wrong-id`: a moved field projection `Eat(in x, Move(x.Items))` is VIB005 (and VIB003 in Stage-0 only, bucket
-  052), and `Eat(out x, x)` is VIB001 in Stage-0. The call-activation model makes all of them VIB003.
+  052), and `Eat(out x, x)` is VIB001 in Stage-0. The call-activation model makes all of them VIB003 (with VIB005 next
+  to it for the field move, §7 item 12).
 * O11-13 also reproduces with the file name alone (`Program.g.cs`, no header; bucket 012).
 * The CI gate run found one more O11-10 form: `new W(in x, x.Unwrap())`, where self adds VIB001 at the `in` argument
   (Stage-0 VIB003 only).
@@ -1766,8 +1769,7 @@ was ever accepted by every frontend.
 
 **Curve.** Buckets keep growing (673 at minute 60) because each open root has many signatures (O11-13 alone pairs the
 Analyzer's silence with every Stage-0 ID set). The unattributed column rose to 80 by minute 60 with the pre-run
-predicates; with the vetted predicates it is 0. This run measures recall, not convergence: convergence is for the next
-candidate, once the O11 fixes are in.
+predicates; with the vetted predicates it is 0. This run measures recall, not convergence.
 
 **Replay.** The run used the build before the N15 decision. Since then the `DeclCuts` constructor shape draws one of
 three variants (before init, after init, static-call control) instead of two, with the same single random draw. So a
@@ -1784,7 +1786,7 @@ promotions). With the release-5 tool:
 * **CI gates** (seed 1 × 300, `--fail-on open`): default 0 buckets in 48 s (150 valid, 13 warning-only, 137 invalid,
   50 executed); activation 0 buckets in 62 s (172 valid, 14 warning-only, 114 invalid, 36 executed; index 242 skipped
   as a managed timeout, the known `Loop` artefact of §8).
-* **Campaigns** (3 workers each, run at the same time): activation seed 9191 and default seed 7171. Main stopped both
+* **Campaigns** (3 workers each, run at the same time): activation seed 9191 and default seed 7171. Both were stopped
   after about 54 minutes, when the C10–C20 cuts were decided, because the release-5 generator still produced the cut
   forms. Activation: 26,001 programs, 0 buckets. Default: 25,637 programs, 1 bucket.
 * **The one bucket is call-stack exhaustion, not a root.** Index 15120 (`Const>Loop`): the self `-O0` binary ends with
@@ -1792,7 +1794,7 @@ promotions). With the release-5 tool:
   recursive static local function to depth 131,070. With the default 8 MB stack self's `-O0` frames run out; with a
   16 MB or an unlimited stack all three runs agree. SPEC excludes call-stack exhaustion from the parity guarantee, so
   from release-6 on such a leg is re-run with an unlimited stack and excused when it then matches (§1, §7.16), and
-  the generator calls recursive local functions with an argument `% 1000`. Note for the self backend owners: self
+  the generator calls recursive local functions with an argument `% 1000`. Self's
   `-O0` frames are larger than Stage-0's.
 
 The minimized program and its stack probe are the corpus probe `probes/r11c4_stack_b1` (the campaign logs themselves were not kept).
@@ -1820,15 +1822,13 @@ Candidate 4 does not implement C10–C20, so this run checks the release-6 tool 
 
 ### 6.14 Release-6 on the combined cut source (Round-12 cuts)
 
-The combined cut source is Round-11 candidate 4 with the C10–C20 cuts: the Roslyn-side cuts (checkpoint 10), the
-self cuts (checkpoint 5) and the F10 `Vec` capacity check, frozen at manifest `9ba44361…` (1,645 files). Its
-`eng/conformance` and this document are the same as candidate 4's, so release-6 applies to both trees unchanged.
+The combined cut source is Round-11 candidate 4 with the C10–C20 cuts in every frontend and a `Vec` capacity check.
 
 * **Release-5 drift.** The release-5 default gate on this tree had 11 buckets, all tool and expectation drift, none a
   compiler bug. Six were Analyzer-only VIB000s on the injected bootstrap. Two were C19 programs (constant conditions
   in `banned.default-nonzerosafe` shapes) that expected VIB008. Three were cut programs (two C11, one C19) whose
   secondary VIB004 was compared. Release-6 fixes all three:
-  * The in-process SDK oracle now gives the bootstrap its real source path, as csc gets it (§1). The A-F3 trust
+  * The in-process SDK oracle now gives the bootstrap its real source path, as csc gets it (§1). The Analyzer's trust
     check authenticates the bootstrap by path suffix and content hash, and it correctly refused the old IDE name
     `obj/__VibraniumAppBootstrap.cs`. The compiler's trust is unchanged.
   * The generator no longer produces C10–C20 forms (§2).
@@ -1873,27 +1873,20 @@ self cuts (checkpoint 5) and the F10 `Vec` capacity check, frozen at manifest `9
 
   Without a live view, every frontend still reports VIB005 for a class or a struct holder (controls
   `r12f3_*_noborrow_control`). On candidate 4 all three frontends agree on every probe ({VIB001, VIB003} and
-  {VIB003, VIB005}). The decision: the Roslyn side restores VIB005 and self stops adding VIB001, both for
-  candidate 6. Until then, `known-roots.json` lists `R12-F3` with status `new`:
-  * two predicates for the self-only VIB001 (soundness move invalidators, or a loop tag in the other profiles);
-  * one predicate for the self-only VIB005.
-
-  Its buckets are `new:R12-F3`, so a soundness gate still fails while the root is open, but a campaign attributes
-  them instead of listing them as unexplained. *(Release-7: the root is `fixed`, with a fourth predicate for the
-  field-move expectation; §3.)* The default and activation streams do not reach these shapes.
-* **Candidate 4 still passes:** with the bootstrap-path fix (the matrix does not use `known-roots.json`), the
+  {VIB003, VIB005}). The decision: the Roslyn side restores VIB005 and self stops adding VIB001.
+  Candidate 6 has both fixes, and the root is `fixed` (§6.17). The default and activation streams do not reach these
+  shapes.
+* **Candidate 4 still passes:** with the bootstrap-path fix (the matrix did not use `known-roots.json` then), the
   candidate-4 matrix is unchanged (75 OK, 5 OK*, 43 expected cut violations), so §6.13 holds.
-* **Seeded bugs:** `check` applies all 31 replacements on this tree. The S2 find text was shortened because the F3
-  change inserted lines after it; the same text still applies on candidate 4. The shared deviation
-  `SX2-shared-move-while-borrowed` (seed 1 × 300, soundness detector) is detected with 37 open buckets: sanitizer 21,
-  output-mismatch 4, accept-reject 6 and id-mismatch 6, with 107 programs run natively; the job peaked at 2.7 GiB. On
-  candidate 4 the same run had 22, 4, 6 and 6 (§6.15).
+* **Seeded bugs:** The shared deviation `SX2-shared-move-while-borrowed` (seed 1 × 300, soundness detector) is detected
+  with 37 open buckets: sanitizer 21, output-mismatch 4, accept-reject 6 and id-mismatch 6, with 107 programs run
+  natively; the job peaked at 2.7 GiB. On candidate 4 the same run had 22, 4, 6 and 6 (§6.15).
 
 ### 6.15 Seeded-bug recall support
 
-Recall against known roots (§6.2, §6.11) only measures bugs that were already found. For the Cycle A recall target,
-release-6 comes with a seeded-bug kit, delivered next to the tool but not in the tree because it edits compiler
-sources: a catalog of 25 mutations (`mutations.py`) and a runner (`seed-bug.py`) that plants one mutation into a
+Recall against known roots (§6.2, §6.11) only measures bugs that were already found. To measure recall on other
+bugs, a seeded-bug kit was written with release-6. It is not in this repository, because it edits compiler
+sources: a catalog of 25 mutations and a runner that plants one mutation into a
 throw-away copy of a tree, rebuilds, runs the matrix, the default and activation `ci` gates and the soundness profile,
 and records which detectors saw it. The catalog covers the shared analysis (Analyzer and Stage-0: use after move,
 move/mutation/scope exit while borrowed, escaping stack views, writes through shared borrows), the Roslyn gatekeeper
@@ -1915,17 +1908,16 @@ Sample on Round-11 candidate 4 (seed 1 × 300 per detector, 3 workers; whole job
 
 All three shared deviations are caught through `sanitizer` buckets (heap-use-after-free in ASan builds of programs
 every frontend accepted), which is the evidence that the soundness oracle sees what the differential oracles cannot.
-The full measurement on candidate 6, with execution, is in §6.16. The kit's README lists every mutation and how to
-run it.
+The full measurement on candidate 6, with execution, is in §6.16.
 
-### 6.16 Seeded-bug recall on candidate 6 (release-7, Cycle A)
+### 6.16 Seeded-bug recall on candidate 6 (release-7)
 
-This is the Cycle A recall measurement: the seeded-bug kit (§6.15) run on candidate 6 with the release-7 tool, the way
+This is the recall measurement: the seeded-bug kit (§6.15) run on candidate 6 with the release-7 tool, the way
 it was designed.
 
-**Protocol (v3, `seed-bug.py --protocol exec`, the default).** For each of the 25 mutations (31 source replacements;
-three are planted through a tree alternative, because candidate 6 changed the code they edit) the runner copies the
-tree, plants the mutation, rebuilds, and runs five detectors as CI runs them, with execution:
+**Protocol.** For each of the 25 mutations (31 source replacements; three are planted through a tree alternative,
+because candidate 6 changed the code they edit) the runner copies the tree, plants the mutation, rebuilds, and runs
+five detectors as CI runs them, with execution:
 
 * the matrix (§5.2);
 * the default and activation `ci` gates, seed 1 × 300 programs at 3 workers;
@@ -1982,11 +1974,11 @@ program) and the seconds into that detector's run.
   expectation oracle (`spec-accepted`) and by ASan. The differential oracles cannot see them.
 * `sdk-crosscheck` caught nothing, as designed: no mutation touches Roslyn or the SDK oracle.
 * With the `no-exec` protocol (frontend checks, expectation oracles and the IR contract only), an earlier measurement
-  on 9ba44361, before the S4 rows, the IR contract and the S3 shape, caught 18 of 25.
+  on the combined cut source, before the S4 rows, the IR contract and the S3 shape, caught 18 of 25.
 
 **Recall of the CI steps.** Before release-7, CI ran only the default `ci` gate, which catches 10 of the 25
 mutations. With the soundness step it catches 20, which is under the target. S3, X4 and B2 are caught only by the
-activation gate, and S4 only by the matrix. So release-7 adds three CI steps (decided by main): activation, soundness
+activation gate, and S4 only by the matrix. So release-7 adds three CI steps: activation, soundness
 and matrix (§9), which together with the default gate catch 25 of 25. The `matrix` command now exits 1 when a row is a
 `violation` or a `probe-error`, so it can gate.
 
@@ -1998,14 +1990,11 @@ and matrix (§9), which together with the default gate catch 25 of 25. The `matr
 | default + activation + soundness + matrix | 25/25 | – |
 
 **Cost.** One mutation takes about 8 minutes: rebuilding the compilers and the tool, then the five detectors. Shards
-peaked at 2.3–2.8 GiB. The 25 mutations ran in six shards on the shared machine; a machine crash lost one shard, whose
-mutations were re-run in three new shards, and `seed-bug.py report` merges the shards. The kit's README has the
-per-detector table (`results.md`).
+peaked at 2.3–2.8 GiB.
 
 ### 6.17 Release-7 on candidate 6
 
-The release-7 tool on candidate 6 (manifest pre1; pre2 to pre4 change only `docs/CONFORMANCE.md` §1, `docs/MUTATION.md`,
-`eng/mutation` and one test file, none of which the tool reads; pre5 adds the Roslyn-side N16 fix, see the end of this
+The release-7 tool on candidate 6 (pre1 unless stated otherwise; pre5 adds the Roslyn-side N16 fix, see the end of this
 section):
 
 * **Matrix:** 130 rows: 125 OK, 5 OK*, 0 violations. Every cut row has `anchors=OK` (47 rows). The four C21 probes get
@@ -2022,26 +2011,25 @@ section):
 * **R12-F3 is fixed.** The 7 `regression:R12-F3` soundness buckets of the combined cut source are gone; its 4
   predicates in `known-roots.json` are now `fixed`, so a return fails the gate as `regression:R12-F3`.
 * `sdk-crosscheck`: 40/40 identical ID sets.
-* **IR contract v2** (§1): no `ir-contract` signature on 9ba44361 (default, activation and soundness runs) or on
-  candidate 6 (every gate and the campaigns in §6.18). A test mutant that emits unmasked shifts and unguarded `sdiv`
-  fires `shift-mask` and `signed-overflow-unguarded`; the seeded backend bugs B1, XB1 and B3 fire `shift-mask` and
-  `division-unguarded` (§6.16).
-* **N16, a new root found through S3** (§7 item 18). With the release-7 view-parameter shape, the activation gate on pre1
-  (seed 1) has 5 buckets, all `new:N16` (3 `id-mismatch`, 2 `spec-wrong-id`), from the 6 programs that have the
-  shape. The Analyzer and Stage-0 report {VIB007}, self reports {VIB003, VIB007}; main decided that {VIB003, VIB007}
-  is right and that the Roslyn side is fixed. N16 also reproduces on 9ba44361 and on Round-11 candidate 4, so it
-  predates the cuts, and every frontend still rejects the program, so there is no safety impact. The fix is in
+* **IR contract v2** (§1): no `ir-contract` signature on the combined cut source (default, activation and soundness
+  runs) or on candidate 6 (every gate and the campaigns in §6.18). A test mutant that emits unmasked shifts and
+  unguarded `sdiv` fires `shift-mask` and `signed-overflow-unguarded`; the seeded backend bugs B1, XB1 and B3 fire
+  `shift-mask` and `division-unguarded` (§6.16).
+* **N16, a new root found through S3** (§7 item 18). With the release-7 view-parameter shape, the activation gate on
+  pre1 (seed 1) has 5 buckets, all `new:N16` (3 `id-mismatch`, 2 `spec-wrong-id`), from the 6 programs that have the
+  shape. The Analyzer and Stage-0 report {VIB007}, self reports {VIB003, VIB007}; the decision is that {VIB003, VIB007}
+  is right and that the Roslyn side is fixed. N16 also reproduces on the combined cut source and on Round-11 candidate
+  4, so it predates the cuts, and every frontend still rejects the program, so there is no safety impact. The fix is in
   candidate 6 pre5 (below), and both N16 predicates in `known-roots.json` are now `fixed`, so a return fails the gate
   as `regression:N16`. The new shape keeps the generator clean: `gen-stats --profile activation --seed 12 --count 1500`
   shows 0 cut forms and 38 programs with `view.param-*` tags, whose unmutated programs are C#-valid except 2 with
   CS8510 from another anchor. The default, extended and soundness streams are unchanged.
-* **Final check on candidate 6 pre4** (a copy verified against the manifest, with the release-7 tool):
-  `dotnet build --disable-build-servers Vibranium.slnx` gives 0 warnings and 0 errors, and the `Release` builds of
-  `vib-self` and the tool give none. `run-conformance.sh matrix` prints `matrix: 130 rows; OK 125, OK* 5; pass` and
-  exits 0. On Round-11 candidate 4, which predates the cuts, the same tool reports the 47 cut rows as violations and
-  exits 1.
+* **Final check on candidate 6 pre4** (with the release-7 tool): `dotnet build --disable-build-servers Vibranium.slnx`
+  gives 0 warnings and 0 errors, and the `Release` builds of `vib-self` and the tool give none. `run-conformance.sh
+  matrix` prints `matrix: 130 rows; OK 125, OK* 5; pass` and exits 0. On Round-11 candidate 4, which predates the cuts,
+  the same tool reports the 47 cut rows as violations and exits 1.
 * **Candidate 6 pre5: N16 fixed.** Pre5 adds the Roslyn-side fix (`BorrowAndMoveAnalyzer`, and the lowering of an
-  assignment expression's value when the destination is a parameter). On a copy verified against the pre5 manifest,
+  assignment expression's value when the destination is a parameter). With it,
   every N16 probe (corpus `probes/s3p_*`) gets the same IDs from the Analyzer, Stage-0 and self: {VIB003, VIB007} for
   the statement forms (`p = [1, 2]; return p;`, on one branch, `[]`, `p[1..]`) and for the assignment-value forms
   `return p = [1, 2];`, `=> p = [1, 2];`, `q = p = [1, 2]; return q;` (two parameters), `return (p = [1, 2,
@@ -2061,8 +2049,7 @@ section):
 Three campaigns with the release-7 tool on candidate 6 (pre1, before the N16 fix), one per profile, 100,000 programs in
 all. Each ran with 6 workers and execution as in CI (`--exec-rate 0.5`, `--asan-rate 0.05`; in the soundness profile
 every accepted program at `-O0` and `-O3` under ASan/LSan). The default and soundness campaigns ran at the same time
-on the shared machine. This is the root-finding run; the release evidence is one more campaign of the same size on the
-final candidate 6 manifest.
+on the shared machine.
 
 | Profile | Seed | Programs | Time | Programs/min | Run natively | Valid / warning-only / invalid | Signatures | Buckets | Non-terminating | Peak |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -2092,11 +2079,11 @@ final candidate 6 manifest.
 
 ### 6.19 Release-7.1: the assignment-value cascade (N17, N18)
 
-/roslyn-n16 found this class by hand, and the generator had never produced it. On the Roslyn side a moved `!Copy` view
+This class was found by hand; the generator had never produced it. On the Roslyn side a moved `!Copy` view
 keeps its borrow and an overwritten view's old borrows still count; in self the value of an assignment to a view does
-not move it (self-fix V4). Release-7.1 teaches the activation profile the shapes, roots them and adds a seeded bug.
+not move it. Release-7.1 teaches the activation profile the shapes, roots them and adds a seeded bug.
 
-* **Probes** (corpus `probes/cascade/`, candidate 6 pre8, `run --exec`): /roslyn-n16's 83 probes, seven of this tool's
+* **Probes** (corpus `probes/cascade/`, candidate 6 pre8, `run --exec`): 83 hand-written probes, seven of this tool's
   and the six rebind probes `x1`–`x6`. The splits are listed in the corpus README: {VIB001, VIB003} in the Analyzer and
   Stage-0 against {VIB001} in self after a plain move; VIB003 against acceptance for a view reassigned in a loop; and
   {VIB001, VIB003} or {VIB001} against acceptance after some assignment values. The real conflicts and controls agree.
@@ -2109,9 +2096,9 @@ not move it (self-fix V4). Release-7.1 teaches the activation profile the shapes
 * **CI gate** (activation, seed 1 × 300, 3 workers, pre8, final tool): 18 buckets in 126 s, all attributed: 10
   `new:N17`, 1 `new:N18` and 7 `new:N19` (§6.20); 207 / 2 / 91 valid / warning-only / invalid, 33 run natively.
   With the `ViewMove` anchor alone the gate had 18–20 buckets, all N17 or N18.
-* **Roots.** `N17` (Roslyn side, fix roslyn-assign-value-cascade) and `N18` (self V4, fix self-fix-v), first with
-  status `new` (§3). Every predicate needs a `ViewMove` tag. Both fixes are in candidate 6 pre9: the 96 cascade probes
-  agree there, the activation gate has no N17 or N18 bucket (§6.21), and both roots are `fixed`.
+* **Roots.** `N17` (Roslyn side) and `N18` (self), first with status `new` (§3). Every predicate needs a `ViewMove`
+  tag. Both fixes are in candidate 6 pre9: the 96 cascade probes agree there, the activation gate has no N17 or N18
+  bucket (§6.21), and both roots are `fixed`.
 * **Expected-accept oracle** (§1, `spec-rejected`). It fires only when all three frontends reject an accepted shape on
   its helper line, so on pre8, where self accepts the loop forms that the Roslyn side rejects, it is silent; it guards
   against both sides converging on an over-rejection. With seeded bug XV1 planted it fired once (below).
@@ -2126,11 +2113,11 @@ not move it (self-fix V4). Release-7.1 teaches the activation profile the shapes
 
 ### 6.20 Release-7.1: switches over unions (N19, P0; N20 decided)
 
-/self-fix found while fixing V5 that vib-self miscompiles valid switch *statements* over `Option`/`Result`: every case
-label that is not a union case (`Some/None/Ok/Err(..)`), `_`/default or a designation-free `var`/type pattern is
-silently dropped. Managed and Stage-0 agree; self native prints another value, and an exhaustive `case not
-Some<Vec<int>>:` + `case Some<Vec<int>>(var v):` switch reaches its `unreachable` block on None and panics ("index
-out of bounds", exit 101). The generator never produced such labels: `SwitchStmt`, `SwitchExpr`, `OptionResult` and
+On candidate 6 pre8 vib-self miscompiled valid switch *statements* over `Option`/`Result`: every case
+label that is not a union case (`Some/None/Ok/Err(..)`), `_`/default or a designation-free `var`/type pattern was
+silently dropped. Managed and Stage-0 agreed; self native printed another value, and an exhaustive `case not
+Some<Vec<int>>:` + `case Some<Vec<int>>(var v):` switch reached its `unreachable` block on None and panicked ("index
+out of bounds", exit 101). The generator had never produced such labels: `SwitchStmt`, `SwitchExpr`, `OptionResult` and
 `PatternVar` label Option/Result switches with union cases only.
 
 * **Probes** (corpus `probes/union-switch/`, 49 probes, candidate 6 pre8, `run --exec`). Statements with a whole-union
@@ -2162,27 +2149,25 @@ out of bounds", exit 101). The generator never produced such labels: `SwitchStmt
   leg got the 200 s slow re-run (§1), and the reducer re-ran it for every test. Release-7.1 skips the slow re-run when
   another leg of the program matched the managed run in under 2 s, and does not minimize a program with a hanging leg
   (§3); the gate then takes 141 s.
-* **Root N19** (three predicates, fix self-fix-v V5, §3): self native results on programs tagged
-  `uswitch.stmt-nonunion-label`, and self rejections (`accept-reject`, `id-mismatch`) on programs tagged
-  `uswitch.stmt-nonunion-label` or `uswitch.expr-whole-union-arm`. All N19 buckets of the three gates match a
-  predicate, and no other bucket does.
-* **Candidate 6 pre9 (self-fix-v in).** The wrong values, panics and loops are gone: all 49 `union-switch` probes
+* **Root N19** (three predicates): self native results on programs tagged `uswitch.stmt-nonunion-label`, and self
+  rejections (`accept-reject`, `id-mismatch`) on programs tagged `uswitch.stmt-nonunion-label` or
+  `uswitch.expr-whole-union-arm`. All N19 buckets of the three gates match a predicate, and no other bucket does.
+* **Candidate 6 pre9 (first fix in).** The wrong values, panics and loops are gone: all 49 `union-switch` probes
   agree except the linear ones of N20, and the soundness gate has 0 buckets. One residual remains: self reports a
   false VIB001 on a later use of an owned `!Copy` `Option`/`Result` place after a switch statement whose labels are
   all whole-union labels plus `default:` (`case not NoneType: .. default: ..` then `o.IsSome`), guarded or not.
   It does not occur with a `Copy` payload, without the later use, in the expression form, with `case NoneType:`
   instead of `default:`, with a variant arm added, or with `default:` alone (probes `r01`–`r12` in
   `probes/union-switch/`, pre9 outputs).
-  The default and activation gates find it within the CI budget (§6.21). Main confirmed it as a vib-self bug (fix
-  self-fix-w), so `N19` stayed `open`. Self-fix-w is in candidate 6 pre13, where the twelve probes agree, and N19 is
-  `fixed` from release-7.2 (§6.22).
+  The default and activation gates find it within the CI budget (§6.21). It was a vib-self bug, so `N19` stayed
+  `open` until its fix in candidate 6 pre13, where the twelve probes agree (§6.22).
 * **N20, decided as a ban (§7 item 20).** For a linear payload matched from a call, the Analyzer and Stage-0 report
   {VIB001, VIB006} as soon as any variant arm has a `when` guard (even `case NoneType when ..`), a variant is tested
-  twice or a label is `not`, and self accepted the guarded forms. Main decided that these forms, and `or`, are exactly
+  twice or a label is `not`, and self accepted the guarded forms. The decision is that these forms, and `or`, are exactly
   {VIB006}, while `var u` over the whole union and a guarded discard arm stay valid. The decision is checked by 14
-  matrix rows (§5.2) and 59 probes (`probes/linear-switch/`). Both fixes (roslyn-linear-switch and self-fix) are in
-  candidate 6 pre13, where every row and probe is as decided, and N20 is `fixed` from release-7.2 (§6.22). The
-  generator keeps to the allowed linear forms (one arm per variant, no guard).
+  matrix rows (§5.2) and 59 probes (`probes/linear-switch/`). The Roslyn-side fix (no extra VIB001) and the self fix (reject the
+  guarded and twice-tested forms) are in candidate 6 pre13, where every row and probe is as decided, and N20 is
+  `fixed` from release-7.2 (§6.22). The generator keeps to the allowed linear forms (one arm per variant, no guard).
 * **Seeded bug F4** (`F4-stage0-drop-nonunion-label`, frontend): Stage-0's lowering never takes a switch-statement label
   whose pattern is a `not` or an `or` over the union cases, as self did. The Analyzer shares the lowering, and Stage-0
   native then prints what self prints, so the bucket signature becomes `output-mismatch | stage0+self` (probes on the
@@ -2190,11 +2175,10 @@ out of bounds", exit 101). The generator never produced such labels: `SwitchStmt
 
 ### 6.21 Release-7.1: seeded-bug recall and candidate 6 pre9
 
-**Seeded-bug recall with the release-7.1 streams.** The kit (§6.15, v4: 27 mutations, 33 replacements, `XV1` and
+**Seeded-bug recall with the release-7.1 streams.** The kit (§6.15, now 27 mutations, `XV1` and
 `F4` added) ran with the exec protocol on candidate 6 pre8 with the release-7.1 generator (the streams of this
 release; the N20 matrix rows and the root status changes came later and change no stream), seed 1 × 300 at 3
-workers, as three shards of 9 mutations (about 11 minutes per mutation under load). All 33 replacements also apply
-to pre9.
+workers.
 
 | Mutation | Caught by | Earliest first detection |
 |---|---|---|
@@ -2247,8 +2231,7 @@ to pre9.
   step of S3, X4, XB2 and XV1, the soundness step of S2, S6, X2, X3, R2, SX2 and SX6, and the matrix of S4. The value
   bugs B2 and XB2 rest on one sampled execution each.
 
-**Candidate 6 pre9** (pre8 + self-fix-s + self-fix-v + roslyn-assign-value-cascade; a fresh copy verified against
-its manifest; release-7.1 tool; seed 1 × 300 at 3 workers):
+**Candidate 6 pre9** (pre8 with the N17 and N18 fixes and the first N19 fix; release-7.1 tool; seed 1 × 300 at 3 workers):
 
 | Step | Result | Buckets | Programs valid / warning-only / invalid, run natively | Time |
 |---|---|---|---|---|
@@ -2257,17 +2240,15 @@ its manifest; release-7.1 tool; seed 1 × 300 at 3 workers):
 | soundness | exit 0 | 0 | 248 / 9 / 43, 80 (ASan/LSan at `-O0` and `-O3`) | 88 s |
 | matrix | exit 1 | 144 rows: 133 OK, 5 OK*, 6 `known:N20` | – | 66 s |
 
-With `CONF_FAIL_ON=new` the default, activation and matrix steps pass, because N19 and N20 are `open`. The
+With `CONF_FAIL_ON=new` the default, activation and matrix steps passed, because N19 and N20 were `open`. The
 `Vibranium.slnx` Debug build with the tool has 0 warnings and 0 errors; `vib-self` and the tool build in Release with
 0 warnings.
 
 ### 6.22 Release-7.2 on candidate 6 pre13
 
-Candidate 6 pre13 carries self-fix-w (the N19 residual), roslyn-linear-switch (N20 on the Roslyn side: exactly
-{VIB006}, the knock-on VIB001 removed, and the SPEC sentences in §2 "Banned Operations on Linear Unions" and §3.4
-"Rvalue Scrutinees"), the self side of N20, and self-fix-o; its `eng/conformance` is release-7.1. Release-7.2 sets
-N19 and N20 to `fixed`; the program streams are those of release-7.1. Everything below ran on a fresh copy verified
-against the pre13 manifest (no extra files), with seed 1 × 300 at 3 workers and `CONF_FAIL_ON=open`:
+Candidate 6 pre13 carries the fix of the N19 residual and both sides of N20 (exactly {VIB006}, with the SPEC sentences in
+§2 "Banned Operations on Linear Unions" and §3.4 "Rvalue Scrutinees"). Release-7.2 sets N19 and N20 to `fixed`; the
+program streams are those of release-7.1. Everything below ran with seed 1 × 300 at 3 workers and `CONF_FAIL_ON=open`:
 
 | Step | Result | Buckets | Programs valid / warning-only / invalid, run natively | Time |
 |---|---|---|---|---|
@@ -2286,49 +2267,47 @@ against the pre13 manifest (no extra files), with seed 1 × 300 at 3 workers and
 * **N17, N18.** All 96 `probes/cascade/` probes agree; `A26` now gets the decided {VIB001} from all three.
 * **Builds.** `dotnet build --disable-build-servers Vibranium.slnx` (Debug, with the tool): 0 warnings, 0 errors;
   `vib-self` and the tool build in Release with 0 warnings.
-* **Seeded-bug kit.** All 33 replacements of the 27 mutations still apply to pre13 (`seed-bug.py check`); the recall
-  of §6.21 was not re-measured, since the streams are unchanged.
+* **Seeded-bug recall.** The recall of §6.21 was not re-measured, since the streams are unchanged.
 
 ## 7. Decided rules and questions
 
-All the questions raised by the first delivery have been decided by the owner. The catalog, the matrix (§5.2) and
+All the questions raised here have been decided. The catalog, the matrix (§5.2) and
 `known-roots.json` follow these decisions.
 
 1. **Banned-construct parity.** A program that contains a banned-by-design or cut construct only needs to be
-   rejected by every frontend, and each frontend must report the documented ID of a banned construct the program
+   rejected by every frontend, and all of them must share the documented ID of a banned construct the program
    contains. Secondary diagnostics after such a fail-closed rejection are not compared. Full VIB ID-set parity is
-   required for every other program. The classifier (`Engine.ClassifyFrontends`) implements this rule, and SPEC states
-   it from `candidate-freeze-3` on (paragraph "Diagnostic parity across compilers"). *Interpretation:* when a program
-   contains several banned or cut constructs, each frontend has to report the documented ID of at least one of them,
-   not of all of them, because a fail-closed frontend may stop at the first one.
+   required for every other program. The classifier (`Engine.ClassifyFrontends`) implements this rule, and SPEC §4
+   states it (paragraph "Diagnostic parity across compilers"). *Interpretation:* when a program
+   contains several banned or cut constructs, the frontends must share the documented ID of at least one of them. They
+   need not report all of them, because a fail-closed frontend may stop at its first one. A split in which each
+   frontend names only a different construct's ID is `banned-wrong-id`. Cuts C10–C21 also keep the exact-message rule
+   (`cut-anchor`).
 2. **Object and collection member initializers** (`new S { A = 1 }`) are banned by design, and every frontend reports
-   `VIB000`. SPEC lists them in the §1 closed subset from `candidate-freeze-3` on. Catalog row:
-   `banned.object-initializer`.
-3. **Collection expression returned as a span** (`static ReadOnlySpan<int> G() { return [1, 2]; }`, `return [];`,
-   `=> [1]`) is banned by design, and every frontend reports `VIB007`. This follows from the SPEC §3.7 storage
-   contract: a collection rvalue has its destination's storage, and there is no static-data promotion. Main adds the
-   SPEC text. Catalog row: `banned.collection-return-span`. The tagger sets it for a reachable return; a return
-   after an unconditional `Panic` stays `coll.returned`, which every frontend accepts. Matrix probes: `r6`, `r7`.
+   `VIB000`. SPEC lists them in the §1 closed subset. Catalog row: `banned.object-initializer`.
+3. **Collection expression returned as a span** (`static ReadOnlySpan<int> G() { return [1, 2]; }`, `return [];`, `=>
+   [1]`) is banned by design, and every frontend reports `VIB007`. This follows from the SPEC §3.7 storage contract: a
+   collection rvalue has its destination's storage, and there is no static-data promotion. Catalog row:
+   `banned.collection-return-span`. The tagger sets it for a reachable return; a return after an unconditional `Panic`
+   stays `coll.returned`, which every frontend accepts. Matrix probes: `r6`, `r7`.
 4. **`foreach (var e in span)` over a `Span<T>` is a shared reborrow (N8).** SPEC §3.2 stands. Reads of the span in
    the body are valid, writes and other exclusive uses in the body are `VIB003`, the span is usable after the loop, and
    a `ref var` loop is exclusive (reading the span in its body is `VIB003`). The matrix has one `decided.*` row for
-   each of these points. N8 (Stage-0 moves the span; self takes an exclusive loan for a `var` loop) is open and
-   assigned.
+   each of these points. N8 (Stage-0 moved the span; self took an exclusive loan for a `var` loop) is
+   fixed.
 5. **Semantic warnings promoted to errors.** Seven IDs are promoted to errors (`VIB000` in self), like CS9192:
    CS0183 and CS0184 (the expression is always / never of the provided type), CS8519, CS8520, CS8793 and CS8794
    (the expression never or always matches the provided pattern or constant), and CS9191 (a `ref` argument for an
-   `in` parameter). The promotion goes into the Stage-0 driver, `Vibranium.App.props` and the Std project; the owners
-   of the Stage-0 and the self-checker fixes agreed this final list against the pinned SDK. The SDK oracle reads
-   `<WarningsAsErrors>` from the target tree's `Vibranium.App.props`, so it models them as errors as soon as the
-   target tree lists them. On `candidate-freeze-2` they are still warnings, and warning-only programs are compared
-   like valid ones (§1). Round-11 candidate 1 has the promotion, so there the N1 `in` form (CS9191) and N9 (CS8793) are
-   C#-invalid programs that every frontend must reject.
+   `in` parameter). The promotion is in the Stage-0 driver, `Vibranium.App.props` and the Std project. The SDK
+   oracle reads `<WarningsAsErrors>` from the target tree's `Vibranium.App.props`, so the N1 `in` form (CS9191) and N9
+   (CS8793) are C#-invalid programs that every frontend must reject.
 6. **Expression variables across switch sections follow Roslyn** (former question 1). `out var` and pattern variables
-   declared in section statements belong to the switch block: a duplicate across sections is CS0128, and use across
-   sections is valid. SPEC will state it. Catalog rows: `switch.cross-section-var` (supported) and
-   `switch.cross-section-dup` (near-miss).
-7. **Union switch statements follow Roslyn** (former question 2). An unmatched exit is kept (CS0161, CS0165, CS0163), and
-   every arm's body is checked, including a `_` arm after complete arms. Self skipping that arm is N5 (open).
+   declared in section statements belong to the switch block: a duplicate across sections is CS0128. C# also
+   allows use across sections, but since cut C18 (item 15) v0.2 rejects every such declaration outside a nested block,
+   so the catalog rows `switch.cross-section-var` and `switch.cross-section-dup` are retired.
+7. **Union switch statements follow Roslyn** (former question 2). An unmatched exit is kept (CS0161, CS0165, CS0163),
+   and every arm's body is checked, including a `_` arm after complete arms. SPEC §3.7 states it. Self skipping that
+   arm was N5 (fixed).
 8. **IDE code-style rules are style, not language validity** (former question 3). They are outside conformance.
    `sdk-crosscheck` keeps reporting IDE-only differences separately.
 9. **Cut C4: patterns on a value of open type-parameter type.** Every pattern except `var` and discard whose input is a
@@ -2336,53 +2315,59 @@ All the questions raised by the first delivery have been decided by the owner. T
    case labels of those kinds) is rejected by the Analyzer, Stage-0 and self with one VIB000 at the governing
    expression: "Patterns other than var and discard on a value of generic type parameter type are not supported in
    Vibranium v0.2." `x is var v` and `_` stay valid. Reason: Stage-0 miscompiled `x is > 0 or <= 0` for `T = long`
-   (native true, managed false), and the compilers disagreed on `x is Box b`. Owners: `/source-validity` (self) and
-   `/fix-r10-stage0-da` (Analyzer, Stage-0). Catalog row `cut.generic-pattern` (matrix probes only: the generator has
-   no generic-method production); matrix rows in §5.2.
-10. **Cut rules apply where code can run** (follows from item 11). All three frontends
-   implement the cuts in their flow analysis, so a cut
-   shape in code that Roslyn proves unreachable (after `return`/`break`, in a `when false` section, in `if (false)`, in
-   a section of a `switch` on a constant that none of its labels can match) or after an unconditional Panic is accepted
-   by every frontend, as the VIB007 rule after a Panic is (§5 `coll.returned`). The tagger follows this: it does not
-   emit `cut.*` tags for such code (probes `c2u_*`, §6.8; constant selectors: probes `k*`, §6.10). The declaration
-   cuts C5–C9 are the exception: they are syntactic (one VIB000 per file at the first occurrence), so the tagger keeps
-   their tags in unreachable code. The vib-reject tags of the activation profile follow the flow rule.
-11. **Flow checks follow Roslyn reachability (N13, decided: option A).** Borrow, move and definite-assignment checks
-   do not run in code that Roslyn proves unreachable: a `when false` section, code after `return`/`break`/`continue`,
-   the body of `if (false)`, and a `default:` section after value cases that already cover the input (CS0162). As
-   decided earlier for VIB007, they also do not run in code after an unconditional Panic. A use after move or an
-   overlapping exclusive borrow there is accepted. Self follows this rule since its N11 fix. On Round-11 candidate 1, Stage-0 and the Analyzer
-   still check an unreachable `default:` section. That is N13 (owner `/fix-r10-stage0-da`). The Stage-0 fix was
-   delivered after candidate 1, and its owner verified it with this tool: all four N13 matrix rows as expected, CI
-   seed 1 × 300 with `--fail-on open` clean. So N13 has status `fixed`. Catalog row
-   `flow.unreachable-section`; matrix rows `decided.unreachable-default-use-after-move`, `…-bool-default-…`,
-   `…-default-overlap` (accept) and the control `decided.reachable-default-use-after-move` (VIB001).
+   (native true, managed false), and the compilers disagreed on `x is Box b`. Catalog row `cut.generic-pattern` (matrix
+   probes only: the generator has no generic-method production); matrix rows in §5.2.
+10. **Cut rules and code that cannot run** (follows from item 11). Of the cuts, only C2 (field-by-field initialization
+   of a struct with owned fields) is a flow rule. Every frontend checks it in its flow analysis, so every frontend
+   accepts that shape in code that Roslyn proves unreachable or after an unconditional Panic, as it does for VIB007
+   after a Panic (§5 `coll.returned`). Unreachable code is, for example, code after `return`/`break`, a `when false`
+   section, the body of `if (false)` and a section that a constant switch selector cannot reach; the conditions of the
+   last three are themselves cut C19. The other cuts are reported in such code too:
+   * C1 (a local function directly in a switch section) and C5–C21 (item 15) are read from the source, not from the
+     control flow.
+   * C3 (the `ref readonly` argument rule of SPEC §1, CS9192) is a C# diagnostic for the Analyzer and Stage-0. Self
+     reports it when it lowers the call, and it lowers unreachable statements too.
+   * C4 (item 9): the Analyzer and Stage-0 check every pattern in the file. Self reports it when it lowers the pattern.
+
+   The tool's tagger drops the C1 and C2 tags of generated code that cannot run (probes `c2u_*`, §6.8; constant
+   selectors: probes `k*`, §6.10; both sets test C2 only). For C2 the tool then expects no rejection there, since the
+   frontends accept such code. A C1 shape is also a C18 shape, which the C10–C21 scan tags wherever it is, so the tool
+   still expects VIB000 for it. The tagger also keeps the C5–C9 tags in such code.
+   The vib-reject tags of the activation and soundness profiles follow the flow rule.
+11. **Flow checks follow Roslyn reachability (N13, decided: option A).** Borrow, move and definite-assignment checks do
+   not run in code that Roslyn proves unreachable: a `when false` section and the body of `if (false)` (both cut C19
+   now), code after `return`/`break`/`continue`, and a `default:` section after value cases that already cover the
+   input (CS0162). As decided earlier for VIB007, they also do not run in code after an unconditional Panic. A use
+   after move or an overlapping exclusive borrow there is accepted. SPEC §3.7 states the rule. N13 was that Stage-0 and
+   the Analyzer still checked an unreachable `default:` section (§6.7; fixed). Catalog row `flow.unreachable-section`;
+   matrix rows `decided.unreachable-default-use-after-move`, `…-bool-default-…`, `…-default-overlap` (accept) and the
+   control `decided.reachable-default-use-after-move` (VIB001).
 12. **Call activation (Round-11 model, decided).** Within one call, receiver call or assignment, an earlier argument,
-    receiver or assignment target creates a loan that stays live until the call or store: `in`, `ref readonly`,
-    `ref`, `out`, view arguments, shared and `[Mut]` receivers, `this in`/`this ref` extension receivers and
-    assignment targets (two-phase: `[Mut]` receivers, `ref` arguments and assignment targets are reserved and
-    allow shared reads of the base until activation). An `out` argument is exclusive from evaluation until the call
-    returns (N116). Moving a place that is equal to, a prefix of or an extension of a
-    place under such a loan is VIB003; moving a place first and then borrowing it in a later argument is VIB001. An
-    unrelated owner is accepted, `x = Move(x)` (own slot) is legal, and a plain struct-field target `s.F = Move(s)`
-    keeps the existing rules (VIB001; not generated). Moving `h.N` while `h` is under a loan is VIB003, not VIB005; an
-    unrelated field move stays VIB005, so the accepted controls move whole distinct owners. The activation profile
-    encodes these as the vib-reject tags `ca.borrow-then-move` (VIB003) and `ca.move-then-use` (VIB001).
-13. **Views returned through parameters, temporaries and declarations (Round-11 audit).** A `[return: LifetimeOf]`
-    or elided result that may return a view of another input is VIB007 at the declaration (two borrowed inputs without
+    receiver or assignment target creates a loan that stays live until the call or store: `in`, `ref readonly`, `ref`,
+    `out`, view arguments, shared and `[Mut]` receivers, `this in`/`this ref` extension receivers and assignment
+    targets (two-phase: `[Mut]` receivers, `ref` arguments and assignment targets are reserved and allow shared reads
+    of the base until activation). An `out` argument is exclusive from evaluation until the call returns. Moving a
+    place that is equal to, a prefix of or an extension of a place under such a loan is VIB003; moving a place first
+    and then borrowing it in a later argument is VIB001. An unrelated owner is accepted, `x = Move(x)` (own slot) is
+    legal, and a plain struct-field target `s.F = Move(s)` keeps the existing rules (VIB001; not generated). Moving
+    `h.N` while `h` is under a loan is {VIB003, VIB005} (item 17); an unrelated field move is VIB005, so the accepted
+    controls move whole distinct owners. The activation profile encodes these as the vib-reject tags
+    `ca.borrow-then-move` (VIB003) and `ca.move-then-use` (VIB001).
+13. **Views returned through parameters, temporaries and declarations (Round-11 audit).** A `[return: LifetimeOf]` or
+    elided result that may return a view of another input is VIB007 at the declaration (two borrowed inputs without
     `LifetimeOf` are ambiguous, VIB007); mutating an input the result depends on while the result lives is VIB003; a
-    span returned from a call on a `Span<T>` is a reborrow of that span (`view.reborrow-parent-after` is valid,
-    O11-5). A conditional whose arm views a call temporary may be passed as an argument but not stored in a local
-    (VIB007). Constant
-    out-of-range and special float → `nint`/`nuint` conversions follow the runtime saturating conversion (O11-4), and
-    `nint`/`nuint` `MinValue`/`MaxValue` are supported (SPEC §5.3, O11-7).
+    span returned from a call on a `Span<T>` is a reborrow of that span (`view.reborrow-parent-after` is valid, O11-5).
+    A conditional whose arm views a call temporary may be passed as an argument but not stored in a local (VIB007). The
+    audit's rules for `nint`/`nuint` conversions and bounds (O11-4, O11-7) no longer apply: C17 cuts those types.
+    The `FloatNint` anchor converts to `long`/`ulong`/`int`/`uint` instead. There a constant keeps the value that Roslyn
+    folds (0 when it is out of range, infinite or NaN), and only a run-time value saturates (SPEC §5.3).
 14. **No instance call on `this` in a constructor (N15, decided: SPEC aligned to the implementations).** In v0.2 a
     constructor may not call an instance method on `this`, read an instance property through `this` or let `this`
-    escape, whatever is assigned: VIB008, as the Analyzer, Stage-0 and self already report. SPEC §2(2) said this only
+    escape, whatever is assigned: VIB008 (SPEC §2, initialization rule 2). SPEC used to say this only
     while a non-zero-safe field is unassigned; the fuzzer's `decl.this-call-after-init` control (every field assigned,
     then `K += Peek()`) was rejected by all three frontends, which the differential oracles cannot see but the
-    activation run exposed through the O11-11 `__this_N` VIB001 that Stage-0 and the Analyzer add. The restriction is
-    listed in SPEC and can be relaxed after v0.2. `decl.this-call-after-init` is now a vib-reject row (VIB008), the
+    activation run exposed through the O11-11 `__this_N` VIB001 that Stage-0 and the Analyzer added. The restriction
+    can be relaxed after v0.2. `decl.this-call-after-init` is now a vib-reject row (VIB008), the
     valid control is `decl.ctor-static-call` (fields assigned, a static helper called with the parameter), and the
     matrix has the rows `decided.ctor-this-call-after-full-init`, `…-zero-safe-fields-only`, `…-before-init` (VIB008)
     and `decided.ctor-static-call-control` (accept).
@@ -2405,48 +2390,45 @@ All the questions raised by the first delivery have been decided by the owner. T
     | C19 | a C# constant condition of `if`/`while`/`do`/`for`/`?:`, a constant `when` guard or switch selector (literal `true` loops and `for (;;)` stay) | the condition's first token | `cut.constant-condition` |
     | C20 | relational patterns and the `and` combinator, anywhere | the operator or `and` | `cut.relational-and-pattern` |
 
-    The messages are the ones in `CutScan.Cuts` (copied from the owner's cut list). The tool checks each frontend's
+    The messages are the ones in `CutScan.Cuts`, the same as in SPEC §1. The tool checks each frontend's
     message and anchor (`cut-anchor`, §1) with its own Roslyn scan, so the check does not depend on any frontend's
     implementation; the generator no longer produces these forms (§2), and the matrix has probes, controls and C11
     near-misses for each cut (§5.2). Following item 10, the cut-flow rule does not apply to C10–C20: they are
     syntactic and are reported in unreachable code too. C10 and C17 supersede the parts of items 12 and 13 about
     `ref readonly` parameters and `nint`/`nuint`, and C20 the relational forms of the C4 examples in item 9.
 
-    **C21 (decided by main 2026-11-18, from rule-ledger finding F11; in candidate 6).** A base constructor initializer
-    `: base(...)`, with or without arguments, on any constructor, is VIB000 with the message `Base constructor calls
-    (: base(...)) are not supported in Vibranium v0.2; Vibranium has no inheritance.`, anchored at the `base` token,
-    with the same policy (one per file at the first occurrence, secondary diagnostics not compared). C9 (`: this(...)`)
-    is unchanged. Before the cut, the Analyzer and Stage-0 accepted `: base()` on a sealed class while self rejected it
-    with another message: a parity gap on C#-valid input. Catalog tag `cut.base-ctor-call`; the matrix has the plain
-    form, a form with arguments (which needs inheritance, banned by design), two classes with `: base()` in one file
-    (one VIB000, at the first) and C9 with C21 in one file, plus the control `control.c21-ctor-without-initializer`
-    (§5.2). No generator emits `: base(` (`gen-stats`: 0 C21 forms in every profile).
+    **C21 (decided 2026-11-18).** A base constructor initializer `: base(...)`, with or without arguments, on any
+    constructor, is VIB000 with the message `Base constructor calls (: base(...)) are not supported in Vibranium v0.2;
+    Vibranium has no inheritance.`, anchored at the `base` token, with the same policy (one per file at the first
+    occurrence, secondary diagnostics not compared). C9 (`: this(...)`) is unchanged. Before the cut, the Analyzer and
+    Stage-0 accepted `: base()` on a sealed class while self rejected it with another message: a parity gap on C#-valid
+    input. Catalog tag `cut.base-ctor-call`; the matrix has the plain form, a form with arguments (which needs
+    inheritance, banned by design), two classes with `: base()` in one file (one VIB000, at the first) and C9 with C21
+    in one file, plus the control `control.c21-ctor-without-initializer` (§5.2). No generator emits `: base(`
+    (`gen-stats`: 0 C21 forms in every profile).
 16. **Native call-stack exhaustion is excused (tool rule, release-6).** SPEC excludes call-stack exhaustion from the
     parity guarantee, and the stack a frame needs depends on the compiler and the optimization level. A native leg
     that crashes while the managed run finished is run again with an unlimited stack; when it then matches, it is
     excused and listed (§1). Found on Round-11 candidate 4 (§6.12).
-17. **A borrow-rejected move is not a move (F3-clarified, decided by main for candidate 6).** A move that is rejected
+17. **A borrow-rejected move is not a move (F3-clarified).** A move that is rejected
     because the place is borrowed (VIB003) does not consume its source, so no VIB001 follows it, on later loop
     iterations or later uses, in any frontend and any shape (loops, views from `AsReadOnlySpan`/`Lines`, call
     arguments). It still reports every violation of the move's own form: moving a field out of a class or struct is
     VIB005 whether or not the move is also borrow-rejected, so `var it = h.Items;` while `h` is borrowed is exactly
-    {VIB003, VIB005}. Found by the soundness profile on the combined cut source (§6.14): the Roslyn-side F3 change
-    dropped both the VIB001 and the VIB005, self kept both. Owners: the Roslyn side restores VIB005, self ports the
-    no-VIB001 part. The root `R12-F3` tracked it with status `new`; candidate 6 carries both parts, and from
-    release-7 the root is `fixed` (§6.17).
-18. **A collection expression assigned to a by-value view parameter (N16, decided by main 2026-11-18: option a).**
+    {VIB003, VIB005}. Found by the soundness profile on the combined cut source (§6.14): the Roslyn-side
+    change dropped both the VIB001 and the VIB005, self kept both. Both sides are fixed (root `R12-F3`, §6.17).
+18. **A collection expression assigned to a by-value view parameter (N16, decided 2026-11-18).**
     `static ReadOnlySpan<int> G(ReadOnlySpan<int> p) { p = [1, 2]; return p; }` (also on one branch, with `[]` or
     returning `p[1..]`) is rejected with exactly {VIB003, VIB007} by every frontend, as SPEC §3.7 states (the storage
     belongs to the destination's lexical scope; VIB003 when a view outlives it, VIB007 when it escapes the method)
-    and as the local-destination form already behaves. Self reports both; the Analyzer and Stage-0 miss VIB003 when
-    the destination is a parameter. Owner: the Roslyn side (`BorrowAndMoveAnalyzer`). Fixed in candidate 6 pre5,
-    together with the value of an assignment expression whose destination is a parameter (`return p = [1, 2];`,
+    and as the local-destination form already behaves. The Analyzer and Stage-0 missed VIB003 when the
+    destination is a parameter, also for the value of an assignment expression (`return p = [1, 2];`,
     `=> p = [1, 2];`, `q = p = [1, 2]; return q;`, `return (p = [1, 2, 3])[1..];`), which gets the same
-    {VIB003, VIB007}. The root `N16` is `fixed` (§6.17).
-19. **Moved views, loop-reassigned views and assignment values (N17, N18; decided A+ on the Roslyn side, V4 in
-    self).** SPEC §3.2 item 1: `Span<T>` and `OptionMut<T>` are `!Copy`, so `Span<int> t = s;` moves `s`, and the
-    value of an assignment `(s = e)` used as a receiver, argument or chain moves `s`. A moved source carries no
-    borrow and an overwritten view's old borrows end. Hence:
+    {VIB003, VIB007}. That was the root `N16` (`fixed`, §6.17).
+19. **Moved views, loop-reassigned views and assignment values (N17, N18; decision A+).** SPEC §3.2 item 1: `Span<T>`
+    and `OptionMut<T>` are `!Copy`, so `Span<int> t = s;` moves `s`, and the value of an assignment `(s = e)` used as a
+    receiver, argument or chain moves `s`. A moved source carries no borrow and an overwritten view's old borrows end.
+    Hence:
     * a use of the moved source after a plain move is exactly {VIB001} (`t = s; use t; use s`, also with the owner
       read or written after the destination's last use, and for `OptionMut<T>`); with the move on one branch only it
       is {VIB001, VIB003}; reading the owner while the destination is still live is {VIB003};
@@ -2459,63 +2441,55 @@ All the questions raised by the first delivery have been decided by the owner. T
       `ReadOnlySpan<T>` (`Copy`) destination, the program is accepted;
     * a live view rebound to another owner (`t = b.AsSpan()`, `t = s`, `t = Id(..)`, a `ReadOnlySpan<int>`), then
       its old owner mutated (`a.Add(7)`) while the view is still used, is accepted, straight-line and in a loop; a
-      view derived from the old value (`u = t[..1]`) that is still live is {VIB003}. On pre8 the Analyzer and Stage-0
-      reject the loop form with VIB003 (N17); the straight-line forms are accepted everywhere.
-    On candidate 6 pre8 the Analyzer and Stage-0 added VIB003 or rejected the loop forms (root `N17`, fix
-    roslyn-assign-value-cascade), and self accepted or lacked VIB001 after some assignment values (root `N18`,
-    self-fix V4); both fixes are in pre9 and both roots are `fixed`. The `ViewMove` anchor
-    (§2) generates every form; the shapes come from /roslyn-n16's 83 probes (corpus `probes/cascade/`).
+      view derived from the old value (`u = t[..1]`) that is still live is {VIB003}.
+    The roots `N17` (Roslyn side) and `N18` (self) are `fixed` (§6.19). The `ViewMove` anchor (§2) generates every form;
+    the hand-written probes are in the corpus (`probes/cascade/`).
 
 20. **Switches over unions with whole-union labels (N19; N20 decided as a ban).** A switch over `Option<T>` or
     `Result<T, E>` tests its labels in order on one scrutinee value, as in C#; SPEC §3.4 then borrows a place
-    scrutinee and consumes a call scrutinee, whose taken arm's bindings own the payload. Labels that test the whole
+    scrutinee and consumes a call scrutinee, and says when an arm's binding owns the payload. Labels that test the whole
     union are valid: `not` of a case type, an `or` of the case types, a guarded `var w`, a case type with a
     designation, a final `var w`, with or without `when`, in statements and expressions, exhaustive or with a default,
     from a place (borrowed in place) or a call (consumed). Managed, Stage-0 native and self native must print the
-    same. On candidate 6 pre8 vib-self dropped such statement labels and rejected some valid forms (root `N19`,
-    self-fix-v V5, in pre9); on pre9 a false VIB001 after a statement with only whole-union labels plus `default:`
-    remained (self-fix-w, in pre13; N19 is `fixed`). The `UnionSwitch` anchor (§2) generates every form (§6.20).
+    same. Vib-self used to drop such statement labels and to reject some valid forms (root `N19`, `fixed`). The
+    `UnionSwitch` anchor (§2) generates every form (§6.20).
 
-    **Linear unions (N20, decided by main 2026-11-18, narrowed the same day).** In a switch statement or expression
-    over a linear union (`Option<R>`, `Result<R, E>` with `R : IDisposable`) with an rvalue or `Move(o)` scrutinee, an
-    arm that tests a variant (`Some<R>(...)`, `NoneType`, `Ok<R>(...)`, `Err<E>(...)`) may not carry a `when` guard, a
-    variant may be tested by at most one arm, and `not` and `or` patterns are not allowed: each is exactly {VIB006} on
-    all three frontends. A form that all three frontends accept and that runs correctly stays valid: `var u` over the
-    whole union (statement and expression, rvalue and `Move(o)`) and a guarded discard arm (`_ when p < 2 => 3`) after
-    the variant arms. A place scrutinee keeps what all three report today (VIB006 for borrow-matching a linear union
-    in place, plus VIB005 where an arm moves the payload): the expectation is equal sets, not a fixed set. A type
-    pattern over the whole union (`case Option<R> u:`) is C#-invalid (CS8121). On candidate 6 pre9 the Analyzer and
-    Stage-0 add VIB001 "Use of moved value 'temporary value'" at the scrutinee to every banned form except `or`, and
-    self accepts the guarded and twice-tested forms (it gives {VIB006} for `not`); both fixes are in candidate 6 pre13
-    (roslyn-linear-switch, with the SPEC sentences in §2 and §3.4, and self-fix), and root `N20` is `fixed`. The
-    matrix rows `decided.linear-switch-*` (§5.2) check the decision, and the 59 probes of `probes/linear-switch/`
-    (expectations in `EXPECT.tsv`, pre9 verdicts in `VERDICTS.tsv`) cover every shape.
-
-No question is open.
+    **Linear unions (N20, decided 2026-11-18).** In a switch statement or expression over a linear union (`Option<R>`,
+    `Result<R, E>` with `R : IDisposable`) with an rvalue or `Move(o)` scrutinee, an arm that tests a variant
+    (`Some<R>(...)`, `NoneType`, `Ok<R>(...)`, `Err<E>(...)`) may not carry a `when` guard, a variant may be tested by
+    at most one arm, and `not` and `or` patterns are not allowed: each is exactly {VIB006} on all three frontends. A
+    form that all three frontends accept and that runs correctly stays valid: `var u` over the whole union (statement
+    and expression, rvalue and `Move(o)`) and a guarded discard arm (`_ when p < 2 => 3`) after the variant arms. A
+    place scrutinee keeps what all three report (VIB006 for borrow-matching a linear union in place, plus VIB005 where
+    an arm moves the payload): the expectation is equal sets, not a fixed set. A type pattern over the whole union
+    (`case Option<R> u:`) is C#-invalid (CS8121). Root `N20` (the frontends' earlier differences from this rule, §6.20)
+    is `fixed`. The matrix rows `decided.linear-switch-*` (§5.2) check the decision, and the 59 probes of
+    `probes/linear-switch/` (expectations in `EXPECT.tsv`, last verdicts in `VERDICTS.pre13.tsv`) cover every shape.
 
 ## 8. Honest limits
 
-* **Scope of the grammar.** The generator covers the catalog in §5 and nothing else. The default profile does not generate Std APIs, `[Mut]` receivers beyond the class-instance anchor, `OptionRef`/`OptionMut`, `Span` slicing and ranges or `foreach` over UTF-8 views. The extended profile adds those, as statement templates with their own tags, but only in the shapes listed in §2. Files, processes, sockets, `Interner`, generics (C4 is covered only by the matrix), user `ref struct`s, `[LifetimeOf]` and multi-file programs are generated by neither profile. Clean results say nothing about them.
-* **Program size.** Programs have at most 30 printed lines (45 in the extended profile, 60 in the activation profile; deterministic re-draws), so deep nesting and long-range interactions are only sampled through the optional third anchor.
+* **Scope of the grammar.** The generator covers the catalog in §5 and nothing else. The default profile does not generate Std APIs, `[Mut]` receivers beyond the class-instance anchor, `OptionRef`/`OptionMut`, `Span` slicing and ranges or `foreach` over UTF-8 views. The extended profile adds those, as statement templates with their own tags, but only in the shapes listed in §2. The activation profile adds `[LifetimeOf]` and appending to a file, also only in the shapes of §2. Other file access, processes, sockets, `Interner`, accepted user generic declarations (the one generated generic class is the C8 rejection shape; C4 is covered only by the matrix), user `ref struct`s and multi-file programs are generated by no profile, and the cuts decided after C21 (for example C22, list patterns; see [RULES.md](RULES.md)) have no row in §5. Clean results say nothing about them.
+* **Known differences elsewhere.** `known-roots.json` covers only this tool's programs and probes. Other known Stage-0/self differences are pinned in the test suite, for example in `Round12SelfRbWrapTests`, `Round12SelfOutLeakTests` and `Round12SelfRefCycleTests`.
+* **Program size.** Programs have at most 30 printed lines (45 in the extended profile, 60 in the activation and soundness profiles; deterministic re-draws), so deep nesting and long-range interactions are only sampled through the optional third anchor.
 * **Extended templates are coarser than the AST anchors.** The extended anchors print whole statements as raw lines. The reducer can delete those lines but cannot simplify inside them, so extended buckets are less minimal. Their tags come from the template rather than from the parse.
 * **The expectation oracle is only as good as its expected IDs.** vib-reject rows encode SPEC and the decided
   call-activation model (§7.12–7.14) as the IDs a frontend must report. A shared deviation outside those rows is still
   invisible (N15 was found only because the O11-11 VIB001 made the ID sets differ), and a row whose expectation is
-  wrong would report every frontend; the rows were checked against the model's owners before the run. The oracle
+  wrong would report every frontend; the rows were reviewed before the run. The oracle
   checks the IDs, not the positions or messages, and it is off for programs that contain a banned or cut construct.
 * **Activation templates are raw lines.** Like the extended anchors, the activation scenarios are printed as whole
   helper functions and types. The reducer can drop a helper but not simplify inside it, so activation buckets keep a
   complete scenario, and many signatures map to one root (673 buckets for 13 roots in §6.11).
 * **Near-miss acceptance is a statistic, not an oracle.** A `vib-invalid` program that every frontend accepts is counted per tag (§4) but is not a disagreement. A reduction that kept the tag while removing the offending line could not be told apart from a real hole. The counts must be vetted by hand (§6.8).
-* **Cut tags follow reachability only for generator shapes.** The tagger skips `cut.*` tags after `return`/`break`/`continue`/`Panic` in the same block, in `when false` sections, in `if (false)`, and in the sections of a `switch` on a constant (an enum member, a const local or field, or a literal) that no label can match, including a `default:` after a label that matches for certain. Labels it cannot evaluate count as reachable. Other dead code (for example after a `switch` whose sections all end in Panic, or an `if` on a const local) still carries the tag. A cut shape there that every frontend accepts would show as a `banned-accepted` bucket and needs the same vetting.
-* **Near-miss realism.** About 25 % of unmutated programs were C#-invalid up to release-5 (17 % in the default profile and 11 % in the activation profile with the release-6 generator, §2). Most of this is deliberate: Panic source continuation (CS0165), union switch exhaustiveness (CS0161/CS0165), rvalues to `ref readonly` (CS9193/CS8156; gone with C10) and subsumed patterns (CS8510). The share of valid programs that reach execution is therefore lower: about 15 % of all programs are executed.
+* **Cut tags follow reachability only for generator shapes.** The tagger skips the C1 and C2 tags after `return`/`break`/`continue`/`Panic` in the same block, in `when false` sections, in `if (false)`, and in the sections of a `switch` on a constant (an enum member, a const local or field, or a literal) that no label can match, including a `default:` after a label that matches for certain. Labels it cannot evaluate count as reachable. Other dead code (for example after a `switch` whose sections all end in Panic, or an `if` on a const local) still carries the tag. A cut shape there that every frontend accepts would show as a `banned-accepted` bucket and needs the same vetting.
+* **Near-miss realism.** About 25 % of unmutated programs were C#-invalid up to release-5 (17 % in the default profile and 11 % in the activation profile with the release-6 generator, §2). Most of this is deliberate: Panic source continuation (CS0165), union switch exhaustiveness (CS0161/CS0165), rvalues to `ref readonly` (CS9193/CS8156; gone with C10) and subsumed patterns (CS8510). The share of valid programs that reach execution is therefore lower: in the last recorded `ci` gates (§6.22) 22 % of the default, 13 % of the activation and 27 % of the soundness programs were executed.
 * **Reduction is greedy and signature-preserving, not root-preserving.** Two root causes with the same coarse signature share a bucket until their minimized tag sets differ. Different minimized tag sets of one root become separate buckets, which is why a known root can own several buckets. The `--max-min` cap (6 per signature) bounds the cost but can hide a second root behind the same signature.
 * **Oracles.**
   * The SDK oracle is Roslyn in process. `sdk-crosscheck` validated it against a real `dotnet build` (40/40 identical ID sets), but it does not model IDE code-style rules.
   * Self runs in process in its own `AssemblyLoadContext`. `selfcheck-modes` validated it against `dotnet vib-self.dll` (check output and IR byte-identical).
   * The native self leg calls the real `vib-self build` in process. Clang's own messages then go to the tool's console rather than into the bucket, so a self link failure is keyed only by `vib: clang-18 exited with code N`.
-* **Execution.** Only `-O0` runs always. `-O3` with ASan/LSan runs on a 5 % sample (every accepted program in the soundness profile). Inputs are fixed (no stdin or arguments), and a 20 s per-run timeout applies. A native leg that exceeds it after the managed run finished gets one re-run with 200 s and is excused if it then matches (§1), so a slower native build is not reported as a disagreement unless it needs more than 200 s.
-* **Non-terminating programs.** The generator can emit loops that never end, for example a step constant that is `0` or a nested anchor that overwrites the loop counter. It can also emit unbounded recursion. In the candidate campaigns this produced artefact buckets (4 in §6.4, 4 in §6.8). They are not fixed in the generator, because that would change the program behind every `(seed, index)` in the corpus. Instead, the comparison is skipped (`nonTerminatingSkipped`, listed in `nonTerminatingPrograms`) when the managed run times out or ends in a CLR stack overflow. Call-stack exhaustion is outside the SPEC parity guarantee. A native hang is still reported when the managed run finishes. Triage example: the one program skipped by the activation CI gate (seed 1, index 242, `CaCall>Loop`) is a `Loop` anchor `do { c3 += 1; c3 %= 3; if (acc <= 1) continue; c3 -= acc; } while (c3 < 2);` that, for `acc = 29`, keeps `c3` negative forever in C# semantics, so it is a generator artefact; every frontend accepted it in milliseconds. The activation recall run (§6.11) skipped 3 of 13,484 programs (before the list existed).
+* **Execution.** Only about half of the accepted programs are run (`--exec-rate 0.5`), at `-O0`; `-O3` with ASan/LSan runs on a 5 % sample. The soundness profile runs every accepted program at both levels. Inputs are fixed (no stdin or arguments), and a 20 s per-run timeout applies. A native leg that exceeds it after the managed run finished gets one re-run with 200 s and is excused if it then matches (§1), so a slower native build is not reported as a disagreement unless it needs more than 200 s.
+* **Non-terminating programs.** The generator can emit loops that never end, for example a step constant that is `0` or a nested anchor that overwrites the loop counter. It can also emit unbounded recursion. In the candidate campaigns this produced artefact buckets (4 in §6.4, 4 in §6.8). They are not fixed in the generator. Instead, the comparison is skipped (`nonTerminatingSkipped`, listed in `nonTerminatingPrograms`) when the managed run times out or ends in a CLR stack overflow. Call-stack exhaustion is outside the SPEC parity guarantee. A native hang is still reported when the managed run finishes. Triage example: the one program that the activation CI gate of §6.12 skipped (seed 1, index 242, `CaCall>Loop`) is a `Loop` anchor `do { c3 += 1; c3 %= 3; if (acc <= 1) continue; c3 -= acc; } while (c3 < 2);` that, for `acc = 29`, keeps `c3` negative forever in C# semantics, so it is a generator artefact; every frontend accepted it in milliseconds. The activation recall run (§6.11) skipped 3 of 13,484 programs (before the list existed).
 * **Both frontends wrong in the same way is invisible.** The oracles compare the frontends with each other and with Roslyn. A SPEC-valid program that Stage-0 and self both reject with the *same* IDs is not reported, and neither is a SPEC-invalid program that C# accepts and both frontends accept. N8 was visible only because the two frontends reported different IDs. The SPEC-level checks that do not depend on a disagreement are the matrix (§5.2: banned, cut and decided rows), the expectation oracle for vib-reject tags (`spec-accepted`, `spec-wrong-id`), the soundness oracle (§1) and, from release-7.1, the expected-accept oracle for the `ViewMove` shapes (`spec-rejected`); a shared over-rejection of any other accepted shape stays invisible.
 * **Printed shape vs AST.** The printer does not add parentheses around an operator selector before `switch` (`a % b switch { … }`). C# then binds `switch` to `b`, so such a program's type annotations and tags describe the AST, not the C# parse. This was kept on purpose, because it found N7, and it is tagged `switch.sel-unparenthesized`.
 * **Recall measurement.** The recall figures in §6.2 are measured against the Round-10 roots on the *frozen* tree. §6.11 measures the activation profile against the Round-11 audit roots on candidate 3; that profile was written knowing the audit's root descriptions, so it shows that the profile reaches those shapes, not that it would have found them blind. Rediscovery means the classifier's predicate in `known-roots.json` matched, and the predicates were written from the Round-10 descriptions. The N-root predicates were written *after* vetting the buckets they explain, so they say nothing about recall.
@@ -2542,110 +2516,33 @@ No question is open.
 * **Seeded-bug recall is the author's own kit.** The 27 mutations (§6.16, §6.21) were written by the tool's author, who
   knew the detectors. A bug counts as caught when any detector shows a new or more frequent signature than on the
   unmutated tree; the finding is checked by hand to name the bug, not by the runner.
-* **Machine load.** All numbers were measured under the shared `heavy` slot limit on a loaded 24-core WSL2 machine, with 5 workers on the frozen tree and 3 on the candidates. The two Round-11 campaigns (§6.9) ran at the same time. Expect higher throughput on an idle CI runner.
+* **Machine load.** All numbers were measured on a loaded, shared 24-core machine with 3 to 6 workers. The two Round-11 campaigns (§6.9) ran at the same time. Expect higher throughput on an idle CI runner.
 * **Convergence is a sample, not a proof.** The candidate campaign's root curve was still rising at minute 38 (§6.4). On Round-11 candidate 1 the default campaign found N14 at minute 36, and the extended campaign found a new N13 shape at minute 87 (§6.9). On Round-11 candidate 2, 180 campaign minutes with new seeds found no disagreement (§6.10). That covers the generator's grammar (§2) and nothing outside it, and longer or differently seeded runs may still find roots.
 
 ## 9. Wiring (applied)
 
-Main decided to wire the tool in. This deliverable changes two existing files, `Vibranium.slnx` and
-`.github/workflows/ci.yml`. The change against `candidate-freeze-2`:
+`Vibranium.slnx` includes `eng/conformance/Vibranium.Conformance.csproj`, so the solution build keeps the tool at 0
+warnings and 0 errors. In `.github/workflows/ci.yml` the job `conformance` ("Differential Conformance", 45-minute
+timeout) runs four steps:
 
-```diff
---- a/Vibranium.slnx
-+++ b/Vibranium.slnx
-@@ -18,4 +18,7 @@
-   <Folder Name="/tests/">
-     <Project Path="tests/Vibranium.Tests/Vibranium.Tests.csproj" />
-   </Folder>
-+  <Folder Name="/eng/">
-+    <Project Path="eng/conformance/Vibranium.Conformance.csproj" />
-+  </Folder>
- </Solution>
---- a/.github/workflows/ci.yml
-+++ b/.github/workflows/ci.yml
-@@ -60,6 +60,11 @@
-       - name: Verify Self-Hosting Triple-Identity Bootstrap (vib-self)
-         run: ./eng/bootstrap/bootstrap.sh --skip-benchmark
- 
-+      - name: Differential conformance fuzzer (fixed budget, see docs/CONFORMANCE.md)
-+        env:
-+          CONF_FAIL_ON: open
-+        run: ./eng/conformance/run-conformance.sh ci
-+
-   formal-proofs:
-     name: Lean 4 Formal Proofs (VibraniumFormal)
-     runs-on: ubuntu-24.04
-```
+| Step | Command | Environment |
+|---|---|---|
+| Differential conformance fuzzer | `run-conformance.sh ci` | `CONF_FAIL_ON=open` |
+| Conformance activation profile | `run-conformance.sh ci` | `CONF_FAIL_ON=open`, `CONF_PROFILE=activation`, `CONF_SKIP_BUILD=1` |
+| Conformance soundness profile | `run-conformance.sh ci` | `CONF_FAIL_ON=open`, `CONF_PROFILE=soundness`, `CONF_SKIP_BUILD=1` |
+| Conformance feature matrix | `run-conformance.sh matrix` | `CONF_SKIP_BUILD=1` |
 
-* `Vibranium.slnx` builds the tool with the solution, so the AGENTS.md gate keeps it at 0 warnings and 0 errors. The
-  tool has no tests of its own, so `dotnet test` is unchanged.
-* The CI step runs `run-conformance.sh ci`, which builds `vib-self` and the tool in `Release` and then runs seed 1 with
-  300 programs. On the candidate this takes 50 s at 3 workers, finds 0 buckets and exits 0 (60 s, 0 buckets and exit 0
-  on Round-11 candidate 1).
-* The step uses `CONF_FAIL_ON=open`: it fails on any bucket except one attributed to a `cut` root that the tree does
-  not implement yet. Every root in `known-roots.json` is `fixed` on Round-11 candidate 2: O1–O11, A1–A3, both cuts and
-  N1–N14. So a hit is either an unexplained disagreement or a regression.
-* The step started with `CONF_FAIL_ON=new` while N1–N10 were `open` (assigned, not fixed). Once the Round-11 cycle-1
-  fixes landed, all N roots were set to `fixed` and the step was switched to `open`. Use the same lifecycle for later
-  roots: add a vetted root as `new`, set it to `open` when it is assigned (switching the step back to `new` if the
-  tree is shipped before it is fixed), and to `fixed` when the fix lands.
-* Checked on the candidate with the wiring applied: `dotnet build --disable-build-servers Vibranium.slnx` (now with
-  the tool) exits 0 with 0 warnings and 0 errors, and the CI step's command exits 0 (seed 1, 300 programs, 0 buckets).
-* Long campaigns (`run-conformance.sh campaign`) are better run on a schedule than on every pull request.
-
-**Conformance steps (release-7).** Three more steps run the activation and soundness profiles with the same gate,
-and the matrix, reusing the first step's build (`CONF_SKIP_BUILD`):
-
-```diff
---- a/.github/workflows/ci.yml
-+++ b/.github/workflows/ci.yml
-@@ -65,6 +65,25 @@
-           CONF_FAIL_ON: open
-         run: ./eng/conformance/run-conformance.sh ci
- 
-+      - name: Conformance activation profile (fixed budget, see docs/CONFORMANCE.md)
-+        env:
-+          CONF_FAIL_ON: open
-+          CONF_PROFILE: activation
-+          CONF_SKIP_BUILD: "1"
-+        run: ./eng/conformance/run-conformance.sh ci
-+
-+      - name: Conformance soundness profile (accepted programs run ASan/LSan-clean at -O0 and -O3, see docs/CONFORMANCE.md)
-+        env:
-+          CONF_FAIL_ON: open
-+          CONF_PROFILE: soundness
-+          CONF_SKIP_BUILD: "1"
-+        run: ./eng/conformance/run-conformance.sh ci
-+
-+      - name: Conformance feature matrix (banned, cut and decided rows on every frontend, see docs/CONFORMANCE.md)
-+        env:
-+          CONF_SKIP_BUILD: "1"
-+        run: ./eng/conformance/run-conformance.sh matrix
-+
-       - name: Mutation oracle self-test
-         run: ./eng/mutation/run-mutation.sh self-test
- 
-```
-
-* The seeded-bug recall (§6.16) needs all four steps: the default gate alone catches 10 of the 25 mutations, with the
-  soundness step 20, with soundness and the matrix 22, and with all four 25. With the release-7.1 streams (§6.21)
-  the numbers are 11, 21, 23 and 27 of 27.
-* Each fuzz step runs seed 1 with 300 programs. On candidate 6 at 3 workers the default gate takes 55–62 s,
-  activation 64–71 s, soundness 69–105 s (depending on machine load) and the matrix about a minute, well inside the
-  job's 45-minute timeout.
+* The first step builds `vib-self` and the tool in `Release`; the others reuse that build. Each fuzz step runs seed 1
+  with 300 programs. On candidate 6 pre13 at 3 workers the default gate took 50 s, activation 54 s, soundness 80 s and
+  the matrix 63 s (§6.22).
+* With `CONF_FAIL_ON=open` a fuzz step fails on any bucket except one attributed to a `cut` root that the tree does not
+  implement yet. Every root in `known-roots.json` is `fixed`, so a hit is either an unexplained disagreement or a
+  regression. For later roots: add a vetted root as `new`, set it to `open` when it is assigned (switching the steps to
+  `new` if the tree is shipped before it is fixed), and to `fixed` when the fix lands.
 * In the soundness step every program that is C#-valid and accepted by every frontend runs at `-O0` and `-O3` under
-  ASan/LSan, and must match the managed run. On the combined cut source it failed on the 7 `regression:R12-F3`
-  buckets; on candidate 6 it passes with 0 buckets (§6.17).
-* The matrix step fails when any row is a `violation` or a `probe-error` (and, from release-7.1, on a `known:` row of
-  an open root under `CONF_FAIL_ON=open`). On candidate 6 all 130 rows of release-7 pass (125 OK, 5 OK*).
-* The activation step failed on candidate 6 before pre5 on the N16 buckets (`new:N16`). With the Roslyn-side fix in
-  pre5 and N16 set to `fixed`, all four steps pass (§6.17), so all three are enabled.
-* From release-7.1 the activation step generates the assignment-value cascade shapes (§6.19), and every fuzz step
-  generates switches over unions with whole-union labels (§6.20). On candidate 6 pre8 the default step failed on 8
-  `new:N19` buckets, the activation step on 10 `new:N17`, 1 `new:N18` and 7 `new:N19`, and the soundness step on 11
-  `new:N19` (95 s, 126 s and 141 s). On candidate 6 pre9, with those fixes in, N17 and N18 are `fixed`; the default
-  and activation steps fail only on the N19 residual (`known:N19`, fix self-fix-w), the soundness step passes, and the
-  matrix fails only on 6 `known:N20` rows (fixes roslyn-linear-switch and self-fix), §6.21. The matrix step now
-  honours `CONF_FAIL_ON` like the fuzz steps. On candidate 6 pre13 all those fixes are in, N19 and N20 are `fixed`
-  (release-7.2), and all four steps pass with `CONF_FAIL_ON=open`: default, activation and soundness with 0 buckets
-  in 50 s, 54 s and 80 s, the matrix with 144 rows (139 OK, 5 OK*) in 63 s (§6.22).
+  ASan/LSan, and must match the managed run.
+* The matrix step fails when any row is a `violation` or a `probe-error`, or on a `known:` row of an open root under
+  `CONF_FAIL_ON=open` (the default).
+* The seeded-bug recall (§6.21) needs all four steps: the default gate alone caught 11 of the 27 mutations, with the
+  soundness step 21, with soundness and the matrix 23, and with all four 27.
+* Long campaigns (`run-conformance.sh campaign`) are better run on a schedule than on every pull request.
