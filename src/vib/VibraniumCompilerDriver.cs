@@ -89,7 +89,7 @@ public static class VibraniumCompilerDriver
             return CreateCompilationFromManifest(rootManifestPath, parseOptions, assemblyName, includeStd, sysroot, inputFiles);
         }
 
-        string? officialStdDir = ResolveVibraniumStdSourceDirectory(firstFullPath, sysroot);
+        string? officialStdDir = ResolveVibraniumStdSourceDirectory(firstFullPath, sysroot, includeStd);
         string? stdDir = includeStd ? officialStdDir : null;
 
         bool isCompilingStdItself = false;
@@ -366,7 +366,7 @@ public static class VibraniumCompilerDriver
         string? sysroot,
         ICollection<string>? inputFiles)
     {
-        string? officialStdDir = ResolveVibraniumStdSourceDirectory(rootManifestPath, sysroot);
+        string? officialStdDir = ResolveVibraniumStdSourceDirectory(rootManifestPath, sysroot, includeStd);
         var units = LoadUnits(rootManifestPath, inputFiles);
         var rootUnit = units[units.Count - 1];
         bool isCompilingStdItself =
@@ -575,7 +575,7 @@ public static class VibraniumCompilerDriver
         return new VibraniumCompileOutcome(true, errors, checkResult.Module, ir);
     }
 
-    private static string? ResolveVibraniumStdSourceDirectory(string hintPath, string? sysroot)
+    private static string? ResolveVibraniumStdSourceDirectory(string hintPath, string? sysroot, bool includeStd)
     {
         if (!string.IsNullOrWhiteSpace(sysroot))
         {
@@ -590,7 +590,20 @@ public static class VibraniumCompilerDriver
             {
                 return srcCandidate;
             }
-            throw new InvalidOperationException($"no Vibranium.Std directory under --sysroot '{sysroot}'");
+            // Without Std only the Core is needed; the Std path beside it still says where the trusted units are.
+            if (!includeStd)
+            {
+                foreach (string baseDirectory in new[] { fullSysroot, Path.Combine(fullSysroot, "src") })
+                {
+                    if (Directory.Exists(Path.Combine(baseDirectory, "Vibranium.Core")))
+                    {
+                        return Path.Combine(baseDirectory, "Vibranium.Std");
+                    }
+                }
+            }
+            throw new InvalidOperationException(includeStd
+                ? $"no Vibranium.Std directory under --sysroot '{sysroot}' (pass --no-std to build without it)"
+                : $"no Vibranium.Core directory under --sysroot '{sysroot}'");
         }
 
         string?[] roots =

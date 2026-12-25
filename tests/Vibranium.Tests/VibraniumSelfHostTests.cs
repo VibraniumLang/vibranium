@@ -1122,7 +1122,7 @@ public sealed class VibraniumSelfHostTests
             static void TakeInAndVal(in int ro, int y) => WriteLine(ro + y);
             """,
         };
-        // --- Round-2 Audit Fixes: P0-1, P1-2, P1-5, P1-6/7, P1-6/P1-9, Stage-0 Parity, StringBuf += ---
+        // --- Round-2 Audit Fixes: P0-1, P1-2, P1-5, P1-6/7, P1-9, Stage-0 Parity, StringBuf += ---
         yield return new object[]
         {
             "VIB004",

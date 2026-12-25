@@ -363,7 +363,9 @@ vib-stage2 <check|emit-ll|build|run> <path...> [-o output] [--emit-ll out.ll] [-
 | `build` without `-o` | a new file in the temporary directory; the path is printed | a file in the current directory, named as below |
 | `--shared-noalias` | yes | no |
 
-`vib-stage2` names the binary after the first input, without `.cs`, `.csproj` or `.manifest`. For `vib.manifest` or a directory it takes the directory's name. It adds `.out` if a directory already has that name. Neither compiler writes an output over one of the program's own input files.
+`vib-stage2` names the binary after the first input, without `.cs`, `.csproj` or `.manifest`. For `vib.manifest` or a directory it takes the directory's name. It adds `.out` if a directory already has that name. An existing file of that name is replaced, as `cc` replaces it. Neither compiler writes an output over one of the program's own input files.
+
+`--emit-ll` also writes the IR during `build`; no other command takes it.
 
 A program reads its command-line arguments with `Env.Args()`: top-level statements have no `args`, and `Main` takes no parameters.
 

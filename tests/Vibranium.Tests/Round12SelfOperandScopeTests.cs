@@ -10,7 +10,7 @@ namespace Vibranium.Tests;
 // inside a collection-literal element is not typed once more per candidate type. In scope is not assigned (VIB001).
 public sealed class Round12SelfOperandScopeTests
 {
-    // The reviewers' probes that Stage-0 and .NET accept. The expected text is the .NET output.
+    // Probes that Stage-0 and .NET accept. The expected text is the .NET output.
     [Theory]
     [InlineData("nr-a08_valid_vec_both_arms_true_and_false", "WriteLine(Run(true));\nWriteLine(Run(false));\nstatic int Run(bool flag)\n{\n    int r = flag ? GetV(out Vec<int> v) : AssignV(out v);\n    v.Push(99);\n    return r + v.Count;\n}\nstatic int GetV(out Vec<int> v) { v = new Vec<int>(); v.Push(1); return 10; }\nstatic int AssignV(out Vec<int> v) { v = new Vec<int>(); v.Push(2); v.Push(3); return 20; }\n", "12\n23\n")]
     [InlineData("nr-a09_valid_vec_isnot_true_arm_assign", "WriteLine(Run(Some(MkVec(1))));\nWriteLine(Run(None));\nstatic Vec<int> MkVec(int n) { var v = new Vec<int>(); v.Push(n); return v; }\nstatic int Run(Option<Vec<int>> o)\n{\n    int r = Move(o) is not Some<Vec<int>>(var v) ? AssignV(out v) : v.Count;\n    v.Push(7);\n    return r * 10 + v.Count;\n}\nstatic int AssignV(out Vec<int> v) { v = new Vec<int>(); v.Push(2); v.Push(3); return 2; }\n", "12\n23\n")]
@@ -72,7 +72,7 @@ public sealed class Round12SelfOperandScopeTests
         return Round12RuleWitness.AcceptAsync(source, expected);
     }
 
-    // The reviewers' C#-invalid probes: the SDK reports the C# error and vib-self reports exactly one VIB ID.
+    // C#-invalid probes: the SDK reports the C# error and vib-self reports exactly one VIB ID.
     [Theory]
     [InlineData("nr-a01_uninit_vec_other_arm", "bool flag = false;\nint r = flag ? GetV(out Vec<int> v) : v.Count;\nWriteLine(r);\nstatic int GetV(out Vec<int> v) { v = new Vec<int>(); v.Push(1); return 1; }\n", "CS0165", "VIB001")]
     [InlineData("nr-a02_uninit_struct_partial_field", "bool flag = false;\nint r = flag ? GetS(out Pair p) : SetAAndReadB(p);\nWriteLine(r);\nstatic int GetS(out Pair p) { p = new Pair(1, 2); return 1; }\nstatic int SetAAndReadB(Pair p) => p.B;\nstruct Pair(int a, int b) { public int A = a; public int B = b; }\n", "CS0165", "VIB001")]

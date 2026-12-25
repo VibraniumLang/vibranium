@@ -104,6 +104,16 @@ if (inputPaths.Count == 0)
     PrintUsage();
     return 2;
 }
+if (emitLlPath is not null && command != "build")
+{
+    Console.Error.WriteLine("vib: --emit-ll only applies to 'build' (for the IR alone, use 'emit-ll -o out.ll')");
+    return 2;
+}
+if (emitLlPath is not null && outputPath is not null && NameTheSameFile(outputPath, emitLlPath))
+{
+    Console.Error.WriteLine($"vib: --emit-ll names the same file as the output binary: '{emitLlPath}'");
+    return 2;
+}
 
 try
 {
@@ -121,12 +131,33 @@ try
         {
             inputFiles.Add(tree.FilePath);
         }
+        foreach (string directory in inputPaths)
+        {
+            if (Directory.Exists(directory))
+            {
+                inputFiles.AddRange(Directory.EnumerateFiles(directory, "*.csproj", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                }));
+            }
+        }
         foreach (string? output in new[] { outputPath, emitLlPath })
         {
-            if (output is not null && IsInput(output, inputFiles))
+            if (output is null)
+            {
+                continue;
+            }
+            int compared = CompareWithInputs(output, inputFiles);
+            if (compared == 3)
             {
                 Console.Error.WriteLine($"vib: output path '{output}' is one of the program's inputs");
                 return 2;
+            }
+            if (compared != 0)
+            {
+                Console.Error.WriteLine($"vib error: could not compare output path '{output}' with the program's inputs");
+                return 1;
             }
         }
     }
@@ -303,9 +334,20 @@ static bool IsReplaceable(string path) =>
     (!File.Exists(path) && !Directory.Exists(path)) ||
     Process.Run("/usr/bin/test", new[] { "-f", Path.GetFullPath(path) }).ExitCode == 0;
 
+// The same file where both exist, else the same name in the same directory.
+static bool NameTheSameFile(string first, string second) =>
+    Process.Run("/bin/sh", new[]
+    {
+        "-c",
+        "[ \"$1\" = \"$2\" ] && exit 3; [ \"$1\" -ef \"$2\" ] && exit 3; case $1 in */*) a=${1%/*}/ ;; *) a=./ ;; esac; case $2 in */*) b=${2%/*}/ ;; *) b=./ ;; esac; [ \"${1##*/}\" = \"${2##*/}\" ] && [ \"$a\" -ef \"$b\" ] && exit 3; exit 0",
+        "sh",
+        Path.GetFullPath(first),
+        Path.GetFullPath(second),
+    }).ExitCode == 3;
+
 // `-ef` compares the files themselves, links followed, so any spelling of an input is caught. A directory input
-// also stands for the project file and manifest in it.
-static bool IsInput(string output, List<string> inputFiles)
+// also stands for the project file and manifest in it. Exit 3 is a match, 0 none, anything else a failure.
+static int CompareWithInputs(string output, List<string> inputFiles)
 {
     var arguments = new List<string>
     {
@@ -318,7 +360,7 @@ static bool IsInput(string output, List<string> inputFiles)
     {
         arguments.Add(Path.GetFullPath(file));
     }
-    return Process.Run("/bin/sh", arguments.ToArray()).ExitCode != 0;
+    return Process.Run("/bin/sh", arguments.ToArray()).ExitCode;
 }
 
 static void PrintUsage()

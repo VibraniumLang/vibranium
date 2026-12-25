@@ -101,7 +101,7 @@ static Result<int, IoError> SyncTodos(string src, string dst)
 
 ---
 
-## `v0.4` — Cross-Platform Targets (`Linux ARM64`, `macOS`, `Windows`, `WebAssembly`)
+## Cross-Platform Targets (`Linux ARM64`, `macOS`, `Windows`, `WebAssembly`)
 
 Vibranium's OS surface in `Vibranium.Std` goes through **17 `[Native]` leaf functions** in `Vibranium.Std.Sys` (`src/Vibranium.Std/Native/<target-triple>/vib_std.ll`). These bindings separate platform-specific work from the higher-level Vibranium libraries. Each new target still needs its ABI/layout support, runtime bindings, compiler configuration, and differential verification; LLVM support alone does not implement a Vibranium target. Only Linux `x86_64` is implemented in v0.2. Other rows below are planned targets, and their size figures are goals rather than measurements:
 

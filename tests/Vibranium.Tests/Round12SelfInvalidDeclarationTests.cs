@@ -134,6 +134,7 @@ public sealed class Round12SelfInvalidDeclarationTests
 
     [Theory]
     [InlineData("WriteLine(args.Length);\n")]
+    [InlineData("F();\nvoid F() { WriteLine(args.Length); }\n")]
     [InlineData("static class Program { static void Main(string[] args) { } }\n")]
     public Task SelfHost_Round12_ProgramArguments_PointToEnvArgs(string source) =>
         Round12RuleWitness.RejectAsync(source, "VIB000", ProgramArguments, banned: true);

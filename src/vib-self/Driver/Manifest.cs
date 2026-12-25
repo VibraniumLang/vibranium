@@ -64,6 +64,13 @@ public static class ManifestLoader
             }
             return false;
         }
+        if (sysroot.Length > 0 && includeStd && selectedStd.Length == 0)
+        {
+            errMsg.Append("vib: no Vibranium.Std/vib.manifest under --sysroot '"u8);
+            errMsg.Append(sysroot);
+            errMsg.Append("' (pass --no-std to build without it)"u8);
+            return false;
+        }
         if (selectedStd.Length > 0 && !PathText.Normalize(selectedStd.AsUtf8(), ref bundle.TrustedStdManifest))
         {
             errMsg.Append("vib: invalid selected Vibranium.Std manifest path"u8);

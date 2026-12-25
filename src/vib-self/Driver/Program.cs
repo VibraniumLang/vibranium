@@ -148,6 +148,22 @@ if (inputs.Count == 0)
     return 2;
 }
 
+if (hasEmitLlPath && mode != 2)
+{
+    Stdio.WriteErr("vib: --emit-ll only applies to 'build' (for the IR alone, use 'emit-ll -o out.ll')\n"u8);
+    return 2;
+}
+var requested = new StringBuf(128);
+if (hasOutPath) requested.Append(cliPool.Get(outPath));
+else if (mode == 2) DeriveDefaultExePath(cliPool.Get(inputs[0]), ref requested);
+if (hasEmitLlPath && NamesTheSameFile(requested.AsUtf8(), cliPool.Get(emitLlPath)))
+{
+    Stdio.WriteErr("vib: --emit-ll names the same file as the output binary: '"u8);
+    Stdio.WriteErr(cliPool.Get(emitLlPath));
+    Stdio.WriteErr("'\n"u8);
+    return 2;
+}
+
 // Phase 0: Load manifest closure / source inputs
 var sources = new SourceTable(64);
 var bundle = new ManifestBundle(0);
@@ -167,13 +183,18 @@ if (!ManifestLoader.LoadInputs(
 }
 
 // An output that is one of the inputs would destroy it, so it is refused before any work.
-var requested = new StringBuf(128);
-if (hasOutPath) requested.Append(cliPool.Get(outPath));
-else if (mode == 2) DeriveDefaultExePath(cliPool.Get(inputs[0]), ref requested);
 if (mode != 0)
 {
-    if (requested.Length > 0 && IsInput(requested.AsUtf8(), in inputs, in cliPool, in sources, in bundle)) return 2;
-    if (hasEmitLlPath && IsInput(cliPool.Get(emitLlPath), in inputs, in cliPool, in sources, in bundle)) return 2;
+    if (requested.Length > 0)
+    {
+        int refusedBinary = CheckAgainstInputs(requested.AsUtf8(), in inputs, in cliPool, in sources, in bundle);
+        if (refusedBinary != 0) return refusedBinary;
+    }
+    if (hasEmitLlPath)
+    {
+        int refusedIr = CheckAgainstInputs(cliPool.Get(emitLlPath), in inputs, in cliPool, in sources, in bundle);
+        if (refusedIr != 0) return refusedIr;
+    }
 }
 
 // Phase 1: Lexing
@@ -513,9 +534,32 @@ static void RemoveScratch(ReadOnlySpan<byte> path)
 
 static bool Succeeds(in Command tool)
 {
+    return ExitOf(in tool) == 0;
+}
+
+// -1 where the program could not be run.
+static int ExitOf(in Command tool)
+{
     var result = Process.Run(in tool);
-    if (result.IsErr(out int code, out _)) return false;
-    return code == 0;
+    if (result.IsErr(out int code, out _)) return -1;
+    return code;
+}
+
+// The same file where both exist, else the same name in the same directory.
+static bool NamesTheSameFile(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second)
+{
+    var firstPath = new StringBuf(128);
+    var secondPath = new StringBuf(128);
+    // A path that can't be normalized can't be written either.
+    if (!PathText.Normalize(first, ref firstPath)) return false;
+    if (!PathText.Normalize(second, ref secondPath)) return false;
+    var same = new Command("/bin/sh"u8);
+    same.Arg("-c"u8);
+    same.Arg("[ \"$1\" = \"$2\" ] && exit 3; [ \"$1\" -ef \"$2\" ] && exit 3; case $1 in */*) a=${1%/*}/ ;; *) a=./ ;; esac; case $2 in */*) b=${2%/*}/ ;; *) b=./ ;; esac; [ \"${1##*/}\" = \"${2##*/}\" ] && [ \"$a\" -ef \"$b\" ] && exit 3; exit 0"u8);
+    same.Arg("sh"u8);
+    same.Arg(firstPath.AsUtf8());
+    same.Arg(secondPath.AsUtf8());
+    return ExitOf(in same) == 3;
 }
 
 // The binary is named after the first input: `.cs`, `.manifest` and `.csproj` are dropped, and `vib.manifest` or a
@@ -595,7 +639,7 @@ static void AppendLastName(ReadOnlySpan<byte> answer, ref StringBuf outName)
 
 // Whether writing `output` would write one of the inputs, however either is spelled: the shell's `-ef` compares
 // the files themselves, links followed. A directory input also stands for the project file and manifest in it.
-static bool IsInput(
+static int CheckAgainstInputs(
     ReadOnlySpan<byte> output,
     in Vec<ByteSlice> inputs,
     in BytePool cliPool,
@@ -604,7 +648,7 @@ static bool IsInput(
 {
     var path = new StringBuf(128);
     // A path that can't be normalized can't be written either.
-    if (!PathText.Normalize(output, ref path)) return false;
+    if (!PathText.Normalize(output, ref path)) return 0;
     var same = new Command("/bin/sh"u8);
     same.Arg("-c"u8);
     same.Arg("out=$1; shift; for f; do [ \"$out\" -ef \"$f\" ] && exit 3; if [ -d \"$f\" ]; then for p in \"$f\"/*.csproj \"$f\"/vib.manifest; do [ \"$out\" -ef \"$p\" ] && exit 3; done; fi; done; exit 0"u8);
@@ -618,11 +662,20 @@ static bool IsInput(
     }
     for (int k = 0; k < sources.Files.Count; k++) same.Arg(sources.GetPath(k));
     for (int k = 0; k < bundle.ReadFiles.Count; k++) same.Arg(bundle.ReadPool.Get(bundle.ReadFiles[k]));
-    if (Succeeds(in same)) return false;
-    Stdio.WriteErr("vib: output path '"u8);
+    // Exit 3 is a match, 0 none, anything else a failure.
+    int compared = ExitOf(in same);
+    if (compared == 0) return 0;
+    if (compared == 3)
+    {
+        Stdio.WriteErr("vib: output path '"u8);
+        Stdio.WriteErr(output);
+        Stdio.WriteErr("' is one of the program's inputs\n"u8);
+        return 2;
+    }
+    Stdio.WriteErr("vib error: could not compare output path '"u8);
     Stdio.WriteErr(output);
-    Stdio.WriteErr("' is one of the program's inputs\n"u8);
-    return true;
+    Stdio.WriteErr("' with the program's inputs\n"u8);
+    return 1;
 }
 
 static void ApplyAsanAttributes(ReadOnlySpan<byte> src, ref StringBuf dst)

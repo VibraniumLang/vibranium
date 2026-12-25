@@ -170,6 +170,7 @@ public sealed class Round12LimitStagedOutputTests
             File.WriteAllText(box.In("lib/Lib.cs"), "static class Lib { }\n");
             File.WriteAllText(box.In("vib.manifest"), "unit app\nsource Program.cs\nuse lib\n");
             File.WriteAllText(box.In("App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n");
+            File.WriteAllText(box.In("lib/Nested.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n");
             File.WriteAllText(box.In("tool"), Source);
             File.CreateSymbolicLink(box.In("link"), "Program.cs");
             Assert.Equal(0, Round11AuditAssertions.Run("/bin/ln", box.In("Program.cs"), box.In("hard")).Exit);
@@ -193,6 +194,8 @@ public sealed class Round12LimitStagedOutputTests
                 ["build", ".", "-o", "app", "--emit-ll", "App.csproj"],
                 ["build", "App.csproj", "-o", "App.csproj"],
             ];
+            // vib-self reads only what the manifest lists, so a nested project is not its input.
+            if (!driver.SelfHosted) cases.Add(["build", ".", "-o", "lib/Nested.csproj"]);
             // Only vib-self names the binary after the input, here the input's own name.
             if (driver.SelfHosted) cases.Add(["build", "tool"]);
 
@@ -281,6 +284,34 @@ public sealed class Round12LimitStagedOutputTests
     }
 
     [Fact]
+    public void ASysrootWithoutStdServesOnlyABuildWithoutStd()
+    {
+        foreach (Driver driver in Drivers())
+        {
+            using var box = new Sandbox("return 0;\n");
+            string core = Path.Combine(Round11AuditAssertions.RepoRoot, "src", "Vibranium.Core");
+            foreach (string file in Directory.EnumerateFiles(core, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(core, file);
+                if (relative.Split(Path.DirectorySeparatorChar).Any(part => part is "bin" or "obj")) continue;
+                string target = box.In(Path.Combine("sysroot", "Vibranium.Core", relative));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+            string sysroot = box.In("sysroot");
+            string[] check = [.. driver.Command[1..], "check", box.In("Program.cs"), "--sysroot", sysroot];
+
+            var without = Round11AuditAssertions.Run(driver.Command[0], [.. check, "--no-std"]);
+            Assert.True(without.Exit == 0, $"{driver.Name}: exit {without.Exit}\n{without.Out}{without.Err}");
+
+            var wanted = Round11AuditAssertions.Run(driver.Command[0], check);
+            Assert.True(wanted.Exit == 1 && wanted.Err.Contains("Vibranium.Std", StringComparison.Ordinal)
+                    && wanted.Err.Contains(sysroot, StringComparison.Ordinal),
+                $"{driver.Name}: exit {wanted.Exit}\n{wanted.Out}{wanted.Err}");
+        }
+    }
+
+    [Fact]
     public void WrongArgumentsAreReportedBeforeAnythingIsCompiled()
     {
         foreach (Driver driver in Drivers())
@@ -294,6 +325,11 @@ public sealed class Round12LimitStagedOutputTests
                 (["--version"], 0, "vib 0.2.0", ""),
                 (["build", source, "-o"], 2, "", "missing argument after '-o'"),
                 (["check", source, "--sysroot", box.In("nowhere")], 1, "", "--sysroot"),
+                (["check", source, "--emit-ll", box.In("out.ll")], 2, "", "--emit-ll only applies to 'build'"),
+                (["run", source, "--emit-ll", box.In("out.ll")], 2, "", "--emit-ll only applies to 'build'"),
+                (["emit-ll", source, "--emit-ll", box.In("out.ll")], 2, "", "--emit-ll only applies to 'build'"),
+                (["build", source, "-o", box.In("app"), "--emit-ll", box.In("app")], 2, "", "names the same file"),
+                (["build", source, "-o", box.In("app"), "--emit-ll", box.In("./app")], 2, "", "names the same file"),
             ];
             foreach (var (args, exit, output, error) in cases)
             {
