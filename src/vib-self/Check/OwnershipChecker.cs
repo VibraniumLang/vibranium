@@ -2177,6 +2177,7 @@ public static class OwnershipChecker
             {
                 if (term.B >= 0)
                 {
+                    CheckPatternRebind(term.B, tTok, emitDiags, in isBorrowCarrier, in curLoans, in liveSlice, ref diags);
                     RemoveCarrierEntries(term.B, stripPlaceRootToo: true, ref curLoans, stripStepCursorToo: true);
                 }
                 var someLoans = new Vec<Loan>(4);
@@ -2209,6 +2210,8 @@ public static class OwnershipChecker
 
             case MirTermKind.MatchResult:
             {
+                CheckPatternRebind(term.B, tTok, emitDiags, in isBorrowCarrier, in curLoans, in liveSlice, ref diags);
+                CheckPatternRebind(term.D, tTok, emitDiags, in isBorrowCarrier, in curLoans, in liveSlice, ref diags);
                 var rLoans = new Vec<Loan>(4);
                 if ((term.Flags & 1) != 0)
                 {
@@ -3851,6 +3854,29 @@ public static class OwnershipChecker
                     }
                 }
             }
+        }
+    }
+
+    // A match that binds an owned payload overwrites the local and drops what it held. Every edge out of the
+    // binding's scope ends it first, so a live borrow of it here is a write to borrowed storage (VIB003), never a
+    // loan to drop silently. A binding that itself borrows owns nothing.
+    private static void CheckPatternRebind(
+        int bindLocal,
+        Token tok,
+        bool emitDiags,
+        in Vec<byte> isBorrowCarrier,
+        in Vec<CarrierLoan> curLoans,
+        in Vec<byte> liveAfter,
+        ref DiagnosticBag diags)
+    {
+        if (!emitDiags || bindLocal < 0 || isBorrowCarrier[bindLocal] != 0) return;
+        for (int i = 0; i < curLoans.Count; i++)
+        {
+            CarrierLoan cl = curLoans[i];
+            if (cl.CarrierId == bindLocal || liveAfter[cl.CarrierId] == 0) continue;
+            if (cl.LoanVal.Kind != LoanKinds.Place || cl.LoanVal.RootLocalId != bindLocal) continue;
+            diags.ReportTok(VibCodes.ConflictActiveBorrow, tok, "Cannot rebind a pattern variable while it is borrowed."u8);
+            return;
         }
     }
 
