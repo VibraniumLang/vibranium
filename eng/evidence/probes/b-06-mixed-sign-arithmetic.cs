@@ -1,0 +1,15 @@
+uint u = 4294967295;
+int i = -1;
+WriteLine(u > i);
+WriteLine(u == i);
+WriteLine(u * i);
+uint t = 3;
+WriteLine(t - 5);
+var n = -t;
+WriteLine(n);
+byte a = 200;
+WriteLine(a + a);
+char ch = 'A';
+WriteLine(ch + ch);
+ushort us = 65535;
+WriteLine(us * us);
