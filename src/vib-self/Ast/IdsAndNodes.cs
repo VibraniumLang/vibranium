@@ -836,7 +836,12 @@ public struct AstArena
     public Vec<int> FrameworkAttributeArgCounts;
     public Vec<int> AttributeLocations;
     public Vec<int> DeclaredNamespaces;
+    public Vec<int> EnumBaseTypes; // enum base type nodes written as names; the binder requires each to be `int`
     public Vec<int> TopStmts;
+    public IntMap<int> NestedTypes; // arity-0 nested types by NestedTypeKey, filled by the parser
+    public IntMap<int> GenericNestedTypes; // generic nested types by the same key, any arity
+    public IntMap<int> TopTypes; // arity-0 top-level app types by NestedTypeKey(namespace, name), filled by the parser
+    public IntMap<int> TopNames; // names the top-level statements and their functions declare, filled by the parser
     public Vec<int> TopLocalFuncs;
     public Vec<int> SourceUnitKinds;
     public Vec<int> SourceUsingStarts;
@@ -859,8 +864,13 @@ public struct AstArena
         FrameworkAttributeArgCounts = new Vec<int>(32);
         AttributeLocations = new Vec<int>(32);
         DeclaredNamespaces = new Vec<int>(32);
+        EnumBaseTypes = new Vec<int>();
         TopStmts = new Vec<int>();
         TopLocalFuncs = new Vec<int>();
+        NestedTypes = new IntMap<int>(0);
+        GenericNestedTypes = new IntMap<int>(0);
+        TopTypes = new IntMap<int>(0);
+        TopNames = new IntMap<int>(0);
         SourceUnitKinds = new Vec<int>(32);
         SourceUsingStarts = new Vec<int>(32);
         SourceUsingCounts = new Vec<int>(32);
@@ -881,6 +891,8 @@ public struct AstArena
         TypeRefs.Push(ctx);
         return id;
     }
+
+    public static long NestedTypeKey(int ownerDeclId, int nameId) => ((long)ownerDeclId << 32) | (uint)nameId;
 
     public int PushExtraSpan(ReadOnlySpan<int> items)
     {
