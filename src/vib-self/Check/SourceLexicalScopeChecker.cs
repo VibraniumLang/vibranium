@@ -71,6 +71,16 @@ public static class SourceLexicalScopeChecker
             }
         }
         CollectFunction(funcId, ref scopes, in ast);
+        for (int t = 0; t < fn.TypeParamCount; t++)
+        {
+            int typeParam = ast.Extra[fn.TypeParamStart + t];
+            for (int i = 0; i < scopes.Bindings.Count; i++)
+            {
+                if (scopes.Bindings[i].NameId != typeParam) continue;
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[scopes.Bindings[i].TokIdx],
+                    "A parameter, local or local function cannot have the name of a method type parameter (CS0412)."u8);
+            }
+        }
         var outerBindings = new Vec<SourceLexicalBinding>();
         CollectEnclosingBindings(funcId, in ast, ref outerBindings);
         int owner = fn.OwnerDeclId;
