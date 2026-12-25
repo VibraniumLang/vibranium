@@ -1,8 +1,6 @@
 using System;
 using System.IO;
 using System.Threading.Tasks;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Vibranium.Cli;
 using Xunit;
 
@@ -378,16 +376,8 @@ public sealed class Round12SelfSwitchGuardBorrowTests
             string path = Path.Combine(temp, "Program.cs");
             File.WriteAllText(path, source);
             string managedDll = Path.Combine(temp, "F13RefPlace.dll");
-            string bootstrap = Path.Combine(src, "Vibranium.Core", "Bootstrap", "VibraniumAppBootstrap.cs");
             var compilation = VibraniumCompilerDriver.CreateCompilationFromPath(path, "F13RefPlace", includeStd: true);
-            var emit = compilation.AddSyntaxTrees(CSharpSyntaxTree.ParseText(File.ReadAllText(bootstrap),
-                new CSharpParseOptions(LanguageVersion.CSharp15), path: bootstrap)).Emit(managedDll);
-            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
-            File.Copy(typeof(Option<>).Assembly.Location, Path.Combine(temp, "Vibranium.Core.dll"));
-            File.Copy(typeof(Std.StringBuf).Assembly.Location, Path.Combine(temp, "Vibranium.Std.dll"));
-            File.WriteAllText(Path.Combine(temp, "F13RefPlace.runtimeconfig.json"), """
-                {"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"},"configProperties":{"System.Globalization.Invariant":true}}}
-                """);
+            ManagedTestApp.EmitWithStd(compilation, src, managedDll);
             string dotnet = Round11AuditAssertions.DotnetExe;
             var managed = Round12RuleWitness.Run(dotnet, null, managedDll);
             Assert.Equal((expectedExit, expected, expectedErr), managed);

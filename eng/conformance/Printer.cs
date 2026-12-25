@@ -289,11 +289,11 @@ internal static class Tagger
         return tags;
     }
 
-    // Cut rules are flow rules: every frontend applies them only where the code can run, so a `cut.*` tag is not
-    // emitted for code that Roslyn proves unreachable (after return/break/continue, a `when false` section, a
-    // section of a switch on a constant that none of its labels can match, the body of `if (false)`) or that follows
-    // an unconditional Panic (runtime-unreachable, as for VIB007). The same holds for vib-reject expectations. The
-    // declaration cuts C5–C9 are syntactic (one VIB000 per file at the first occurrence), so they are kept in dead code.
+    // Only C2 is a flow rule, but the C1 and C2 tags are both dropped for code that Roslyn proves unreachable (after
+    // return/break/continue, a `when false` section, a section of a switch on a constant that none of its labels can
+    // match, the body of `if (false)`) or that follows an unconditional Panic (runtime-unreachable, as for VIB007).
+    // vib-reject tags are dropped there too. A C1 shape is still expected to be rejected, through the C18 tag that
+    // CutScan adds. The declaration cuts C5–C9 are kept.
     private static void Walk(Node n, List<Node> stack, SortedSet<string> tags, bool dead = false)
     {
         foreach (var t in n.Tags(new NodeCtx(stack)))
