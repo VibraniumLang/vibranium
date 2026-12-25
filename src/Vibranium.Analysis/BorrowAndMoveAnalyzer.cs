@@ -2582,7 +2582,9 @@ public static class BorrowAndMoveAnalyzer
 
                     if (c.Dest is not null)
                     {
-                        if (emitDiagnostics && IsMutatingThroughSharedBorrow(c.Dest, isIndirectOrMethodReceiver: false))
+                        // N130: a call writing a cursor binding reassigns it, like a plain assignment.
+                        if (emitDiagnostics && (IsMutatingThroughSharedBorrow(c.Dest, isIndirectOrMethodReceiver: false) ||
+                            NamesBorrowedNonCopyPatternBinding(c.Dest)))
                         {
                             Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", c.Span);
                         }
@@ -2806,7 +2808,8 @@ public static class BorrowAndMoveAnalyzer
 
             if (intr.Dest is not null)
             {
-                if (emitDiagnostics && IsMutatingThroughSharedBorrow(intr.Dest, isIndirectOrMethodReceiver: false))
+                if (emitDiagnostics && (IsMutatingThroughSharedBorrow(intr.Dest, isIndirectOrMethodReceiver: false) ||
+                    NamesBorrowedNonCopyPatternBinding(intr.Dest)))
                 {
                     Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", intr.Span);
                 }
