@@ -96,12 +96,12 @@ internal sealed class Campaign(Toolchain tc, CampaignOptions opt, List<KnownRoot
     private readonly Dictionary<string, (int Programs, int AcceptedByAll, long FirstAccepted)> _vibInvalid = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// The shuffled ordered anchor pairs of a campaign. The default profile pairs the 24 default anchors (576 pairs);
-    /// the extended profile pairs all 29 anchors and keeps only pairs with at least one extended anchor (265 pairs), so
-    /// it adds coverage without repeating the default schedule. The activation profile pairs the 23 default anchors
-    /// without Banned and the 9 activation anchors (32 anchors) and keeps only pairs with at least one activation
-    /// anchor or with <c>UnionSwitch</c> (540 pairs); the soundness profile likewise pairs the 23 default anchors
-    /// without Banned and the 7 soundness anchors (416 pairs). Release-7.1's <c>UnionSwitch</c> (the self switch-label
+    /// The shuffled ordered anchor pairs of a campaign. The default profile pairs the 28 default anchors (784 pairs);
+    /// the extended profile pairs all 33 anchors and keeps only pairs with at least one extended anchor (305 pairs), so
+    /// it adds coverage without repeating the default schedule. The activation profile pairs the 27 default anchors
+    /// without Banned and the 9 activation anchors (36 anchors) and keeps only pairs with at least one activation
+    /// anchor or with <c>UnionSwitch</c> (620 pairs); the soundness profile likewise pairs the 27 default anchors
+    /// without Banned and the 7 soundness anchors (480 pairs). Release-7.1's <c>UnionSwitch</c> (the self switch-label
     /// class) is thus paired with every anchor of the activation and soundness profiles too.
     /// </summary>
     public static List<(Anchor, Anchor)> Schedule(ulong seed, string profile = "default")
