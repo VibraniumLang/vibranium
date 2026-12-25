@@ -1077,6 +1077,14 @@ public static class BorrowAndMoveAnalyzer
                 return true;
             }
 
+            // A method of a class object, and the borrow that reserves it as receiver, act on the object, not on the
+            // field that refers to it; C# itself allows no writable `ref` to a `readonly` field.
+            if (isIndirectOrMethodReceiver && place.Projections.Count > 0 &&
+                place.Projections[place.Projections.Count - 1] is MirProjection.Field { FieldType: MirType.ClassType })
+            {
+                return false;
+            }
+
             // Check readonly field projections:
             // Direct mutation/ref of a readonly field, or mutating inline value fields inside a readonly struct field (before heap indirection).
             bool insideReadonlyValueProjection = false;

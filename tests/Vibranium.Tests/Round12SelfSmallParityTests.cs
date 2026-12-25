@@ -327,7 +327,22 @@ public sealed class Round12SelfSmallParityTests
     [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nstruct Q(Vec<int> items) { public Vec<int> Items = items; }\nsealed class P\n{\n    public Q Held = new Q([1, 2]);\n    [Mut] public void Go() { foreach (ref var e in Held.Items) e += 1; }\n}\n")]
     [InlineData("var p = new P([1, 2]);\np.Go();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\nstruct P(Vec<int> items)\n{\n    public Vec<int> Items = items;\n    public void Go() { foreach (ref var e in this.Items) e += 1; }\n}\n")]
     [InlineData("var p = new P();\nWriteLine(p.Items[0] * 100 + p.Items[1]);\nsealed class P\n{\n    public Vec<int> Items = [1, 2];\n    public P() { foreach (ref var e in this.Items) e += 1; }\n}\n")]
+    [InlineData("var p = new P();\np.Go();\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P\n{\n    public readonly Q Held = new Q();\n    [Mut] public void Go() { foreach (ref var e in this.Held.Items) e += 1; }\n}\n")]
+    [InlineData("var p = new P();\nforeach (ref var e in p.Held.Items) e += 1;\nWriteLine(p.Held.Items[0] * 100 + p.Held.Items[1]);\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P { public readonly Q Held = new Q(); }\n")]
     public Task AnOwnedReceiverWritesNestedItems(string source) => Round12RuleWitness.AcceptAsync(source, "203\n");
+
+    // A `readonly` field that holds a class fixes the reference, not the object.
+    [Fact]
+    public Task AReadonlyClassFieldTakesMutCalls() => Round12RuleWitness.AcceptAsync(
+        "var h = new Holder(new Counter(1));\nh.N.Bump();\nh.N.Add(5);\nWriteLine(h.N.V);\npublic sealed class Holder(Counter n) { public readonly Counter N = n; }\npublic sealed class Counter(int v)\n{\n    public int V = v;\n    [Mut] public void Bump() { V += 1; }\n    [Mut] public void Add(int d) { V += d; }\n}\n",
+        "7\n");
+
+    [Theory]
+    [InlineData("h.Go();\nsealed class Holder\n{\n    public readonly Counter N = new Counter();\n    public void Go() { N.Bump(); }\n}\n")]
+    [InlineData("F(in h);\nstatic void F(in Holder o) => o.N.Bump();\nsealed class Holder { public readonly Counter N = new Counter(); }\n")]
+    public Task ASharedPathStillRefusesAMutCall(string rest) => Round12RuleWitness.RejectAsync(
+        "var h = new Holder();\n" + rest + "sealed class Counter { public int V; [Mut] public void Bump() { V += 1; } }\n",
+        "VIB004", exact: true);
 
     [Theory]
     [InlineData("public void Go() { foreach (ref var e in this.Items) e += 1; }", "p.Go();")]
@@ -335,6 +350,7 @@ public sealed class Round12SelfSmallParityTests
     [InlineData("public Q Held = new Q(); public void Go() { foreach (ref var e in this.Held.Items) e += 1; }", "p.Go();")]
     [InlineData("public readonly Vec<int> Kept = [1]; [Mut] public void Go() { foreach (ref var e in this.Kept) e += 1; }", "p.Go();")]
     [InlineData("[Mut] public void Go(in Q other) { foreach (ref var e in other.Items) e += 1; }", "p.Go(new Q());")]
+    [InlineData("public readonly Q Held = new Q(); public void Go() { foreach (ref var e in this.Held.Items) e += 1; }", "p.Go();")]
     public Task ASharedPathStillRefusesARefForeach(string members, string call) => Round12RuleWitness.RejectAsync(
         "var p = new P();\n" + call + "\nsealed class Q { public Vec<int> Items = [1, 2]; }\nsealed class P\n{\n    public Vec<int> Items = [1, 2];\n    " + members + "\n}\n",
         "VIB004", exact: true);

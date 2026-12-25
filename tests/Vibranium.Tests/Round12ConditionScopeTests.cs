@@ -488,6 +488,64 @@ public sealed class Round12ConditionScopeTests
                 public Vec<int> Items = items;
             }
             """ };
+        yield return new object[] { "result-guard-fails", """
+            ReadOnlySpan<int> s = default;
+            for (int i = 1; i < 4; i++)
+            {
+                switch (i)
+                {
+                    case var k when Make(k) is Ok<Node>(var n) && Show(s) && (s = n.Items.AsReadOnlySpan()).Length > 9:
+                        WriteLine("long");
+                        return;
+                    default:
+                        break;
+                }
+            }
+            WriteLine("done");
+
+            static bool Show(ReadOnlySpan<int> s)
+            {
+                WriteLine(s.Length > 0 ? s[0] : -1);
+                return true;
+            }
+            static Result<Node, int> Make(int i)
+            {
+                if (i > 4) return Err(i);
+                Vec<int> t = [i * 10, i * 10 + 1, i * 10 + 2];
+                return Ok(new Node(Move(t)));
+            }
+
+            public sealed class Node(Vec<int> items)
+            {
+                public Vec<int> Items = items;
+            }
+            """ };
+        yield return new object[] { "do-while-out-variable", """
+            int i = 0;
+            ReadOnlySpan<int> s = default;
+            do
+            {
+                i++;
+            } while (Next(i, out Node n) && Show(s) && (s = n.Items.AsReadOnlySpan()).Length > 0);
+            WriteLine(i);
+
+            static bool Show(ReadOnlySpan<int> s)
+            {
+                WriteLine(s.Length > 0 ? s[0] : -1);
+                return true;
+            }
+            static bool Next(int i, out Node n)
+            {
+                Vec<int> t = [i * 10, i * 10 + 1];
+                n = new Node(Move(t));
+                return i < 4;
+            }
+
+            public sealed class Node(Vec<int> items)
+            {
+                public Vec<int> Items = items;
+            }
+            """ };
     }
 
     [Theory]
@@ -522,27 +580,14 @@ public sealed class Round12ConditionScopeTests
                 public void Dispose() => WriteLine(-Id);
             }
             """ };
-        yield return new object[] { "loop-exits-with-manual-dispose", """
+        yield return new object[] { "for-false-edge", """
             int i = 0;
-            do
+            for (; Open(i) is Some<Lease>(var l) && i < 2; i++)
             {
-                i++;
-            } while (Open(i) is Some<Lease>(var l) && Close(Move(l)) < 2);
+                using var u = Move(l);
+                WriteLine(u.Id);
+            }
             WriteLine(i);
-            int k = 0;
-            while (Open(k) is Some<Lease>(var m) && k < 2)
-            {
-                m.Dispose();
-                k++;
-            }
-            WriteLine(k);
-
-            static int Close(Lease l)
-            {
-                int id = l.Id;
-                l.Dispose();
-                return id;
-            }
 
             static Option<Lease> Open(int i)
             {
@@ -553,7 +598,36 @@ public sealed class Round12ConditionScopeTests
             public sealed class Lease(int id) : IDisposable
             {
                 public int Id = id;
-                public void Dispose() => WriteLine(Id);
+                public void Dispose() => WriteLine(-Id);
+            }
+            """ };
+        yield return new object[] { "guard-fails-holding-a-resource", """
+            for (int i = 1; i < 4; i++)
+            {
+                switch (i)
+                {
+                    case var k when Open(k) is Some<Lease>(var l) && k > 9:
+                    {
+                        using var u = Move(l);
+                        WriteLine(u.Id);
+                        return;
+                    }
+                    default:
+                        break;
+                }
+            }
+            WriteLine("done");
+
+            static Option<Lease> Open(int i)
+            {
+                if (i > 4) return None;
+                return Some(new Lease(i));
+            }
+
+            public sealed class Lease(int id) : IDisposable
+            {
+                public int Id = id;
+                public void Dispose() => WriteLine(-Id);
             }
             """ };
         yield return new object[] { "do-while-never-consumed", """
@@ -1055,6 +1129,18 @@ public sealed class Round12ConditionScopeTests
                 public Vec<int> Items = items;
             }
             """, "True\nTrue\nTrue\nFalse\n" };
+        yield return new object[] { "view-that-outlives-the-false-edge", """
+            Vec<int> t = [1, 2, 3];
+            Option<Node> o = Some(new Node(Move(t)));
+            ReadOnlySpan<int> s = default;
+            while (o is Some<Node>(var n) && (s = n.Items.AsReadOnlySpan()).Length > 9)
+            {
+                return;
+            }
+            WriteLine(s.Length);
+
+            public sealed class Node(Vec<int> items) { public Vec<int> Items = items; }
+            """, "3\n" };
     }
 
     [Theory]

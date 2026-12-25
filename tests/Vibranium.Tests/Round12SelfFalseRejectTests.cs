@@ -279,6 +279,14 @@ public sealed class Round12SelfFalseRejectTests
         public enum E { A, B, C }
         """, "1\n3\n")]
     [InlineData("var c = new C(new Color());\nWriteLine(c.Get());\npublic sealed class Color { public static int M(int x) => 1; public int M(long y) => 2; }\npublic sealed class C(Color Color) { public int Get() => (Color).M(1); }\n", "2\n")]
+    // a name with type arguments is never the local or field of that name
+    [InlineData("""
+        int G = 2;
+        WriteLine(G<int>.V + G);
+        WriteLine(new H().Get());
+        public static class G<T> { public static int V => 7; }
+        public sealed class H { private int G = 3; public int Get() => G<int>.V + G; }
+        """, "9\n10\n")]
     public Task Accept(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 
     // `new` on a member that hides nothing is warning CS0109, which C# does not promote.
@@ -308,7 +316,22 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("var s = new S(5);\ns.P = 7;\nWriteLine(s.P);\nWriteLine(s.Raw());\npublic struct S\n{\n    private int field;\n    public S(int v) { field = v; }\n    public int P { get { return field; } set { field = value; } }\n    public readonly int Raw() => field;\n}\n", "VIB000")]
     [InlineData("var s = new S();\ns.P = 3;\nWriteLine(s.P);\npublic struct S\n{\n    public int P { get { return field; } set { field = value * 2; } }\n}\n", "VIB000")]
     [InlineData("var s = new S(5);\nWriteLine(s.P);\nWriteLine(s.Raw());\npublic struct S\n{\n    private int field;\n    public S(int v) { field = v; }\n    public readonly int P => field;\n    public readonly int Raw() => field;\n}\n", "VIB000")]
+    // two arguments of one call that overlap are VIB002 only, with no VIB003 for the same pair
+    [InlineData("WriteLine(F(0));\nstatic int F(int p) { Vec<int> v = [p, 2, 3]; int s = Pair(v.AsReadOnlySpan(), ref v[0]); return s * 10 + v.Count; }\nstatic int Pair(ReadOnlySpan<int> a, ref int b) { b += 1; return a[0] * 10 + b; }\n", "VIB002")]
+    [InlineData("WriteLine(F(0));\nstatic int F(int p) { Vec<int> v = [p, 2, 3]; Span<int> g = v.AsSpan(); int s = Pair(g, ref g[0]); return s * 10 + g.Length; }\nstatic int Pair(ReadOnlySpan<int> a, ref int b) { b += 1; return a[0] * 10 + b; }\n", "VIB002")]
+    [InlineData("WriteLine(F(0));\nstatic int F(int p) { Vec<int> v = [p, 2, 3]; Span<int> g = v.AsSpan(); int s = Pair(g, ref g[0]); return s * 10 + g.Length; }\nstatic int Pair(Span<int> a, ref int b) { b += 1; return a[0] * 10 + b; }\n", "VIB002")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
+
+    [Fact]
+    public async Task AnOverlapUnderAnOuterBorrowIsBothViolations()
+    {
+        var check = await Round12RuleWitness.CheckAllAsync(
+            "Vec<int> v = [1, 2, 3];\nReadOnlySpan<int> keep = v.AsReadOnlySpan();\nint s = Pair(v.AsReadOnlySpan(), ref v[0]);\nWriteLine(s + keep[0]);\nstatic int Pair(ReadOnlySpan<int> a, ref int b) { b += 1; return a[0] * 10 + b; }\n");
+        string[] both = ["VIB002", "VIB003"];
+        Assert.Equal(both, check.Stage0);
+        Assert.Equal(both, check.Analyzer);
+        Assert.Equal(both, check.Self);
+    }
 
     // vib-self adds VIB007 for the reference to the refused place.
     [Fact]
@@ -328,6 +351,8 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("int C = 2;\nWriteLine(global::C);\nWriteLine(C);\nstatic class C { }\n", "CS0119")]
     [InlineData("WriteLine(1);\nsealed class C { public new C() { } }\n", "CS0106")]
     [InlineData("(C).M();\nstatic class C { public static void M() { } }\n", "CS0119")]
+    [InlineData("(_) = 5;\nWriteLine(2);\n", "CS0103")]
+    [InlineData("F(out (_));\nstatic void F(out int x) => x = 1;\n", "CS0103")]
     public Task RejectInvalidCSharp(string source, string csId) => Round12RuleWitness.RejectCSharpAsync(source, csId);
 
     // vib-self alone: forms whose Roslyn ID these tests need not pin.

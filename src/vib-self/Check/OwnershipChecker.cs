@@ -2322,6 +2322,36 @@ public static class OwnershipChecker
         return result;
     }
 
+    // The temp that holds a call argument, or -1 when the argument names a place that outlives the call.
+    private static int CallArgTemp(in MirCallArg argument, bool classOwner, in MirFunc fn, in MirModuleArena mir)
+    {
+        int placeId = argument.OperandOrPlaceId;
+        if (argument.Mode == PassMode.ByValue ||
+            ((argument.Mode == PassMode.ThisShared || argument.Mode == PassMode.ThisMut) && classOwner))
+        {
+            MirOperand operand = mir.Operands[placeId];
+            if (operand.Kind != MirOpKinds.CopyOrMove) return -1;
+            placeId = operand.PlaceOrLitIdx;
+        }
+        int localId = mir.Places[placeId].LocalId;
+        return (mir.Locals[fn.LocalStart + localId].Flags & MirLocalFlags.IsTemp) != 0 ? localId : -1;
+    }
+
+    private static bool ConflictsWithSiblingArgs(
+        int placeId,
+        bool isExclusive,
+        int destCarrier,
+        Token tok,
+        in MirFunc fn,
+        in MirModuleArena mir,
+        in Vec<CarrierLoan> curLoans,
+        in Vec<byte> siblingLive)
+    {
+        var found = new DiagnosticBag(0);
+        CheckBorrowCreationConflicts(placeId, isExclusive, destCarrier, tok, true, in fn, in mir, in curLoans, in siblingLive, ref found);
+        return found.Items.Count > 0;
+    }
+
     private static void HandleCallBorrows(
         in MirInst inst,
         bool isTwoPhase,
@@ -2369,6 +2399,7 @@ public static class OwnershipChecker
                 MarkPlaceRead(argument.OperandOrPlaceId, in mir, ref activationLive);
         }
 
+        int siblingConflictTok = -1;
         for (int a = 0; a < inst.C; a++)
         {
             MirCallArg ca = mir.CallArgs[inst.B + a];
@@ -2414,11 +2445,33 @@ public static class OwnershipChecker
                 MirOperand cop = mir.Operands[ca.OperandOrPlaceId];
                 bool isSpanReborrow = types.Items[cop.TypeId].Kind == TypeKinds.Span;
                 argIsExclusive = types.IsExclusiveView(cop.TypeId);
+                // The temps of later arguments are not borrows that outlive the call. A conflict with one is the overlap
+                // CheckPairwiseCallOverlap reports as VIB002, and is VIB003 only if that says nothing.
+                var siblingLive = new Vec<byte>();
+                for (int j = a + 1; emitDiags && j < inst.C; j++)
+                {
+                    MirCallArg later = mir.CallArgs[inst.B + j];
+                    int temp = CallArgTemp(in later, IsClassOwnerFunc(inst.A, in mir), in fn, in mir);
+                    if (temp < 0 || (isSpanReborrow && liveAfter[temp] == 0)) continue;
+                    if (siblingLive.Count == 0) siblingLive.Resize(fn.LocalCount, 0);
+                    siblingLive[temp] = 1;
+                }
                 if (isSpanReborrow && cop.Kind == MirOpKinds.CopyOrMove)
                 {
                     // Reborrowing Span<T> as a Span<T> call argument freezes parent Span<T> and conflicts with active sub-slices!
                     CheckMutableSpanTake(cop.PlaceOrLitIdx, cop.TypeId, argTok, emitDiags, in fn, in types, in mir, ref diags);
-                    CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags);
+                    if (siblingLive.Count == 0)
+                    {
+                        CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in liveAfter, ref diags);
+                    }
+                    else
+                    {
+                        var outerLive = new Vec<byte>(fn.LocalCount);
+                        for (int l = 0; l < fn.LocalCount; l++) outerLive.Push(siblingLive[l] != 0 ? (byte)0 : liveAfter[l]);
+                        CheckBorrowCreationConflicts(cop.PlaceOrLitIdx, isExclusive: true, destCarrier, argTok, emitDiags, in fn, in mir, in curLoans, in outerLive, ref diags);
+                        if (ConflictsWithSiblingArgs(cop.PlaceOrLitIdx, true, destCarrier, argTok, in fn, in mir, in curLoans, in siblingLive))
+                            siblingConflictTok = ca.TokIdx;
+                    }
                     ComputeLoansForPlaceBorrow(cop.PlaceOrLitIdx, isMut: true, in curLoans, in mir, ref thisArgLoans);
                 }
                 else
@@ -2435,6 +2488,16 @@ public static class OwnershipChecker
                     }
                     CheckAndRecordCallActivationMove(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags,
                         in fn, in ast, in ta, in names, in types, in mir, in curLoans, in activationLive.Bits, ref rejectedMoves, ref diags);
+                    // Only a shared read defers to the pairwise check; a move under a sibling's borrow stays VIB003.
+                    if (siblingLive.Count > 0 && cop.Kind == MirOpKinds.CopyOrMove && types.IsCopy(cop.TypeId, in ast))
+                    {
+                        for (int l = 0; l < fn.LocalCount; l++)
+                        {
+                            if (siblingLive[l] != 0) remLive.Set(l, false);
+                        }
+                        if (ConflictsWithSiblingArgs(cop.PlaceOrLitIdx, false, destCarrier, ta.Tokens[cop.TokIdx], in fn, in mir, in curLoans, in siblingLive))
+                            siblingConflictTok = cop.TokIdx;
+                    }
                     CheckAndCollectOperandLoansEx(ca.OperandOrPlaceId, isSpanReborrow, destCarrier, emitDiags, in fn, in ast, in ta, in types, in mir, ref curLoans, in remLive.Bits, ref thisArgLoans, in names, ref rejectedMoves, ref diags);
                 }
             }
@@ -2567,7 +2630,10 @@ public static class OwnershipChecker
         _ = isTwoPhase;
         if (emitDiags)
         {
+            int beforeOverlap = diags.Items.Count;
             CheckPairwiseCallOverlap(in argPool, in argSummaries, in mir, in ta, ref diags);
+            if (siblingConflictTok >= 0 && diags.Items.Count == beforeOverlap)
+                diags.ReportTok(VibCodes.ConflictActiveBorrow, ta.Tokens[siblingConflictTok], "Borrow conflicts with an active borrow."u8);
         }
 
         if (inst.RefDestLocalId >= 0)

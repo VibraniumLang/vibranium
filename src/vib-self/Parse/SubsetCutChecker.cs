@@ -613,7 +613,13 @@ public static class SubsetCutChecker
     private static int OwnerAt(int token, in AstArena ast, in TokenArena ta, in SubsetCutContext context)
     {
         int function = context.Function[token];
-        if (function >= 0 && ast.Funcs[function].OwnerDeclId >= 0) return ast.Funcs[function].OwnerDeclId;
+        if (function >= 0 && ast.Funcs[function].OwnerDeclId >= 0)
+        {
+            // A primary constructor's range covers the types nested in its own, so there the braces decide.
+            FuncDecl declaring = ast.Funcs[function];
+            TypeDecl declaringType = ast.Types[declaring.OwnerDeclId];
+            if (!DeclBinder.IsPrimaryCtor(in declaring, in declaringType)) return declaring.OwnerDeclId;
+        }
         int result = -1;
         int closest = -1;
         for (int i = 0; i < ast.Types.Count; i++)
@@ -1226,7 +1232,8 @@ public static class SubsetCutChecker
         {
             return FindTopType(-1, node.A, node.C, in ast);
         }
-        if (node.Kind == AstKind.ExprIdent)
+        // A name with type arguments is never a local, parameter or field either.
+        if (node.Kind == AstKind.ExprIdent && node.C == 0)
         {
             int local = FindLocal(node.A, node.TokIdx, in ast, in ta, in context);
             if (local >= 0)
