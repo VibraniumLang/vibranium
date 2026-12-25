@@ -1929,10 +1929,7 @@ public static class Parser
             if (indexer)
                 ReportInvalidModifier(start, TokKind.KwStatic, "The modifier 'static' is not valid for an indexer (CS0106)."u8, in ctx, in ta, in names, ref diags);
             if (op)
-            {
-                ReportInvalidModifier(start, TokKind.KwNew, "The modifier 'new' is not valid for an operator (CS0106)."u8, in ctx, in ta, in names, ref diags);
                 ReportInvalidModifier(start, TokKind.KwSealed, "The modifier 'sealed' is not valid for an operator (CS0106)."u8, in ctx, in ta, in names, ref diags);
-            }
             else
                 ReportInvalidModifier(start, TokKind.KwSealed, "A member cannot be sealed because it is not an override (CS0238)."u8, in ctx, in ta, in names, ref diags);
             if (classOwner)

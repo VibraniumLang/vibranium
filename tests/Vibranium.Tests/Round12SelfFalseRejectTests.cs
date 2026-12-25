@@ -140,6 +140,7 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("WriteLine(new C().X);\nsealed class C { public new int X = 1; }\n")]
     [InlineData("WriteLine(new C().Equals(new C()));\nsealed class C { public new int Equals(C other) => 1; }\n")]
     [InlineData("WriteLine(new C().GetHashCode<int>());\nsealed class C { public new int GetHashCode<T>() => 1; }\n")]
+    [InlineData("WriteLine(1);\nsealed class C { public new void operator +=(int x) { } }\n")]
     public Task AcceptNeedlessNew(string source) => Round12RuleWitness.AcceptAsync(source, "1\n", csharpWarning: "CS0109");
 
     [Theory]
@@ -150,6 +151,12 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("Vec<int> v = [1];\nMove(v).Add(2);\nWriteLine(v.Count);\n", "VIB001")]
     [InlineData("F(new H());\nstatic void F(H h) { Move(h.V).Add(2); }\nsealed class H { public Vec<int> V = [1]; }\n", "VIB005")]
     [InlineData("if (global::C.V == 7) WriteLine(1);\nint C = 2;\nWriteLine(C);\npublic static class C { public const int V = 7; }\n", "VIB000")]
+    [InlineData("if (global::G<int>.V == 7) WriteLine(1);\npublic static class G<T> { public const int V = 7; }\n", "VIB000")]
+    [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value.Add(1);\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
+    [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value.AsSpan()[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
+    [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
+    [InlineData("Some<Vec<int>> some = Some(MkV());\nforeach (ref var x in some.Value) x = 1;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
+    [InlineData("Some<Counter> some = Some(new Counter());\nsome.Value.Bump();\nstruct Counter { public int N; public void Bump() => N += 1; }\n", "VIB004")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
 
     [Theory]
@@ -162,7 +169,6 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("WriteLine(1);\nenum E : Enumerator { A }\n", "CS0246")]
     [InlineData("int C = 2;\nWriteLine(global::C);\nWriteLine(C);\nstatic class C { }\n", "CS0119")]
     [InlineData("WriteLine(1);\nsealed class C { public new C() { } }\n", "CS0106")]
-    [InlineData("WriteLine(1);\nsealed class C { public new void operator +=(int x) { } }\n", "CS0106")]
     public Task RejectInvalidCSharp(string source, string csId) => Round12RuleWitness.RejectCSharpAsync(source, csId);
 
     // vib-self alone: forms whose Roslyn ID these tests need not pin.
@@ -170,6 +176,7 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("int k = 0;\nif (k is not int) WriteLine(1);\n")]
     [InlineData("string x = \"a\";\nif (x is not var y) WriteLine(1);\n")]
     [InlineData("int k = 0;\nWriteLine(k switch { 0 => 1, (int)default => 2, _ => 3 });\n")]
+    [InlineData("global::F(1);\nstatic void F(int x) => WriteLine(x);\n")]
     public void SelfRejects(string source)
     {
         string temp = Directory.CreateTempSubdirectory("vibranium-r12-false-reject-").FullName;

@@ -4870,6 +4870,18 @@ public static class FuncLowerer
         if (loan >= 0) fctx.Emit(new MirInst(MirOp.KeepBorrowAlive, -1, -1, 0, TypeIds.Void, loan, 0, 0, 0, tokIdx));
     }
 
+    // SPEC 3.1: `Some.Value`, `Ok.Value` and `Err.Error` are readonly fields, so a value payload is never mutated
+    // through them. A class payload is a reference and stays mutable.
+    private static bool IsReadonlyValuePayload(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta,
+        in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags)
+    {
+        AstNode n = ast.Nodes[SkipUncheckedContexts(exprId, in ast, out _)];
+        if (n.Kind != AstKind.ExprMember || (n.B != bctx.IdValue && n.B != bctx.IdError)) return false;
+        int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+        TypeInfo wrapper = types.Items[wrapperType];
+        return IsPayloadMember(in wrapper, n.B, in bctx) && types.Items[wrapper.A].Kind != TypeKinds.Class;
+    }
+
     private static bool IsPayloadMember(in TypeInfo wrapper, int member, in BinderCtx bctx) =>
         ((wrapper.Kind == TypeKinds.SomeWrap || wrapper.Kind == TypeKinds.OkWrap) && member == bctx.IdValue) ||
         (wrapper.Kind == TypeKinds.ErrWrap && member == bctx.IdError);
@@ -10330,7 +10342,10 @@ public static class FuncLowerer
 
                 if (isMut)
                 {
-                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Expression is not an assignable or mutable-borrowable place in Vibranium."u8);
+                    if (IsReadonlyValuePayload(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
+                        diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate a value through 'Value' or 'Error' of a wrapper: it is a readonly field."u8);
+                    else
+                        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "Expression is not an assignable or mutable-borrowable place in Vibranium."u8);
                 }
                 // Otherwise evaluate member rvalue into temp place
                 int valOp = LowerExprAsOperand(exprId, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -10621,6 +10636,8 @@ public static class FuncLowerer
         }
 
         AstNode n = ast.Nodes[exprId];
+        if (isMut && IsReadonlyValuePayload(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags))
+            diags.ReportTok(VibCodes.MutateSharedBorrow, ta.Tokens[tokIdx], "Cannot mutate a value through 'Value' or 'Error' of a wrapper: it is a readonly field."u8);
         if (requireVariable && n.Kind == AstKind.ExprThis && fctx.OwnerTypeId >= 0 && types.Items[fctx.OwnerTypeId].Kind == TypeKinds.Class)
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A readonly reference argument cannot refer to the class this value."u8);
         if (requireVariable && n.Kind == AstKind.ExprIndex)
@@ -10771,7 +10788,7 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprIdent)
         {
-            if (BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx)) return -1;
+            if (callee.D == 1 || BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx)) return -1;
             var lfCands = new Vec<int>();
             for (int i = 0; i < fctx.VisibleLocalFuncs.Count; i++)
             {
@@ -12376,7 +12393,7 @@ public static class FuncLowerer
         // 1. Bare identifier calls: C# lexical order (1) visible local functions, (2) enclosing type methods, (3) `using static` (Prelude + ConsoleIo)
         if (callee.Kind == AstKind.ExprIdent)
         {
-            if (BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx))
+            if (callee.D == 1 || BareCallNameIsNotInvocable(callee.A, callee.C, ref fctx, in ast, in bctx))
             {
                 diags.ReportTok(VibCodes.Unsupported, tok, "Unsupported, unresolved, or inapplicable method call in Vibranium."u8);
                 return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, expectedTypeId >= 0 ? expectedTypeId : TypeIds.Void, tokIdx));
@@ -16376,7 +16393,7 @@ public static class FuncLowerer
     }
 
     // A call, `new`, `?:` or switch result is a value of its own, so a temporary owns it and drops it. Any other receiver
-    // must be a place, or a change could land in a copy, as of `some.Value`.
+    // must be a place.
     private static int LowerVecMutReceiver(int recvExprId, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx,
         in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir,
         ref DiagnosticBag diags)

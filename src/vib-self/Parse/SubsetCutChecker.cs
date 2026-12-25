@@ -1053,7 +1053,13 @@ public static class SubsetCutChecker
         // `global::Name` (D is 1) is a top-level type or a namespace, never a local, parameter or field.
         if (node.Kind == AstKind.ExprIdent && node.D == 1)
         {
+            // TopTypes holds only types without type parameters.
             if (ast.TopTypes.Get(AstArena.NestedTypeKey(-1, node.A)) is Some<int> rooted) return rooted.Value;
+            for (int t = 0; t < ast.Types.Count; t++)
+            {
+                TypeDecl type = ast.Types[t];
+                if (type.OwnerDeclId < 0 && type.NsId < 0 && type.NameId == node.A && type.TypeParamCount == node.C) return t;
+            }
             return -1;
         }
         if (node.Kind == AstKind.ExprIdent)
