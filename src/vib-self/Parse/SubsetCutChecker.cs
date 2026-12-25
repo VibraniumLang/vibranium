@@ -172,7 +172,7 @@ public static class SubsetCutChecker
             else if (noInit)
                 diags.ReportTok(VibCodes.Unsupported, token, "An implicitly-typed variable must be initialized (CS0818)."u8);
             else
-                diags.ReportTok(VibCodes.Unsupported, token, "'default' has no target type here (CS8716/CS8310/CS8315/CS8313/CS8505)."u8);
+                diags.ReportTok(VibCodes.Unsupported, token, "'default' has no target type here (CS8716/CS8310/CS8315/CS8505)."u8);
         }
     }
 
@@ -191,9 +191,9 @@ public static class SubsetCutChecker
             bool left = IsDefaultLiteral(node.B, in ast);
             bool right = IsDefaultLiteral(node.C, in ast);
             TokKind op = (TokKind)node.A;
-            // `x == default` takes its type from x, and `&&` and `||` from bool.
+            // Only `==` and `!=` take the type of `default` from the other operand.
             if (op == TokKind.EqEq || op == TokKind.BangEq) return left && right;
-            return (left || right) && op != TokKind.AmpAmp && op != TokKind.PipePipe;
+            return left || right;
         }
         if (node.Kind == AstKind.ExprAssign && (TokKind)node.A == TokKind.Eq && IsDefaultLiteral(node.C, in ast))
         {

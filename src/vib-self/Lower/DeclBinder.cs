@@ -4248,16 +4248,47 @@ public static class DeclBinder
         {
             if (ast.Extra[trc.UsingExtraStart + k] == usingIdx) visible = true;
         }
-        if (!visible || FindNestedTypeInEnclosingChain(alias.AliasOrNsId, 0, trc.EnclosingOwnerDeclId, in ast) >= 0) return false;
+        if (!visible || IsTypeParameterUse(nodeId, alias.AliasOrNsId, in ast)) return false;
         for (int k = 0; k < ast.Usings.Count; k++)
         {
             if (ast.Usings[k].TargetNode == nodeId) return false;
         }
+        // C# takes a name from the nearest scope that has it, so the alias's scope must be the one that answers.
+        int found = ResolveAppUnqualifiedName(alias.AliasOrNsId, 0, trc.CurrentNsId, trc.EnclosingOwnerDeclId,
+            trc.UsingExtraStart, trc.UsingCount, in ast, in names, in bctx, out int declId, out int aliasIdx, out _, out _);
+        bool atAliasScope = (found == 2 && aliasIdx == usingIdx) ||
+            (found == 1 && ast.Types[declId].OwnerDeclId < 0 && ast.Types[declId].NsId == alias.EnclosingNsId);
+        if (!atAliasScope) return false;
         int step = 0;
         while (TryStepEnclosingNamespace(trc.CurrentNsId, ref step, in ast, in names, out int cursor))
         {
             if (cursor == alias.EnclosingNsId) return true;
             if (NamespaceHasMember(cursor, alias.AliasOrNsId, in ast, in names, in bctx)) return false;
+        }
+        return false;
+    }
+
+    // A function's own nodes are those made up to its body, from its return type's token on.
+    private static bool IsTypeParameterUse(int nodeId, int nameId, in AstArena ast)
+    {
+        AstNode node = ast.Nodes[nodeId];
+        for (int owner = ast.TypeRefs[node.D].EnclosingOwnerDeclId; owner >= 0; owner = ast.Types[owner].OwnerDeclId)
+        {
+            TypeDecl type = ast.Types[owner];
+            for (int t = 0; t < type.TypeParamCount; t++)
+            {
+                if (ast.Extra[type.TypeParamStart + t] == nameId) return true;
+            }
+        }
+        for (int f = 0; f < ast.Funcs.Count; f++)
+        {
+            FuncDecl function = ast.Funcs[f];
+            if (function.TypeParamCount == 0 || function.RetTypeNode < 0 || function.BodyNode < nodeId ||
+                node.TokIdx < ast.Nodes[function.RetTypeNode].TokIdx) continue;
+            for (int t = 0; t < function.TypeParamCount; t++)
+            {
+                if (ast.Extra[function.TypeParamStart + t] == nameId) return true;
+            }
         }
         return false;
     }
@@ -4282,17 +4313,23 @@ public static class DeclBinder
         {
             if (ast.Fields[i].NameId == nameId) return true;
         }
+        ReadOnlySpan<byte> leaf = names.Text(nameId);
         for (int i = 0; i < ast.Funcs.Count; i++)
         {
-            if (ast.Funcs[i].NameId == nameId) return true;
+            FuncDecl function = ast.Funcs[i];
+            if (function.NameId == nameId) return true;
+            // A property is kept only as its accessors, `get_N` and `set_N`.
+            if ((function.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) == 0) continue;
+            ReadOnlySpan<byte> accessor = names.Text(function.NameId);
+            if (accessor.Length > 4 && Bytes.Eq(accessor.Slice(4), leaf)) return true;
         }
         for (int i = 0; i < ast.Nodes.Count; i++)
         {
             AstNode other = ast.Nodes[i];
             if (((other.Kind == AstKind.StmtVarDecl || other.Kind == AstKind.StmtForeach) && other.A == nameId) ||
-                (other.Kind == AstKind.PatDecl && other.B == nameId)) return true;
+                ((other.Kind == AstKind.PatDecl || other.Kind == AstKind.PatUnion) && other.B == nameId) ||
+                (other.Kind == AstKind.CallArg && other.C != -3 && other.D == nameId)) return true;
         }
-        ReadOnlySpan<byte> leaf = names.Text(nameId);
         for (int i = 0; i < ast.DeclaredNamespaces.Count; i++)
         {
             ReadOnlySpan<byte> full = names.Text(ast.DeclaredNamespaces[i]);

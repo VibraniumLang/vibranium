@@ -92,12 +92,6 @@ public static class Lexer
                             closed = true;
                             break;
                         }
-                        if (TryMatchLineTerminator(src, i, n, out int blkNlStep))
-                        {
-                            atLineStart = true;
-                            i += blkNlStep;
-                            continue;
-                        }
                         i += 1;
                     }
                     if (!closed)
@@ -105,8 +99,10 @@ public static class Lexer
                         diags.Report(VibCodes.Unsupported, sourceId, cStart, n - cStart, "Unterminated block comment."u8);
                         i = n;
                     }
-                    // A directive cannot follow a comment on its line (CS1040).
-                    atLineStart = false;
+                    // A directive cannot follow a comment on its line (CS1040), a `/** */` doc comment aside.
+                    bool docComment = cStart + 3 < n && src[cStart + 2] == (byte)'*' &&
+                        src[cStart + 3] != (byte)'*' && src[cStart + 3] != (byte)'/';
+                    if (!docComment) atLineStart = false;
                     continue;
                 }
             }
@@ -2073,8 +2069,9 @@ public static class Lexer
             return ScanPpFileName(src, ref p, lineEnd) && IsAtPpLineEnd(src, p, lineEnd);
         }
         if (!ScanPpNumber(src, ref p, lineEnd, (long)int.MaxValue, out _)) return false;
+        bool separated = p < lineEnd && TryMatchInlineWhitespace(src, p, lineEnd, out _);
         SkipPpWhitespace(src, ref p, lineEnd);
-        if (p < lineEnd && src[p] == (byte)'"' && !ScanPpFileName(src, ref p, lineEnd)) return false;
+        if (p < lineEnd && src[p] == (byte)'"' && (!separated || !ScanPpFileName(src, ref p, lineEnd))) return false;
         return IsAtPpLineEnd(src, p, lineEnd);
     }
 

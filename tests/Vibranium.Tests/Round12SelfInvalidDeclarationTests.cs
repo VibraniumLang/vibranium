@@ -9,7 +9,7 @@ public sealed class Round12SelfInvalidDeclarationTests
 {
     private const string Void = "'void' is only valid as a method's return type (CS1547/CS1536/CS0670/CS0547/CS0620).";
     private const string NoInit = "An implicitly-typed variable must be initialized (CS0818).";
-    private const string NoTarget = "'default' has no target type here (CS8716/CS8310/CS8315/CS8313/CS8505).";
+    private const string NoTarget = "'default' has no target type here (CS8716/CS8310/CS8315/CS8505).";
     private const string NoArg = "An untyped 'default' argument gives this call nothing to choose a type from (CS0121/CS0411).";
     private const string VoidVar = "An implicitly-typed variable cannot be initialized with a 'void' expression (CS0815).";
     private const string VoidDiscard = "A 'void' expression cannot be assigned, not even to '_' (CS8209).";
@@ -51,9 +51,11 @@ public sealed class Round12SelfInvalidDeclarationTests
         yield return new object[] { "CS8716", NoTarget, "var x = default;\nWriteLine(1);\n" };
         yield return new object[] { "CS8716", NoTarget, "_ = default;\nWriteLine(1);\n" };
         yield return new object[] { "CS8716", NoTarget, "WriteLine(default.ToString());\n" };
-        yield return new object[] { "CS8310", NoTarget, "int y = -default;\nWriteLine(y);\n" };
+        yield return new object[] { "CS8716", NoTarget, "int y = -default;\nWriteLine(y);\n" };
         yield return new object[] { "CS8310", NoTarget, "int y = 1 + default;\nWriteLine(y);\n" };
         yield return new object[] { "CS8315", NoTarget, "bool b = default == default;\nWriteLine(b);\n" };
+        yield return new object[] { "CS8716", NoTarget, "bool b = true;\nbool c = b && default;\nWriteLine(c);\n" };
+        yield return new object[] { "CS8716", NoTarget, "bool b = true;\nbool c = default || b;\nWriteLine(c);\n" };
         yield return new object[] { "CS8505", NoTarget, "int x = 1;\nWriteLine(x is default);\n" };
         yield return new object[] { "CS0121", NoArg, "Prelude.WriteLine(default);\n" };
         yield return new object[] { "CS0411", NoArg, "Option<int> o = Prelude.Some(default);\nWriteLine(o.IsSome);\n" };
@@ -75,6 +77,7 @@ public sealed class Round12SelfInvalidDeclarationTests
         // directives
         yield return new object[] { "CS1576", Line, "#line abc\nWriteLine(1);\n" };
         yield return new object[] { "CS1576", Line, "#line \"a.cs\"\nWriteLine(1);\n" };
+        yield return new object[] { "CS1578", Line, "#line 1\"a.cs\"\nWriteLine(1);\n" };
         yield return new object[] { "CS8637", Nullable, "#nullable sometimes\nWriteLine(1);\n" };
         yield return new object[] { "CS8668", Nullable, "#nullable enable everything\nWriteLine(1);\n" };
         yield return new object[] { "CS1038", Region, "#region open\nWriteLine(1);\n" };
@@ -127,7 +130,7 @@ public sealed class Round12SelfInvalidDeclarationTests
 
     [Theory]
     // void as a return type, synthesized or written
-    [InlineData("var c = new C(); c.P = 2; c.Add(1); var s = new S(); s += 3; Local(); K.F(); WriteLine(c.P + s.X);\nstatic void Local() { }\nstatic class K { public static void F() { } }\nclass C { private int _p; public C() { _p = 0; } public int P { get { return _p; } set { _p = value; } } public void Add(int a) { _p += a; } }\nstruct S { public int X; public void operator +=(int a) { X += a; } }\n")]
+    [InlineData("var c = new C(); c.P = 2; c.Add(1); var s = new S(); s += 3; Local(); K.F(); WriteLine(c.P + s.X);\nstatic void Local() { }\nstatic class K { public static void F() { } }\nclass C { private int _p; public C() { _p = 0; } public int P { get { return _p; } [Mut] set { _p = value; } } [Mut] public void Add(int a) { _p += a; } }\nstruct S { public int X; public void operator +=(int a) { X += a; } }\n")]
     // default where the context gives the type
     [InlineData("int a = default;\nvar b = default(int);\nint c = a > 0 ? 1 : default;\na = default;\nif (a != default) WriteLine(0);\nWriteLine(a + b + c + F(default) + G());\nstatic int F(int x) => x;\nstatic int G() => default;\n")]
     // well formed literals
@@ -141,6 +144,13 @@ public sealed class Round12SelfInvalidDeclarationTests
     // aliases without a clash, and a clashing alias nothing names
     [InlineData("using N = System.Int32;\nN x = 1;\nWriteLine(x);\n")]
     [InlineData("using Clash = System.Int32;\nWriteLine(1);\nnamespace Clash { public sealed class Z { } }\n")]
+    // names a type parameter or a property takes before the clashing alias
+    [InlineData("using T = System.Int32;\nWriteLine(K.Id<int>(3));\nstatic class K { public static T Id<T>(T x) where T : unmanaged => x; }\nnamespace T { public sealed class Z { } }\n")]
+    [InlineData("using N = M.Sub;\nvar h = new Holder();\nWriteLine(h.Get());\npublic readonly struct Inner { public int One() => 1; }\npublic sealed class Holder { private Inner _inner; public Holder() { _inner = new Inner(); } public Inner N => _inner; public int Get() => N.One(); }\nnamespace M.Sub { public sealed class Y { } }\nnamespace N { public sealed class Z { } }\n")]
+    // Color Color where parentheses, `global::` or the type arguments settle what `Color` is
+    [InlineData("var c = new C(new Color());\nWriteLine(c.Get());\npublic sealed class Color { public static int M(int x) => 1; public int M(long y) => 2; }\npublic sealed class C(Color Color) { public int Get() => (Color).M(1); }\n")]
+    [InlineData("var c = new C(new Color());\nWriteLine(c.Get() + c.Other());\npublic sealed class Color { public static int M(int x) => 1; public int M(long y) => 2; public int I() => 3; }\npublic sealed class C(Color Color) { public int Get() => global::Color.M(1); public int Other() => Color.I(); }\n")]
+    [InlineData("var c = new C(new Color());\nWriteLine(c.Get());\npublic sealed class Color { public static int M(int x) => 1; public int M<T>(T y) where T : unmanaged => 2; }\npublic sealed class C(Color Color) { public int Get() => Color.M<int>(1); }\n")]
     // Color Color with only static or only instance methods in the group
     [InlineData("var c = new C(new Color());\nWriteLine(c.Get() + c.Other());\npublic sealed class Color { public static int S(int x) => x; public int I(int x) => x + 1; }\npublic sealed class C(Color Color) { public int Get() => Color.S(1); public int Other() => Color.I(1); }\n")]
     // the empty string itself

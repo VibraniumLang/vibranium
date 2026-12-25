@@ -9329,7 +9329,6 @@ public static class FuncLowerer
                     }
                     else if (bTid == TypeIds.Str && Bytes.Eq(memText, "Empty"u8))
                     {
-                        diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "'string.Empty' is not a supported member in Vibranium v0.2; write \"\"."u8);
                         matchCount += 1;
                         if (matchCount == 1)
                         {
@@ -9368,6 +9367,9 @@ public static class FuncLowerer
                 }
                 return true;
             }
+            // The only builtin `string` member is `Empty`.
+            if (matchCount == 1 && resolvedKind == 3 && resolvedBuiltinTypeId == TypeIds.Str)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "'string.Empty' is not a supported member in Vibranium v0.2; write \"\"."u8);
             if (matchCount == 1)
             {
                 return true;
@@ -13221,9 +13223,16 @@ public static class FuncLowerer
         in TokenArena ta, in Interner names, in BinderCtx bctx, in TypeTable types, ref DiagnosticBag diags)
     {
         AstNode target = ast.Nodes[callee.A];
-        if (target.Kind != AstKind.ExprIdent || target.C != 0 || fctx.OwnerTypeId < 0 || fctx.ThisLocalId < 0) return;
+        if (target.Kind != AstKind.ExprIdent || target.C != 0 || target.D != 0 || fctx.OwnerTypeId < 0 || fctx.ThisLocalId < 0) return;
+        // `(Color).M()` names the parameter; the tree keeps no parentheses.
+        if (ta.Tokens[target.TokIdx - 1].Kind == TokKind.LParen && ta.Tokens[target.TokIdx + 1].Kind == TokKind.RParen) return;
         if (fctx.FindVar(target.A, out bool isConst, out _, out _) != -1 || isConst) return;
         TypeInfo owner = types.Items[fctx.OwnerTypeId];
+        // A declared member of the name hides the parameter.
+        for (int i = 0; i < owner.FieldCount; i++)
+        {
+            if (types.Fields[owner.FieldStart + i].NameId == target.A) return;
+        }
         for (int i = 0; i < owner.FieldCount; i++)
         {
             ConcreteField field = types.Fields[owner.FieldStart + i];
@@ -13240,6 +13249,7 @@ public static class FuncLowerer
                 int funcId = type.FuncStart + m;
                 FuncDecl method = ast.Funcs[funcId];
                 if ((method.Flags & DeclFlags.IsCtor) != 0 || method.NameId != callee.B ||
+                    !MatchesLookupArity(method.TypeParamCount, callee.D) ||
                     !IsAccessibleFuncFromCaller(funcId, ref fctx, in ast, in bctx)) continue;
                 if ((method.Flags & DeclFlags.Static) != 0) hasStatic = true;
                 else hasInstance = true;
