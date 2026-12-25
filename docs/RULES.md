@@ -1717,6 +1717,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject shape: `F(out x, out x)`, `F(ref x, out x)`, `F(out x, in x)`, `F(s, s)`.
 - Accept shape: `F(in x, in x)` (R3.3-shared-alias).
 - Reject: `Vibranium.Tests.Round10Stage0DefiniteAssignmentTests.Round10_StatementSwitch_ReachableOwnershipViolationsRemainRejected` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.ArgumentsWithTheSameOrigin_AreExactlyVib002` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_3_SharedAlias_Accept` [analyzer, stage0, self]
 
 ### R3.3-shared-alias — multiple shared borrows may alias freely
@@ -1765,6 +1766,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject shape: reading `n` after `cur = n.Next.AsMut()` and a write through `cur`.
 - Accept shape: list `Append` and mid-list `RemoveFirst` through an `OptionMut<Node>` cursor.
 - Reject: `Vibranium.Tests.Round8RegressionTests.Round8_Rejections_PreserveAnalyzerStage0SelfParity` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.UseBesideALiveBorrowOfTheOrigin_IsExactlyVib003` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round12RuleWitnessBorrowTests.R3_3_CursorProvenance_Accept` [analyzer, stage0, self]
 
 ### R3.3-lifetimes-header — header of the lifetime rules
@@ -1859,7 +1861,9 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reject shape: `[return: LifetimeOf("a")]` returning `b`; mutating `b`'s owner while the result of `LifetimeOf("a", "b")` lives.
 - Accept shape: mutating an owner not named in `LifetimeOf`.
 - Reject: `Vibranium.Tests.Round11AuditSelfTests.ReturnedViews_PreserveParameterContractsAndTemporaryEscape` [analyzer, stage0, self]
+- Reject: `Vibranium.Tests.Round12ParameterOriginTests.ReturnedOriginOfAnotherParameter_IsExactlyVib007` [analyzer, stage0, self]
 - Accept: `Vibranium.Tests.Round11AuditSelfTests.ReturnedViews_KeepValidExplicitAndElidedOrigins` [analyzer, stage0, self]
+- Accept: `Vibranium.Tests.Round12ParameterOriginTests.ValidNeighbour_RunsAlikeManagedAndNative` [analyzer, stage0, self]
 
 ### R3.3-lifetimeof-placement — [LifetimeOf] on parameters or user types is VIB000
 - Quote (§3.3): Applying [LifetimeOf] to parameters or user types is banned (VIB000).
