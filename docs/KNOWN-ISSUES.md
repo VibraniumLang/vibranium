@@ -66,5 +66,6 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | A user-defined `operator +=` on a field of a call result with a conditional right side (`Make().A += c ? 1 : 2`) | `VIB005` | accepted |
 | Calling a `[Mut]` method on a `readonly` field of class type | `VIB004` | accepted; the change is made, as in .NET |
 | A `switch` expression over a value read through the `ref` indexer of a struct payload (`h.Value[0] switch { ... }`). Read it into a local first | `VIB004` | accepted |
+| `await` as the name of a local, parameter or member outside async code, which C# allows. `vib-stage2` keeps `await` reserved, so choose another name | accepted | `VIB000` |
 
 When both compilers reject a program, one of them can report an extra ID.

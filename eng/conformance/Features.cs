@@ -472,7 +472,7 @@ internal static class Features
         S("fam.zero.type", "zero", "the helper types of the zeroing scenarios", "§2", "Names"),
         S("fam.names.keyword", "names", "members, locals and parameters named like contextual keywords", "§1", "Names"),
         S("fam.names.ordinary", "names", "a function using those names", "§1", "Names"),
-        D("fam.names.field-keyword", "names", "`field` in a property accessor is the compiler's backing field: an auto-property", "§1 closed subset", "VIB000", "Names"),
+        C("fam.names.field-keyword", "names", "`field` in a property accessor is the compiler's backing field: an auto-property", "Names"),
         // activation profile: conditional temporaries
         A("cond.temp-arm-arg", "temporaries", "a temporary `Vec` viewed in one arm of a conditional passed as an argument", "§3.3 temporaries", "CondTemp"),
         A("cond.temp-both-arms", "temporaries", "temporaries viewed in both arms of a conditional argument", "§3.3 temporaries", "CondTemp"),

@@ -704,7 +704,6 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 | `fam.move.borrowed` | move | a class value taken by value out of a pattern or cursor binding, an `in` parameter or a field | §3.4 | C#-valid, SPEC rejects with VIB005 | ViewFlow |
 | `fam.zero.invalid` | zero | `default`, `default(T)` or `new S()` of `string`, a class, Vec, Result or a struct holding one | §2 zero safety | C#-valid, SPEC rejects with VIB008 | Names |
 | `fam.zero.unassigned` | zero | a constructor that leaves a `string`, class, Vec or Result field unassigned | §2 zero safety | C#-valid, SPEC rejects with VIB008 | Names |
-| `fam.names.field-keyword` | names | `field` in a property accessor is the compiler's backing field: an auto-property | §1 closed subset | C#-valid, SPEC rejects with VIB000 | Names |
 
 #### banned
 
@@ -782,6 +781,7 @@ suffix belong to every profile (from release-7.1 this includes `UnionSwitch`'s `
 
 | Tag | Area | Feature | SPEC | Expected | Generator |
 |---|---|---|---|---|---|
+| `fam.names.field-keyword` | names | `field` in a property accessor is the compiler's backing field: an auto-property | §1 closed subset | reject with VIB000 | Names |
 | `cut.localfunc-in-switch-section` | cut | local function declared directly in a switch section (inside a braced block stays valid) | §1 closed subset | reject with VIB000 | SwitchStmt/Const |
 | `cut.struct-piecewise-owned` | cut | piecewise init (field assignment or out) of a not-yet-fully-initialized struct with owned/drop fields, directly or nested | §1 closed subset | reject with VIB000 | StructInit/RefParams |
 | `cut.generic-pattern` | cut | any pattern other than `var` and discard on a value of open type-parameter type: constant, relational, type and declaration patterns (`x is 0`, `x is > 0 or <= 0`, `x is int`, `x is Box b`, `x is int and > 0`) and switch arms or case labels of those kinds; one VIB000 at the governing expression (`x is var v` and `_` stay valid) | §1 closed subset (cut C4) | reject with VIB000 | matrix probes only |
