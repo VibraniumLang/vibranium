@@ -2,7 +2,7 @@
 # base_seed: any text; the seeds of the three fuzz steps are derived from it and are the same for every bug.
 # catalog_sha256, fresh_sha256: the SHA-256 of mutations.py and fresh.py. Update one, and say why, when its list changes.
 bugs=all
-base_seed=v0.2-seeded-1
+base_seed=v0.2-seeded-final-3-cd45dcd4e897
 count=300
 catalog_sha256=30068ba745c522eefd34a369f4e7e4bd8284fa7591889fc3ca69bef4e0eaee8c
 fresh_sha256=3740f566f3b209afb074300cc3445fab62bee81c3223049aa06db5759c7b316f
