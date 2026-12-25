@@ -3302,7 +3302,8 @@ public static class Parser
                     Advance(ref ctx, in ta);
                     if (tpIdx >= 0) tpFlags[tpIdx] |= DeclFlags.UnmanagedConstraint;
                 }
-                else if (cTok.Kind == TokKind.Ident && Bytes.Eq(names.Text(cTok.AuxId), "notnull"u8))
+                // A verbatim `@notnull` names a type.
+                else if (cTok.Kind == TokKind.Ident && cTok.IntVal == 0 && Bytes.Eq(names.Text(cTok.AuxId), "notnull"u8))
                 {
                     Advance(ref ctx, in ta);
                     diags.ReportTok(VibCodes.Unsupported, cTok, "The 'notnull' constraint is not supported in Vibranium v0.2; Vibranium types are never null, so omit it."u8);

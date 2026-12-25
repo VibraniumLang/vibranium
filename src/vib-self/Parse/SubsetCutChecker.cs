@@ -1130,14 +1130,7 @@ public static class SubsetCutChecker
         // `global::Name` (D is 1) is a top-level type or a namespace, never a local, parameter or field.
         if (node.Kind == AstKind.ExprIdent && node.D == 1)
         {
-            // TopTypes holds only types without type parameters.
-            if (ast.TopTypes.Get(AstArena.NestedTypeKey(-1, node.A)) is Some<int> rooted) return rooted.Value;
-            for (int t = 0; t < ast.Types.Count; t++)
-            {
-                TypeDecl type = ast.Types[t];
-                if (type.OwnerDeclId < 0 && type.NsId < 0 && type.NameId == node.A && type.TypeParamCount == node.C) return t;
-            }
-            return -1;
+            return FindTopType(-1, node.A, node.C, in ast);
         }
         if (node.Kind == AstKind.ExprIdent)
         {
@@ -1232,7 +1225,7 @@ public static class SubsetCutChecker
                     ReadOnlySpan<byte> full = names.Text(candidate);
                     if (full.Length != skip + wanted.Length || !full.Slice(skip).StartsWith(wanted) ||
                         (level >= 0 && (!full.StartsWith(prefix) || full[prefix.Length] != (byte)'.'))) continue;
-                    return ast.TopTypes.Get(AstArena.NestedTypeKey(candidate, node.B)) is Some<int> declared ? declared.Value : -1;
+                    return FindTopType(candidate, node.B, node.D, in ast);
                 }
             }
         }
@@ -1249,6 +1242,19 @@ public static class SubsetCutChecker
         if (!ReadMember(node.B, outer, in member, in ast, out _, out int typeNode)) return -1;
         int type = FindType(typeNode, in ast, in names);
         return type >= 0 ? type : -2;
+    }
+
+    // The top-level type of a namespace (-1 is the root) with this many type parameters, or -1.
+    private static int FindTopType(int ns, int name, int arity, in AstArena ast)
+    {
+        // TopTypes holds only types without type parameters.
+        if (arity == 0) return ast.TopTypes.Get(AstArena.NestedTypeKey(ns, name)) is Some<int> declared ? declared.Value : -1;
+        for (int t = 0; t < ast.Types.Count; t++)
+        {
+            TypeDecl type = ast.Types[t];
+            if (type.OwnerDeclId < 0 && type.NsId == ns && type.NameId == name && type.TypeParamCount == arity) return t;
+        }
+        return -1;
     }
 
     private static bool AppendDottedName(int expression, in AstArena ast, in Interner names, ref StringBuf path)

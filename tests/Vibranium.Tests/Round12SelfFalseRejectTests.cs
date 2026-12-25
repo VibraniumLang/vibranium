@@ -160,6 +160,35 @@ public sealed class Round12SelfFalseRejectTests
         public struct Q(Vec<int> items) { public Vec<int> Items = items; }
         public sealed class Box(int v) { public int V = v; [Mut] public void Bump() => V += 1; }
         """, "1\n")]
+    // A value indexer and a value read of a `ref` getter are calls on a payload too.
+    [InlineData("""
+        var s = Some(new Row(3));
+        WriteLine(s.Value[1]);
+        var h = Some(new Holder(new Box()));
+        WriteLine(h.Value.R);
+        public struct Row(int n) { public int N = n; public int this[int i] => N + i; }
+        public sealed class Box { public int V = 6; }
+        public struct Holder(Box b) { public Box B = b; public ref int R => ref B.V; }
+        """, "4\n6\n")]
+    // Neither a `?:` over payloads nor a class payload changes a readonly wrapper field.
+    [InlineData("""
+        var s = Some(MkV());
+        var t = Some(MkV());
+        (Pick() ? s.Value : t.Value).Add(1);
+        var a = Some(new Box());
+        a.Value.V = 5;
+        var b = Some(new Box());
+        b.Value.Bump();
+        WriteLine(1);
+        static Vec<int> MkV() => [9];
+        static bool Pick() => true;
+        public sealed class Box { public int V; [Mut] public void Bump() => V += 1; }
+        """, "1\n")]
+    [InlineData("""
+        if (global::G<int>.V == 7) WriteLine(1);
+        public static class G { public const int V = 7; }
+        public static class G<T> { public static int V => 7; }
+        """, "1\n")]
     [InlineData("""
         WriteLine(B() == default);
         WriteLine(default != B());
@@ -209,8 +238,6 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
     [InlineData("Some<Vec<int>> some = Some(MkV());\nforeach (ref var x in some.Value) x = 1;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
     [InlineData("Some<Vec<int>> some = Some(MkV());\nsome.Value.Slice(0, 1)[0] = 5;\nstatic Vec<int> MkV() => [9];\n", "VIB004")]
-    [InlineData("const string K = \"a\";\nWriteLine(K is string);\n", "VIB000")]
-    [InlineData("const string K = \"a\";\nWriteLine(K is not not string);\n", "VIB000")]
     [InlineData("Outer.R.Go();\nnamespace N { public static class C { public const int V = 7; } }\nnamespace Outer\n{\n    namespace N { public static class C { public static int V => 1; } }\n    public static class R { public static void Go() { if (global::N.C.V == 7) WriteLine(1); } }\n}\n", "VIB000")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
 
@@ -221,6 +248,8 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("int C = 2;\nWriteLine(C);\nWriteLine(global::C.Missing);\nstatic class C { }\n", "CS0117")]
     [InlineData("if (\"a\" is not string) WriteLine(1); else WriteLine(2);\n", "CS8519")]
     [InlineData("const string K = \"a\";\nWriteLine(K is not string);\n", "CS8519")]
+    [InlineData("const string K = \"a\";\nWriteLine(K is string);\n", "CS0183")]
+    [InlineData("const string K = \"a\";\nWriteLine(K is not not string);\n", "CS8793")]
     [InlineData("WriteLine(1);\nenum E : Enumerator { A }\n", "CS0246")]
     [InlineData("int C = 2;\nWriteLine(global::C);\nWriteLine(C);\nstatic class C { }\n", "CS0119")]
     [InlineData("WriteLine(1);\nsealed class C { public new C() { } }\n", "CS0106")]

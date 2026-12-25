@@ -4906,7 +4906,7 @@ public static class FuncLowerer
         AstNode n = ast.Nodes[exprId];
         if (n.Kind == AstKind.ExprUnary && n.C == 0 && (TokKind)n.A == TokKind.KwRef) n = ast.Nodes[n.B];
         if (!isMut && n.Kind == AstKind.ExprMember && (n.B == bctx.IdValue || n.B == bctx.IdError) &&
-            !(TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDecl, out _, memberHintNameId: n.B, isMethodCallHint: false) && staticDecl >= 0))
+            !(TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDecl, out _, memberHintNameId: n.B) && staticDecl >= 0))
         {
             int wrapperType = InferExprType(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
             TypeInfo wrapper = types.Items[wrapperType];
@@ -10203,7 +10203,8 @@ public static class FuncLowerer
                 if (n.D == 1)
                 {
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A 'global::' name is a type or namespace, which has no value (CS0119)."u8);
-                    return mir.AddPlaceLocal(fctx.NewTemp(TypeIds.I32, tokIdx, ref mir), TypeIds.I32);
+                    int rootedTmp = fctx.NewTemp(TypeIds.I32, tokIdx, ref mir);
+                    return mir.AddPlaceLocal(rootedTmp, TypeIds.I32);
                 }
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out long constVal);
                 if (isConst)
@@ -10511,6 +10512,7 @@ public static class FuncLowerer
                         }
                         bool needMut = mutRecv || lenNeedsMut;
                         int outerRead = BeginWrapperRead(isFromEnd ? -1 : n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                        if (!isFromEnd && (idxFd.Flags & DeclFlags.ReturnsByRef) == 0) fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                         int recvPl = LowerPlaceOrTemp(n.A, targetType, needMut, needMut || isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                         int wrapper = EndWrapperRead(outerRead, ref fctx);
                         recvPl = ReserveReceiverPlace(recvPl, targetType, isMut: needMut, isTwoPhase: needMut, tokIdx, ref fctx, ref mir);
@@ -12420,7 +12422,7 @@ public static class FuncLowerer
                 int gInst = DeclBinder.EnsureFuncInstance(propGet, recvType, emptyM.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
                 PassMode recvMode = mir.ParamSigs[mir.FuncInstances[gInst].ParamSigStart].Mode;
                 int outerRead = BeginWrapperRead(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
-                if ((ast.Funcs[propGet].Flags & DeclFlags.ReturnsByRef) == 0) fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
+                fctx.CopiedPayloadExpr = SkipUncheckedContexts(n.A, in ast, out _);
                 int recvPl = LowerPlaceOrTemp(n.A, recvType, recvMode == PassMode.ThisMut, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
                 int wrapper = EndWrapperRead(outerRead, ref fctx);
                 int hold = HoldPayloadReceiver(wrapper, gInst, 0, tokIdx, ref fctx, in ast, in types, in mir);
