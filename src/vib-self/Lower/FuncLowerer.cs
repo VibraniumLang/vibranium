@@ -2151,6 +2151,7 @@ public static class FuncLowerer
 
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && types.IsInteger(cTid))
                 {
@@ -3099,6 +3100,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && types.IsFloat(cTid))
                 {
@@ -3461,6 +3463,7 @@ public static class FuncLowerer
                 return true;
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && cTid == TypeIds.Str)
                 {
@@ -3647,6 +3650,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return false;
                 int localId = fctx.FindVar(n.A, out bool isC, out int cTid, out long cv);
                 if (isC && cTid == TypeIds.Bool)
                 {
@@ -6707,6 +6711,8 @@ public static class FuncLowerer
         bool scalar = scrutType == TypeIds.Bool || types.IsInteger(scrutType) || types.IsFloat(scrutType);
         bool impossible = false;
         bool full = false;
+        bool constantMatches = false;
+        bool constantKnown = false;
         if (scalar)
         {
             var covered = new Vec<UInterval>();
@@ -6722,9 +6728,10 @@ public static class FuncLowerer
             EvaluateNominalPatternMustMay(patNodeId, scrutType, !nullable, ref fctx, in ast, in ta, in names, ref bctx, ref types, out bool mustNull, out bool mayNull);
             impossible = !mayNonNull && !mayNull;
             full = mustNonNull && mustNull;
+            // A constant string is never null, so a pattern that only null matches never matches it.
+            if (!mayNonNull && scrutType == TypeIds.Str)
+                constantKnown = TryEvalStringConstCode(scrutExprId, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, ref bctx, in types, out _);
         }
-        bool constantMatches = false;
-        bool constantKnown = false;
         if (TryGetSourceSwitchConstant(scrutExprId, scrutType, fctx.EnclosingOwnerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out ulong value, out bool isNaN))
             constantKnown = TryMatchSourceSwitchConstant(patNodeId, scrutType, value, isNaN, fctx.EnclosingOwnerDeclId, ref fctx, in ast, in ta, in names, ref bctx, ref types, out constantMatches);
         bool classic = pat.Kind == AstKind.PatDecl && pat.C != 0;
@@ -7499,6 +7506,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprIdent:
             {
+                if (n.D == 1) return TypeIds.Error;
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out _);
                 if (isConst || lid == -2) return constTypeId;
                 if (lid >= 0) return fctx.Locals[lid].TypeId;
@@ -10106,6 +10114,11 @@ public static class FuncLowerer
 
             case AstKind.ExprIdent:
             {
+                if (n.D == 1)
+                {
+                    diags.ReportTok(VibCodes.Unsupported, ta.Tokens[tokIdx], "A 'global::' name is a type or namespace, which has no value (CS0119)."u8);
+                    return mir.AddPlaceLocal(fctx.NewTemp(TypeIds.I32, tokIdx, ref mir), TypeIds.I32);
+                }
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out long constVal);
                 if (isConst)
                 {
@@ -11039,6 +11052,11 @@ public static class FuncLowerer
 
             case AstKind.ExprIdent:
             {
+                if (n.D == 1)
+                {
+                    diags.ReportTok(VibCodes.Unsupported, tok, "A 'global::' name is a type or namespace, which has no value (CS0119)."u8);
+                    return mir.AddOperand(new MirOperand(MirOpKinds.ZeroDefault, -1, 0, TypeIds.Error, tokIdx));
+                }
                 int lid = fctx.FindVar(n.A, out bool isConst, out int constTypeId, out long constVal);
                 if (isConst)
                 {
@@ -16357,32 +16375,16 @@ public static class FuncLowerer
         return false;
     }
 
-    // C# lets a method change the Vec that a call or `new` returns by value. A temporary owns it and drops it.
+    // A call, `new`, `?:` or switch result is a value of its own, so a temporary owns it and drops it. Any other receiver
+    // must be a place, or a change could land in a copy, as of `some.Value`.
     private static int LowerVecMutReceiver(int recvExprId, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx,
         in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir,
         ref DiagnosticBag diags)
     {
-        AstNode n = ast.Nodes[recvExprId];
-        if (n.Kind == AstKind.ExprCall)
-        {
-            int refLid = TryLowerRefReturningCall(recvExprId, in n, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int elemType);
-            if (refLid >= 0)
-            {
-                var deref = new Vec<MirProj>(1);
-                deref.Push(new MirProj(MirProjKinds.Deref, 0, elemType, -1, 0));
-                return mir.AddPlace(refLid, deref.AsReadOnlySpan(), elemType);
-            }
-        }
-        else if (n.Kind != AstKind.ExprNew)
-        {
-            return LowerPlace(recvExprId, isMut: true, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        }
-        int op = LowerExprAsOperand(recvExprId, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
-        int type = mir.Operands[op].TypeId;
-        int tmp = fctx.NewTemp(type, tokIdx, ref mir);
-        int place = mir.AddPlaceLocal(tmp, type);
-        fctx.Emit(new MirInst(MirOp.AssignUse, place, -1, 0, type, op, 0, 0, 0, tokIdx));
-        return place;
+        AstKind kind = ast.Nodes[SkipUncheckedContexts(recvExprId, in ast, out _)].Kind;
+        if (kind == AstKind.ExprCall || kind == AstKind.ExprNew || kind == AstKind.ExprCond || kind == AstKind.ExprSwitch)
+            return LowerPlaceOrTemp(recvExprId, -1, isMut: true, isTwoPhase, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        return LowerPlace(recvExprId, isMut: true, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
     }
 
     private static bool TryLowerVecIntrinsicCall(

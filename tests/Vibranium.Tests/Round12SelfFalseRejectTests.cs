@@ -77,6 +77,49 @@ public sealed class Round12SelfFalseRejectTests
         static Vec<int> MkV() => [9];
         """, "9\n1\n")]
     [InlineData("""
+        Option<Vec<int>> o = Some(MkV());
+        o.Unwrap().Add(1);
+        MkV().Add(MkV().Count);
+        bool yes = MkV().Count == 1;
+        bool no = !yes;
+        WriteLine(no && MkV().Pop().IsSome);
+        WriteLine(yes && MkV().Pop().IsSome);
+        (yes ? MkV() : MkV()).Add(2);
+        (MkV().Count switch { 1 => MkV(), _ => MkV() }).Add(3);
+        unchecked(MkV()).Add(4);
+        G(5);
+        Early(true);
+        Early(false);
+        Vec<int> w = [1];
+        R(ref w).Add(5);
+        WriteLine(w.Count);
+        static Vec<int> MkV() => [9];
+        static Vec<T> MkT<T>() where T : unmanaged => new Vec<T>();
+        static void G<T>(T item) where T : unmanaged { MkT<T>().Add(item); WriteLine(MkT<T>().Count); }
+        static void Early(bool stop) { MkV().Add(1); if (stop) return; MkV().Add(2); WriteLine(8); }
+        static ref Vec<int> R(ref Vec<int> v) => ref v;
+        """, "False\nTrue\n0\n8\n2\n")]
+    [InlineData("""
+        WriteLine(A() & B());
+        WriteLine(B() | A());
+        WriteLine(A() ^ B());
+        static bool A() { WriteLine(1); return true; }
+        static bool B() { WriteLine(2); return false; }
+        """, "1\n2\nFalse\n2\n1\nTrue\n1\n2\nTrue\n")]
+    [InlineData("""
+        F("ab");
+        static void F(string x)
+        {
+            if (x is not string s || s.AsUtf8().Length == 0) WriteLine(0);
+            else WriteLine(s.AsUtf8().Length);
+        }
+        """, "2\n")]
+    [InlineData("""
+        C c = new C();
+        WriteLine(c.MemberwiseClone());
+        sealed class C { public new int MemberwiseClone() => 4; }
+        """, "4\n")]
+    [InlineData("""
         WriteLine(global::C.V);
         WriteLine(global::C.Twice(4));
         int C = 2;
@@ -92,12 +135,21 @@ public sealed class Round12SelfFalseRejectTests
         """, "7\n8\n2\n9\n7\n")]
     public Task Accept(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 
+    // `new` on a member that hides nothing is warning CS0109, which C# does not promote.
+    [Theory]
+    [InlineData("WriteLine(new C().X);\nsealed class C { public new int X = 1; }\n")]
+    [InlineData("WriteLine(new C().Equals(new C()));\nsealed class C { public new int Equals(C other) => 1; }\n")]
+    [InlineData("WriteLine(new C().GetHashCode<int>());\nsealed class C { public new int GetHashCode<T>() => 1; }\n")]
+    public Task AcceptNeedlessNew(string source) => Round12RuleWitness.AcceptAsync(source, "1\n", csharpWarning: "CS0109");
+
     [Theory]
     [InlineData("WriteLine(1);\nenum E : System.Int64 { A }\n", "VIB000")]
     [InlineData("WriteLine(1);\nenum E : Int64 { A }\n", "VIB000")]
     [InlineData("WriteLine(1);\nenum E : global::System.Byte { A }\n", "VIB000")]
     [InlineData("WriteLine(1);\nenum E : uint { A }\n", "VIB000")]
-    [InlineData("Vec<int> v = [1];\nMove(v).Add(2);\nWriteLine(v.Count);\n", "VIB005")]
+    [InlineData("Vec<int> v = [1];\nMove(v).Add(2);\nWriteLine(v.Count);\n", "VIB001")]
+    [InlineData("F(new H());\nstatic void F(H h) { Move(h.V).Add(2); }\nsealed class H { public Vec<int> V = [1]; }\n", "VIB005")]
+    [InlineData("if (global::C.V == 7) WriteLine(1);\nint C = 2;\nWriteLine(C);\npublic static class C { public const int V = 7; }\n", "VIB000")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
 
     [Theory]
@@ -105,13 +157,16 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("bool a = true;\nF(a & a);\nstatic void F(int x) => WriteLine(x);\n", "CS1503")]
     [InlineData("WriteLine(1);\nsealed class C { public new new int GetHashCode() => 1; }\n", "CS1004")]
     [InlineData("int C = 2;\nWriteLine(C);\nWriteLine(global::C.Missing);\nstatic class C { }\n", "CS0117")]
+    [InlineData("if (\"a\" is not string) WriteLine(1); else WriteLine(2);\n", "CS8519")]
+    [InlineData("const string K = \"a\";\nWriteLine(K is not string);\n", "CS8519")]
+    [InlineData("WriteLine(1);\nenum E : Enumerator { A }\n", "CS0246")]
+    [InlineData("int C = 2;\nWriteLine(global::C);\nWriteLine(C);\nstatic class C { }\n", "CS0119")]
+    [InlineData("WriteLine(1);\nsealed class C { public new C() { } }\n", "CS0106")]
+    [InlineData("WriteLine(1);\nsealed class C { public new void operator +=(int x) { } }\n", "CS0106")]
     public Task RejectInvalidCSharp(string source, string csId) => Round12RuleWitness.RejectCSharpAsync(source, csId);
 
-    // vib-self alone: what C# only warns about, and forms whose Roslyn ID the other tests need not pin.
+    // vib-self alone: forms whose Roslyn ID these tests need not pin.
     [Theory]
-    [InlineData("WriteLine(1);\nsealed class C { public new int X; }\n")]
-    [InlineData("WriteLine(1);\nsealed class C { public new int Equals(C other) => 1; }\n")]
-    [InlineData("WriteLine(1);\nsealed class C { public new int GetHashCode<T>() => 1; }\n")]
     [InlineData("int k = 0;\nif (k is not int) WriteLine(1);\n")]
     [InlineData("string x = \"a\";\nif (x is not var y) WriteLine(1);\n")]
     [InlineData("int k = 0;\nWriteLine(k switch { 0 => 1, (int)default => 2, _ => 3 });\n")]

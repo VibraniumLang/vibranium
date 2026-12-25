@@ -634,6 +634,7 @@ public static class SubsetCutChecker
         }
         if (node.Kind == AstKind.ExprIdent)
         {
+            if (node.D == 1) return false;
             int local = FindLocal(node.A, node.TokIdx, in ast, in ta, in context);
             if (local >= 0)
             {
@@ -1016,6 +1017,7 @@ public static class SubsetCutChecker
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprIdent)
         {
+            if (node.D == 1) return false;
             if (FindLocal(node.A, node.TokIdx, in ast, in ta, in context) >= 0) return false;
             int function = context.Function[node.TokIdx];
             if (function >= 0)
@@ -1048,6 +1050,12 @@ public static class SubsetCutChecker
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprNew) return FindType(node.A, in ast, in names);
         if (node.Kind == AstKind.ExprThis) return OwnerAt(node.TokIdx, in ast, in ta, in context);
+        // `global::Name` (D is 1) is a top-level type or a namespace, never a local, parameter or field.
+        if (node.Kind == AstKind.ExprIdent && node.D == 1)
+        {
+            if (ast.TopTypes.Get(AstArena.NestedTypeKey(-1, node.A)) is Some<int> rooted) return rooted.Value;
+            return -1;
+        }
         if (node.Kind == AstKind.ExprIdent)
         {
             int local = FindLocal(node.A, node.TokIdx, in ast, in ta, in context);
@@ -1206,7 +1214,7 @@ public static class SubsetCutChecker
                 name = callee.B;
                 owner = FindExpressionType(callee.A, in ast, in ta, in names, in context);
                 AstNode receiver = ast.Nodes[callee.A];
-                instance = receiver.Kind != AstKind.ExprIdent || IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in context);
+                instance = receiver.Kind != AstKind.ExprIdent || (receiver.D != 1 && IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in context));
             }
         }
         long bestScore = -1L;

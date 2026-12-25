@@ -4159,7 +4159,7 @@ public static class DeclBinder
                 if (declId < 0)
                 {
                     // Span<T>.Enumerator from GetEnumerator()
-                    if (Bytes.Eq(names.Text(nameId), "Enumerator"u8))
+                    if (trc.UnitKind != UnitKinds.App && Bytes.Eq(names.Text(nameId), "Enumerator"u8))
                     {
                         return TypeIds.I32;
                     }

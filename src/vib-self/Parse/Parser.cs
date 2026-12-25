@@ -1907,31 +1907,6 @@ public static class Parser
         }
     }
 
-    // The members a class or struct inherits are those of `object`. A field, constant or property hides one of the
-    // same name; a method only one with its signature, and every other signature has an `object` parameter.
-    private static bool HidesObjectMember(in Vec<FieldDecl> fields, int fieldsBefore, in Vec<FuncDecl> funcs, int funcsBefore, in Interner names)
-    {
-        if (funcs.Count > funcsBefore)
-        {
-            FuncDecl fd = funcs[funcsBefore];
-            ReadOnlySpan<byte> name = names.Text(fd.NameId);
-            if ((fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0)
-                return name.Length > 4 && IsObjectMemberName(name.Slice(4));
-            if ((fd.Flags & (DeclFlags.IsCtor | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign)) != 0 ||
-                fd.ParamCount != 0 || fd.TypeParamCount != 0) return false;
-            return Bytes.Eq(name, "GetHashCode"u8) || Bytes.Eq(name, "ToString"u8) || Bytes.Eq(name, "GetType"u8);
-        }
-        for (int i = fieldsBefore; i < fields.Count; i++)
-        {
-            if (!IsObjectMemberName(names.Text(fields[i].NameId))) return false;
-        }
-        return fields.Count > fieldsBefore;
-    }
-
-    private static bool IsObjectMemberName(ReadOnlySpan<byte> name) =>
-        Bytes.Eq(name, "ToString"u8) || Bytes.Eq(name, "GetHashCode"u8) || Bytes.Eq(name, "Equals"u8) ||
-        Bytes.Eq(name, "GetType"u8) || Bytes.Eq(name, "ReferenceEquals"u8);
-
     // C# modifier validity for the member just parsed from `start` (CS0106,
     // CS0238, CS0504, CS8657). `sealed` is only valid with `override`, which
     // Vibranium bans, and `readonly` on a function member only in a struct.
@@ -1939,9 +1914,6 @@ public static class Parser
         in Vec<FuncDecl> localFuncs, int funcsBefore, in ParserCtx ctx, in TokenArena ta, in Interner names, in AstArena ast, ref DiagnosticBag diags)
     {
         bool classOwner = ast.Types[ownerDeclId].Kind == TypeDeclKinds.Class;
-        int newTok = FindDeclarationModifier(start, TokKind.KwNew, in ctx, in ta, in names);
-        if (newTok >= 0 && !HidesObjectMember(in localFields, fieldsBefore, in localFuncs, funcsBefore, in names))
-            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[newTok], "C# warning CS0109 is not permitted in Vibranium: the member hides no inherited member, so 'new' is not required."u8);
         if (localFuncs.Count > funcsBefore)
         {
             FuncDecl fd = localFuncs[funcsBefore];
@@ -1949,6 +1921,7 @@ public static class Parser
             {
                 ReportInvalidModifier(start, TokKind.KwReadonly, "The modifier 'readonly' is not valid for a constructor (CS0106)."u8, in ctx, in ta, in names, ref diags);
                 ReportInvalidModifier(start, TokKind.KwSealed, "The modifier 'sealed' is not valid for a constructor (CS0106)."u8, in ctx, in ta, in names, ref diags);
+                ReportInvalidModifier(start, TokKind.KwNew, "The modifier 'new' is not valid for a constructor (CS0106)."u8, in ctx, in ta, in names, ref diags);
                 return;
             }
             bool indexer = (fd.Flags & DeclFlags.IsIndexer) != 0;
@@ -1956,7 +1929,10 @@ public static class Parser
             if (indexer)
                 ReportInvalidModifier(start, TokKind.KwStatic, "The modifier 'static' is not valid for an indexer (CS0106)."u8, in ctx, in ta, in names, ref diags);
             if (op)
+            {
+                ReportInvalidModifier(start, TokKind.KwNew, "The modifier 'new' is not valid for an operator (CS0106)."u8, in ctx, in ta, in names, ref diags);
                 ReportInvalidModifier(start, TokKind.KwSealed, "The modifier 'sealed' is not valid for an operator (CS0106)."u8, in ctx, in ta, in names, ref diags);
+            }
             else
                 ReportInvalidModifier(start, TokKind.KwSealed, "A member cannot be sealed because it is not an override (CS0238)."u8, in ctx, in ta, in names, ref diags);
             if (classOwner)
