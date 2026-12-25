@@ -3379,13 +3379,15 @@ public static class OwnershipChecker
         }
     }
 
+    // The parameter that an origin names is an ancestor, also after its value was moved out of it: a cursor stepped back
+    // into the parameter was borrowed through the value's new holder.
     private static bool IsAncestorCarrier(int childCarrierId, int candidateAncId, in Vec<CarrierLoan> curLoans)
     {
         if (childCarrierId == candidateAncId) return true;
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
-            if (cl.CarrierId != childCarrierId || cl.LoanVal.RootLocalId != candidateAncId) continue;
+            if (cl.CarrierId != childCarrierId || NamedLocal(cl.LoanVal.RootLocalId) != candidateAncId) continue;
             // StackSpan names an allocation, and the diagnostic markers do not record ancestry.
             int kind = cl.LoanVal.Kind;
             if (kind == LoanKinds.Place || kind == LoanKinds.StepCursor ||
@@ -3408,7 +3410,7 @@ public static class OwnershipChecker
         for (int i = 0; i < curLoans.Count; i++)
         {
             CarrierLoan cl = curLoans[i];
-            if (cl.CarrierId != childCarrierId || cl.LoanVal.RootLocalId != candidateAncId) continue;
+            if (cl.CarrierId != childCarrierId || NamedLocal(cl.LoanVal.RootLocalId) != candidateAncId) continue;
             if (cl.LoanVal.Kind == LoanKinds.SnapshotOrigin || cl.LoanVal.Kind == LoanKinds.StepCursor ||
                 (cl.LoanVal.Kind == LoanKinds.Place && cl.LoanVal.IsMut != 0))
             {

@@ -315,7 +315,7 @@ public sealed class Round12ParameterOriginTests
                 return ref First(a);
             }
             """,
-        ["payload-view-behind-a-stepped-cursor"] = """
+        ["payload-view-through-a-copy-of-a-stepped-cursor"] = """
             Option<Node> list = Some(new Node([1, 2], Some(new Node([30, 40], None))));
             Vec<int> y = [7];
             ReadOnlySpan<int> r = Pick(list.AsRef(), y.AsReadOnlySpan());
@@ -327,11 +327,11 @@ public sealed class Round12ParameterOriginTests
             {
                 if (a is not Some<Node>(var n)) return b;
                 a = n.Next.AsRef();
-                if (a is not Some<Node>(var m)) return b;
-                ReadOnlySpan<int> s = m.Items.AsReadOnlySpan();
-                s = s[1..];
-                return s;
+                OptionRef<Node> t = a;
+                return Items(t);
             }
+
+            static ReadOnlySpan<int> Items(OptionRef<Node> c) => c is Some<Node>(var m) ? m.Items.AsReadOnlySpan() : default;
 
             public sealed class Node(Vec<int> items, Option<Node> next)
             {
@@ -482,6 +482,29 @@ public sealed class Round12ParameterOriginTests
                     cur = n.Next.AsMut();
                 }
                 if (top.AsRef() is Some<Node>(var a) && a.Next.AsRef() is Some<Node>(var g))
+                {
+                    cur.Set(None);
+                    return g.V;
+                }
+                return 1;
+            }
+
+            public sealed class Node(int v, Option<Node> next)
+            {
+                public int V = v;
+                public Option<Node> Next = next;
+            }
+            """,
+        ["slot-read-beside-the-cursor-stepped-into-it"] = """
+            Option<Node> list = Some(new Node(1, Some(new Node(2, None))));
+            WriteLine(Cut(list.AsMut()));
+
+            static int Cut(OptionMut<Node> cur)
+            {
+                OptionMut<Node> head = cur;
+                if (head is not Some<Node>(var n)) return 0;
+                cur = n.Next.AsMut();
+                if (n.Next.AsRef() is Some<Node>(var g))
                 {
                     cur.Set(None);
                     return g.V;
@@ -752,6 +775,80 @@ public sealed class Round12ParameterOriginTests
                 return a[0] * 10 + b[0];
             }
             """, "78\n8\n7\n"),
+        ["cursor-stepped-while-its-head-is-read"] = ("""
+            Option<Node> list = Some(new Node(1, Some(new Node(2, None))));
+            WriteLine(Cut(list.AsMut()));
+
+            static int Cut(OptionMut<Node> cur)
+            {
+                OptionMut<Node> head = cur;
+                if (head is not Some<Node>(var n)) return 0;
+                cur = n.Next.AsMut();
+                int first = n.V;
+                cur.Set(None);
+                return first;
+            }
+
+            public sealed class Node(int v, Option<Node> next)
+            {
+                public int V = v;
+                public Option<Node> Next = next;
+            }
+            """, "1\n"),
+        ["cursor-stepped-while-its-head-is-written"] = ("""
+            Option<Node> list = Some(new Node(1, Some(new Node(2, Some(new Node(3, None))))));
+            WriteLine(Cut(list.AsMut()));
+            WriteLine(Digits(list.AsRef()));
+
+            static int Cut(OptionMut<Node> cur)
+            {
+                while (cur is Some<Node>(var k) && k.V < 2) cur = k.Next.AsMut();
+                OptionMut<Node> head = cur;
+                if (head is not Some<Node>(var n)) return 0;
+                cur = n.Next.AsMut();
+                n.V = 5;
+                cur.Set(None);
+                return n.V;
+            }
+
+            static int Digits(OptionRef<Node> cur)
+            {
+                int d = 0;
+                while (cur is Some<Node>(var n))
+                {
+                    d = d * 10 + n.V;
+                    cur = n.Next.AsRef();
+                }
+                return d;
+            }
+
+            public sealed class Node(int v, Option<Node> next)
+            {
+                public int V = v;
+                public Option<Node> Next = next;
+            }
+            """, "5\n15\n"),
+        ["moved-into-a-call-then-given-another"] = ("""
+            Option<Node> a = Some(new Node(1, None));
+            Option<Node> b = Some(new Node(2, None));
+            WriteLine(Use(a.AsMut(), b.AsMut()));
+
+            static int Use(OptionMut<Node> cur, OptionMut<Node> other)
+            {
+                OptionMut<Node> kept = Same(cur);
+                cur = other;
+                cur.Set(None);
+                return kept is Some<Node>(var n) ? n.V : 0;
+            }
+
+            static OptionMut<Node> Same(OptionMut<Node> c) => c;
+
+            public sealed class Node(int v, Option<Node> next)
+            {
+                public int V = v;
+                public Option<Node> Next = next;
+            }
+            """, "1\n"),
         ["cursors-stepped-over-a-list"] = ("""
             Option<Node> list = None;
             for (int i = 1; i < 5; i++) Append(list.AsMut(), i);
