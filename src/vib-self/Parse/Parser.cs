@@ -3311,6 +3311,9 @@ public static class Parser
                 {
                     Advance(ref ctx, in ta);
                     if (tpIdx >= 0) tpFlags[tpIdx] |= DeclFlags.ClassConstraint;
+                    // `class?` is a nullable annotation.
+                    if (Match(ref ctx, in ta, TokKind.Question))
+                        diags.ReportTok(VibCodes.NullOrZeroUnsafe, cTok, "Nullable constraint 'class?' is banned in Vibranium; use 'class'."u8);
                 }
                 else if (cTok.Kind == TokKind.KwNew)
                 {
