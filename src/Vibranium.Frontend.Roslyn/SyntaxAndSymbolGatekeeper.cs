@@ -834,6 +834,13 @@ internal sealed partial class SyntaxAndSymbolGatekeeper(
                     VibraniumSymbolHelpers.ToVibraniumSpan(constraintType));
                 break;
 
+            // `class?` is a nullable annotation.
+            case ClassOrStructConstraintSyntax constraint when constraint.QuestionToken.IsKind(SyntaxKind.QuestionToken):
+                Emit(VibraniumDiagnosticIds.NullOrZeroUnsafe,
+                    "Nullable constraint 'class?' is banned in Vibranium; use 'class'.",
+                    VibraniumSymbolHelpers.ToVibraniumSpan(constraint));
+                break;
+
             case AttributeSyntax attribute:
                 CheckAttribute(attribute, model);
                 break;

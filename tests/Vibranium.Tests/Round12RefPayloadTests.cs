@@ -15,6 +15,10 @@ public sealed class Round12RefPayloadTests
     [InlineData("class-field", "var h = new H();\nref readonly int r = ref h.W.Value;\nWriteLine(r);\nsealed class H { public Some<int> W = Some(4); }\n", "4\n")]
     [InlineData("struct-payload", "var s = Some(new P(7));\nref readonly P r = ref s.Value;\nWriteLine(r.X);\npublic readonly struct P(int x) { public readonly int X = x; }\n", "7\n")]
     [InlineData("class-payload", "var s = Some(new Box(3));\nref readonly Box b = ref s.Value;\nWriteLine(b.V);\nsealed class Box(int v) { public int V = v; }\n", "3\n")]
+    [InlineData("ref-returning-call", "var s = Some(5);\nref readonly int r = ref G(in s).Value;\nWriteLine(r);\nstatic ref readonly Some<int> G(in Some<int> w) => ref w;\n", "5\n")]
+    [InlineData("ref-member", "var h = new H();\nref readonly int r = ref h.GetW().Value;\nWriteLine(r);\nWriteLine(h.Read());\nsealed class H\n{\n    private Some<int> _w = Some(4);\n    public ref readonly Some<int> W => ref _w;\n    public ref readonly Some<int> GetW() => ref _w;\n    public int Read() { ref readonly int x = ref W.Value; return x; }\n}\n", "4\n4\n")]
+    [InlineData("unwrap-mut", "Option<Some<int>> o = Some(Some(3));\nref readonly int r = ref o.UnwrapMut().Value;\nWriteLine(r);\n", "3\n")]
+    [InlineData("generic", "var s = Some(6);\nWriteLine(Get(in s));\nstatic ref readonly T Get<T>(in Some<T> w) => ref w.Value;\n", "6\n")]
     public Task AReferenceToAWrapperPayloadReadsTheWrapper(string shape, string source, string expected) =>
         Stage0Parity.AssertCleanAsync(shape, source, expected);
 

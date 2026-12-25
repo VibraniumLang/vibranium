@@ -2378,12 +2378,7 @@ public static class BorrowAndMoveAnalyzer
                     }
                     var rhsLoans = EvaluateBorrowRvalue(a.Rvalue, a.Target, prov, liveDuringRhs, a.Span, emitDiagnostics);
 
-                    if (emitDiagnostics &&
-                        (IsMutatingThroughSharedBorrow(a.Target, isIndirectOrMethodReceiver: false) ||
-                         NamesBorrowedNonCopyPatternBinding(a.Target)))
-                    {
-                        Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", a.Span);
-                    }
+                    CheckWrittenDestination(a.Target, a.Span, emitDiagnostics);
 
                     int excludedCarrier = a.Target.Projections.Count == 0 ? a.Target.LocalId : -1;
                     CheckWriteConflictsWithActiveLoans(a.Target, prov, liveAfter, excludedCarrier, a.Span, emitDiagnostics);
@@ -2582,12 +2577,7 @@ public static class BorrowAndMoveAnalyzer
 
                     if (c.Dest is not null)
                     {
-                        // N130: a call writing a cursor binding reassigns it, like a plain assignment.
-                        if (emitDiagnostics && (IsMutatingThroughSharedBorrow(c.Dest, isIndirectOrMethodReceiver: false) ||
-                            NamesBorrowedNonCopyPatternBinding(c.Dest)))
-                        {
-                            Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", c.Span);
-                        }
+                        CheckWrittenDestination(c.Dest, c.Span, emitDiagnostics);
                         int excluded = c.Dest.Projections.Count == 0 ? c.Dest.LocalId : -1;
                         CheckWriteConflictsWithActiveLoans(c.Dest, prov, liveAfter, excluded, c.Span, emitDiagnostics);
                         if (c.Dest.Projections.Count > 0 && c.Dest.Projections[0] is MirProjection.Deref)
@@ -2808,11 +2798,7 @@ public static class BorrowAndMoveAnalyzer
 
             if (intr.Dest is not null)
             {
-                if (emitDiagnostics && (IsMutatingThroughSharedBorrow(intr.Dest, isIndirectOrMethodReceiver: false) ||
-                    NamesBorrowedNonCopyPatternBinding(intr.Dest)))
-                {
-                    Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", intr.Span);
-                }
+                CheckWrittenDestination(intr.Dest, intr.Span, emitDiagnostics);
                 int excluded = intr.Dest.Projections.Count == 0 ? intr.Dest.LocalId : -1;
                 CheckWriteConflictsWithActiveLoans(intr.Dest, prov, liveAfter, excluded, intr.Span, emitDiagnostics);
                 if (intr.Dest.Projections.Count > 0 && intr.Dest.Projections[0] is MirProjection.Deref)
@@ -3880,6 +3866,21 @@ public static class BorrowAndMoveAnalyzer
                     ? $"Cannot move '{DisplayPlace(movedPlace)}' while derived borrow '{DisplayLocal(ordinaryConflict)}' is still live."
                     : $"Cannot move '{DisplayPlace(movedPlace)}' while borrowed by {(IsSwitchMatchBorrow(ordinaryConflict) ? "the switch match" : $"'{DisplayLocal(ordinaryConflict)}'")}.";
                 Emit(VibraniumDiagnosticIds.ConflictWithActiveBorrow, message, span);
+            }
+        }
+
+        // N130: an assignment, call or intrinsic that writes a borrowed binding reassigns it.
+        private void CheckWrittenDestination(MirPlace destination, VibraniumSpan span, bool emitDiagnostics)
+        {
+            if (!emitDiagnostics) return;
+            // A binding on a plain Option or Result is also shared, so its own slot is tested first.
+            if (NamesBorrowedNonCopyPatternBinding(destination))
+            {
+                Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot reassign a pattern binding that borrows from its scrutinee.", span);
+            }
+            else if (IsMutatingThroughSharedBorrow(destination, isIndirectOrMethodReceiver: false))
+            {
+                Emit(VibraniumDiagnosticIds.MutateThroughSharedBorrow, "Cannot mutate through a shared borrow.", span);
             }
         }
 
