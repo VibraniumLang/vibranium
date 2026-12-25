@@ -383,6 +383,31 @@ public sealed class Round12ParameterOriginTests
 
     private static readonly Dictionary<string, string> Conflicting = new(StringComparer.Ordinal)
     {
+        ["span-head-written-beside-the-cursor-stepped-from-it"] = """
+            Vec<int> x = [1, 2, 3];
+            WriteLine(Cut(x.AsSpan()));
+            static int Cut(Span<int> cur)
+            {
+                Span<int> head = cur;
+                cur = head[1..];
+                head[0] = 9;
+                return cur[0];
+            }
+            """,
+        ["cursor-head-emptied-beside-the-cursor-stepped-from-it"] = """
+            Option<Node> list = Some(new Node(1, Some(new Node(2, None))));
+            WriteLine(Cut(list.AsMut()));
+            static int Cut(OptionMut<Node> cur)
+            {
+                OptionMut<Node> head = cur;
+                if (head is not Some<Node>(var n)) return 0;
+                cur = n.Next.AsMut();
+                head.Set(None);
+                cur.Set(None);
+                return 1;
+            }
+            public sealed class Node(int v, Option<Node> next) { public int V = v; public Option<Node> Next = next; }
+            """,
         ["elided-result-stays-tied-at-the-call"] = """
             Vec<int> x = [1, 2, 3];
             ReadOnlySpan<int> r = Rest(x.AsReadOnlySpan());
