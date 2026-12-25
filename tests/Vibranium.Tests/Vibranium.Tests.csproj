@@ -19,5 +19,7 @@
     <ProjectReference Include="..\..\src\Vibranium.Backend.Llvm\Vibranium.Backend.Llvm.csproj" />
     <ProjectReference Include="..\..\src\vib\vib.csproj" />
     <ProjectReference Include="..\..\src\vib-self\VibraniumSelfCompiler.csproj" />
+    <!-- Round12Limit runs the Analyzer in child processes of this tool; build order only. -->
+    <ProjectReference Include="..\..\eng\conformance\Vibranium.Conformance.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

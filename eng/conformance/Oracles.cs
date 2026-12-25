@@ -91,7 +91,7 @@ internal sealed class SdkOracle
 
     public sealed record Result(CSharpCompilation Compilation, List<DiagLine> Errors, List<DiagLine> Warnings, List<DiagLine> Analyzer, string? AnalyzerCrash);
 
-    public Result Check(string source, string path)
+    public Result Check(string source, string path, bool analyze = true, Action? compiled = null)
     {
         var tree = CSharpSyntaxTree.ParseText(source, _parse, path: path);
         var comp = CSharpCompilation.Create("Program", [_globalUsings, tree, _bootstrap], _refs, _options);
@@ -109,8 +109,13 @@ internal sealed class SdkOracle
                 warnings.Add(Line(d));
             }
         }
+        compiled?.Invoke();
         string? crash = null;
         var analyzer = new List<DiagLine>();
+        if (!analyze)
+        {
+            return new Result(comp, errors, warnings, analyzer, crash);
+        }
         var cwa = new CompilationWithAnalyzers(comp, [new VibraniumDiagnosticAnalyzer()], new CompilationWithAnalyzersOptions(
             new AnalyzerOptions([]), (ex, _, _) => crash = ex.GetType().Name + ": " + ex.Message, concurrentAnalysis: false, logAnalyzerExecutionTime: false));
         foreach (var d in cwa.GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult())
