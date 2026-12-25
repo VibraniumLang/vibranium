@@ -1,0 +1,17 @@
+WriteLine("h\u00e9llo \U0001F600 \uD83D\uDE00 \x41BC|");
+WriteLine("h\u00e9llo".AsUtf8().Length);
+WriteLine("\U0001F600".AsUtf8().Length);
+WriteLine("\uD83D\uDE00".AsUtf8().Length);
+WriteLine("\x41BC".AsUtf8().Length);
+WriteLine("\x41".AsUtf8().Length);
+WriteLine("a\0b".AsUtf8().Length);
+WriteLine("a\0b");
+WriteLine("\e[0m".AsUtf8()[0]);
+WriteLine("tab\there");
+WriteLine(@"verbatim ""q"" \n");
+WriteLine("\u00e9"u8.Length);
+WriteLine("\U0001F600"u8[3]);
+WriteLine(""u8.Length);
+WriteLine("".AsUtf8().Length);
+Write("no newline");
+WriteLine();
