@@ -4285,7 +4285,7 @@ public sealed class VibraniumSelfHostTests
             const string Picked = ConstHolder.Banner;
             const string Fallback = ConstHolder.AliasGreeting;
             WriteLine(LocalBase);
-            WriteLine(LocalEmpty.AsUtf8().Length + string.Empty.AsUtf8().Length);
+            WriteLine(LocalEmpty.AsUtf8().Length + "".AsUtf8().Length);
             WriteLine(Picked);
             WriteLine(Fallback);
             WriteLine(Picked.AsUtf8().Length);
