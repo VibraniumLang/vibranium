@@ -291,6 +291,7 @@ public sealed class Round12LimitBoundsTests
                 Assert.Contains(diagnostic, run.Err, StringComparison.Ordinal);
                 Assert.Equal(exit, Regex.Matches(run.Err, @"VIB\d{3}").Count);
                 if (exit == 0) Assert.Equal("", run.Err);
+                else Assert.Contains("Program.cs(6,", run.Err, StringComparison.Ordinal);
             }
         }
         finally
@@ -298,6 +299,17 @@ public sealed class Round12LimitBoundsTests
             Directory.Delete(temp, recursive: true);
         }
     }
+
+    // The call marks `s` as used while it runs. A mark that outlived the call would make Add see a live borrow.
+    [Fact]
+    public Task ACallsLivenessMarksEndWithTheCall() => Round12RuleWitness.AcceptAsync("""
+        Vec<int> v = [1, 2];
+        ReadOnlySpan<int> s = v.AsReadOnlySpan();
+        Use(s);
+        v.Add(3);
+        WriteLine(v.Count);
+        static void Use(ReadOnlySpan<int> view) => WriteLine(view[0]);
+        """, "1\n3\n");
 
     // `build` stops with the limit alone on stderr, does not run the C compiler and leaves existing files at both
     // output paths as they were. The small twin builds both with clang-18.
