@@ -394,14 +394,31 @@ Both `.NET 11` (via `Vibranium.App.props` `VibraniumAppBootstrap` + `VibraniumRu
 | Heap allocation failure (`malloc`/`realloc` `NULL` or CLR `OutOfMemoryException`; best-effort) | `"out of memory"` |
 
 ### 5.5 Implementation Limits
-A compiler has tables of finite size. A size limit never leads to an accepted program with wrong output: when a program goes past one, the compiler stops with an error.
+A compiler has tables of finite size. A program that a compiler cannot handle is refused, never compiled wrongly: past a size limit the compiler reports an error, and if it runs out of stack or memory it ends without a new binary. A size limit never leads to an accepted program with wrong output: when a program goes past one, the compiler stops with an error.
 
 - **What a Limit Looks Like:** The self-hosted compiler prints `panic: Implementation limit: ...` and exits with `101` when a program or a method is too large, or when two functions or types get the same shortened symbol name. It reports `VIB000` when statements, expressions or generic types are nested too deeply. It then writes no IR and no binary, and existing files at the output paths stay as they were.
-- **Supported Sizes:** Every v0.2 compiler accepts at least the sizes in the table below. Each row counts source constructs and holds on its own, in otherwise ordinary code: at most 1,000 statements, 100 locals of which 10 are ref or view locals, 100 branch points and nesting 10. A row includes what its shape needs, so 100 `else if` links bring 101 branch points. The rows are not promised together. They are minimums: a larger program may compile too, except where §2 rejects deeper generic nesting.
+- **Supported Sizes:** Every v0.2 compiler accepts at least the sizes in the table below. Each row counts source constructs and holds on its own, for the shape it names, in an otherwise small program. The rows are not promised together. One function with 1,000 statements, 100 locals of which 10 are ref locals, 100 branch points and nesting 10 is supported as well. The sizes are minimums: a larger program may compile too, except where §2 rejects deeper generic nesting.
 
-TABLE PENDING
+The sizes were measured with Debug builds of `vib`, the Analyzer and `vib-self`, and with `vib-stage2` built with `-O3`, each on the shape its row names; heavier statements can reach a limit sooner.
 
-- **No Promise:** The table says nothing about compile time or memory use, or about source written to exhaust a compiler; the system may then end the compiler without a message.
+| Dimension | Supported size |
+|---|---|
+| Nesting | 64 plain blocks, 64 `if` blocks, 64 nested calls, or 64 `switch` expressions, each in the guard of the one around it |
+| `else if` | 100 links that compare a parameter with a constant and return |
+| Operands | 500 in one flat `+` or `&&` chain |
+| Choices | 1,000 `switch` labels or `switch` expression arms on an `int`, the default included, each returning a constant |
+| Statements in one function | 10,000 statements such as `x += (x ^ 5) * 4 + 1;` |
+| Locals in one function | 10,000 `int` locals, each initialized from the one before |
+| Branch points | 1,000 `if` statements in a row, each re-pointing one `ref readonly` local to one of at most 90 locals |
+| Ref or view locals | 100 `ref readonly int` locals of one variable, or 100 `ReadOnlySpan<int>` locals of one `Vec<int>` |
+| Parameters | 255 `int` parameters and one call, positional or named in order |
+| Members of a type | 10,000 constants, or 10,000 one-line `static` methods with different names, in one `static class` |
+| Generic nesting | 16 levels of a generic struct declared in the program |
+| Struct depth | 64 structs, each but the last holding the next one in a field |
+| Fields of a struct | 1,000 `int` fields, in one struct or as 10 fields whose struct type has 100 |
+| Local functions | 100 one-line `static` local functions in one method, each called once |
+
+- **No Promise:** The table says nothing about compile time or memory use. A program beyond these sizes, or one written to exhaust a compiler, can use up its stack or memory; the system may then end the compiler without a message, and still without a new binary.
 
 ---
 

@@ -2826,6 +2826,7 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 - Reason: Best-effort by SPEC's own wording (§0 excludes host out-of-memory from the guarantees); a test cannot exhaust host memory deterministically on a shared machine.
 
 ### R5.5-limit-fail-closed — a compiler that reaches a size limit stops with an error and writes nothing
+- Quote (§5.5): A program that a compiler cannot handle is refused, never compiled wrongly: past a size limit the compiler reports an error, and if it runs out of stack or memory it ends without a new binary.
 - Quote (§5.5): A size limit never leads to an accepted program with wrong output: when a program goes past one, the compiler stops with an error.
 - Quote (§5.5): The self-hosted compiler prints panic: Implementation limit: ... and exits with 101 when a program or a method is too large, or when two functions or types get the same shortened symbol name.
 - Kind: repo
@@ -2837,7 +2838,34 @@ Units and quotes are normalised the same way: backticks and `*` are removed and 
 
 ### R5.5-supported-sizes — the table of sizes every compiler supports
 - Quote (§5.5): Every v0.2 compiler accepts at least the sizes in the table below.
-- Quote (§5.5): TABLE PENDING
+- Quote (§5.5): The sizes were measured with Debug builds of vib, the Analyzer and vib-self, and with vib-stage2 built with -O3, each on the shape its row names; heavier statements can reach a limit sooner.
+- Quote (§5.5): Nesting | 64 plain blocks, 64 if blocks, 64 nested calls, or 64 switch expressions, each in the guard of the one around it
+- Quote (§5.5): else if | 100 links that compare a parameter with a constant and return
+- Quote (§5.5): Operands | 500 in one flat + or && chain
+- Quote (§5.5): Choices | 1,000 switch labels or switch expression arms on an int, the default included, each returning a constant
+- Quote (§5.5): Statements in one function | 10,000 statements such as x += (x ^ 5) * 4 + 1;
+- Quote (§5.5): Locals in one function | 10,000 int locals, each initialized from the one before
+- Quote (§5.5): Branch points | 1,000 if statements in a row, each re-pointing one ref readonly local to one of at most 90 locals
+- Quote (§5.5): Ref or view locals | 100 ref readonly int locals of one variable, or 100 ReadOnlySpan<int> locals of one Vec<int>
+- Quote (§5.5): Parameters | 255 int parameters and one call, positional or named in order
+- Quote (§5.5): Members of a type | 10,000 constants, or 10,000 one-line static methods with different names, in one static class
+- Quote (§5.5): Generic nesting | 16 levels of a generic struct declared in the program
+- Quote (§5.5): Struct depth | 64 structs, each but the last holding the next one in a field
+- Quote (§5.5): Fields of a struct | 1,000 int fields, in one struct or as 10 fields whose struct type has 100
+- Quote (§5.5): Local functions | 100 one-line static local functions in one method, each called once
+- Kind: repo
+- Evidence: `Vibranium.Tests.Round12LimitNestingCheckTests.Check`
+- Evidence: `Vibranium.Tests.Round12LimitNestingRunTests.BuildAndRun`
+- Evidence: `Vibranium.Tests.Round12LimitFlowCheckTests.Check`
+- Evidence: `Vibranium.Tests.Round12LimitFlowRunTests.BuildAndRun`
+- Evidence: `Vibranium.Tests.Round12LimitBodyCheckTests.Check`
+- Evidence: `Vibranium.Tests.Round12LimitBodyRunTests.BuildAndRun`
+- Evidence: `Vibranium.Tests.Round12LimitMemberCheckTests.Check`
+- Evidence: `Vibranium.Tests.Round12LimitMemberRunTests.BuildAndRun`
+- Evidence: `Vibranium.Tests.Round12LimitTypeCheckTests.Check`
+- Evidence: `Vibranium.Tests.Round12LimitTypeRunTests.BuildAndRun`
+
+### R5.5-no-promise — the table leaves out time, memory and hostile source
 - Quote (§5.5): The table says nothing about compile time or memory use
 - Kind: prose
-- Reason: Defines how to read the table and what it leaves out.
+- Reason: States what the table leaves out.

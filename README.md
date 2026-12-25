@@ -1,9 +1,8 @@
 # Vibranium (`vib`)
 
-> **Status: work in progress (pre-release).** This branch is the candidate for v0.2. It is not released.
-> The compiler builds, passes its test suite and compiles itself, but known bugs remain, including rare
-> programs that are accepted although they are unsafe or that give a wrong result. Do not rely on the
-> safety guarantees described below until v0.2 is published. Linux x86_64 only.
+> **v0.2 is the first release.** Linux x86_64 only, and the language can still change before v1.0.
+> Both compilers pass the test suite, and `vib-stage2` compiles itself. If one accepts a program that then reads
+> freed memory, or whose output differs from the output under .NET, that is a serious bug: please report it.
 > See [Known issues](docs/KNOWN-ISSUES.md).
 
 **Write pure C# 15. Debug on `.NET 11`. Ship zero-GC, Rust-safe `LLVM 18` native binaries.**
