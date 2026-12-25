@@ -1,0 +1,28 @@
+double z = D(0.0);
+WriteLine((long)(D(5.5) % 2.0 * 10));
+WriteLine((long)(D(-5.5) % 2.0 * 10));
+WriteLine((long)(D(5.5) % -2.0 * 10));
+WriteLine((long)(D(1e300) % 7.0 * 1000000));
+WriteLine((long)(D(123456789.123) % 0.001 * 1e9));
+double r1 = D(3.0) % (1.0 / z);
+WriteLine((long)r1);
+double r2 = (1.0 / z) % 2.0;
+WriteLine(r2 != r2);
+double r3 = D(3.0) % z;
+WriteLine(r3 != r3);
+double negZero = -z;
+double r4 = negZero % 5.0;
+WriteLine(1.0 / r4 < 0.0);
+double r5 = D(-6.0) % 3.0;
+WriteLine(1.0 / r5 < 0.0);
+double tiny = D(4.9e-324);
+WriteLine(D(1.0) % tiny == 0.0);
+WriteLine((D(5e-324) * 3.0) % (tiny * 2.0) == tiny);
+float f = F(7.5f) % F(2.0f);
+WriteLine((int)(f * 10f));
+float fbig = F(3.0e38f) % F(1.1f);
+WriteLine((long)(fbig * 1000000f));
+WriteLine((long)(D(1.7976931348623157e308) % 3.0));
+
+static double D(double v) => v;
+static float F(float v) => v;

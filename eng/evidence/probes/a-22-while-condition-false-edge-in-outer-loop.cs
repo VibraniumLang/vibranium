@@ -1,0 +1,29 @@
+ReadOnlySpan<int> s = default;
+for (int i = 1; i < 4; i++)
+{
+    while (Make(i) is Some<Node>(var n) && Show(s) && (s = n.Items.AsReadOnlySpan()).Length > 9)
+    {
+        WriteLine("long");
+        return;
+    }
+}
+WriteLine("done");
+
+static bool Show(ReadOnlySpan<int> s)
+{
+    WriteLine(s.Length > 0 ? s[0] : -1);
+    return true;
+}
+
+static Option<Node> Make(int i)
+{
+    if (i > 4) return None;
+    Vec<int> t = [i * 10, i * 10 + 1, i * 10 + 2, i * 10 + 3];
+    return Some(new Node(i, Move(t)));
+}
+
+public sealed class Node(int v, Vec<int> items)
+{
+    public int V = v;
+    public Vec<int> Items = items;
+}
