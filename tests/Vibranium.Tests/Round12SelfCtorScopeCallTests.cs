@@ -158,13 +158,63 @@ public sealed class Round12SelfCtorScopeCallTests
             }
             public static class H { public static int F(Color Color) => Color.M(1) * 100 + Color.M(1, 2) * 10 + Color.N<int>(1); }
             """, "123\n"];
+        yield return ["constant-before-or-is-not-a-type-test", """
+            WriteLine(P.F(Color.Red));
+            WriteLine(P.F(Color.Blue));
+            public enum Color { Red, Green, Blue }
+            public static class P
+            {
+                const Color Color = Color.Green;
+                public static int F(Color c) { return c is Color or Color.Red ? 1 : 2; }
+            }
+            """, "1\n2\n"];
     }
 
     [Fact]
-    public void TypeTestOfAValueNamedLikeItsTypeIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-type-test", """
-        WriteLine(F(Color.Red));
-        static int F(Color c) { const Color Color = Color.Green; return c is Color ? 1 : 2; }
+    public void TypeTestOfAValueNamedLikeItsTypeIsRefused() => SelfReports("color-color-type-test", """
+        WriteLine(P.F(Color.Red));
         public enum Color { Red, Green }
+        public static class P
+        {
+            const Color Color = Color.Green;
+            public static int F(Color c) { return c is /*at*/Color ? 1 : 2; }
+        }
+        """, "Type-testing 'is T' expressions are not supported in Vibranium; use pattern matching instead.");
+
+    [Theory]
+    [InlineData("optional-static-parameter", "public static int M(int x, int y = 0) => 1; public int M(long x) => 2;")]
+    [InlineData("optional-instance-parameter", "public static int M(long x) => 1; public int M(int x, int y = 0) => 2;")]
+    public void CallThatFitsBothKindsWithAnOptionalParameterIsRefused(string name, string members) => SelfRefCycleParity.AssertSelfIds(name, $$"""
+        WriteLine(H.F(new Color()));
+        public sealed class Color { {{members}} }
+        public static class H { public static int F(Color Color) => Color.M(5); }
+        """, "VIB000");
+
+    [Fact]
+    public void RefReturningCallThatFitsBothKindsIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-ref-return", """
+        WriteLine(H.F(new Color()));
+        public struct Cell { public int V; public Cell(int v) { V = v; } }
+        public sealed class Color
+        {
+            Cell own = new Cell(2);
+            public static Cell M(int x) => new Cell(1);
+            public ref Cell M(long y) => ref own;
+        }
+        public static class H { public static int F(Color Color) => Color.M(1).V; }
+        """, "VIB000");
+
+    [Fact]
+    public void RefReturningStructCallThatFitsBothKindsIsRefused() => SelfRefCycleParity.AssertSelfIds("color-color-struct-ref-return", """
+        using System.Diagnostics.CodeAnalysis;
+        WriteLine(H.F(new Color(new S(7))));
+        public struct S(int x) { public int X = x; }
+        public struct Color(S s)
+        {
+            public S Slot = s;
+            public static S M(int x) => new S(1);
+            [UnscopedRef] public ref S M(long x) => ref Slot;
+        }
+        public static class H { public static int F(Color Color) => Color.M(1).X; }
         """, "VIB000");
 
     [Fact]
@@ -362,7 +412,21 @@ public sealed class Round12SelfCtorScopeCallTests
             expected.Add($"({line},{column}): error VIB000: {message}");
         }
         await Round12SelfCSharpValidity.RejectAsync(source, csharpId);
+        AssertDriversReport(name, source, expected);
+    }
 
+    private static void SelfReports(string name, string markedSource, string message)
+    {
+        const string mark = "/*at*/";
+        int start = markedSource.IndexOf(mark, StringComparison.Ordinal);
+        string source = markedSource.Remove(start, mark.Length);
+        int line = 1 + source[..start].Count(c => c == '\n');
+        int column = start - source.LastIndexOf('\n', start);
+        AssertDriversReport(name, source, [$"({line},{column}): error VIB000: {message}"]);
+    }
+
+    private static void AssertDriversReport(string name, string source, List<string> expected)
+    {
         string temp = Directory.CreateTempSubdirectory("vibranium-call-names-").FullName;
         try
         {

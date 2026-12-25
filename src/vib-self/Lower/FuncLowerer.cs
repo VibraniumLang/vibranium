@@ -8797,8 +8797,12 @@ public static class FuncLowerer
         for (int m = 0; m < type.FuncCount; m++)
         {
             FuncDecl method = ast.Funcs[type.FuncStart + m];
-            if (method.NameId != nameId || method.ParamCount != callArgs || (callTypeArgs > 0 && method.TypeParamCount != callTypeArgs) ||
+            if (method.NameId != nameId || callArgs > method.ParamCount || (callTypeArgs > 0 && method.TypeParamCount != callTypeArgs) ||
                 !DeclBinder.IsMemberAccessibleFrom(callerOwner, declId, method.Flags, in ast, in bctx)) continue;
+            int required = 0;
+            for (int p = 0; p < method.ParamCount; p++)
+                if (ast.Params[method.ParamStart + p].DefaultExpr < 0) required += 1;
+            if (callArgs < required) continue;
             if ((method.Flags & DeclFlags.Static) != 0) statics = true;
             else instance = true;
         }
@@ -10862,7 +10866,15 @@ public static class FuncLowerer
                 }
             }
 
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: false))
+            // A call that fits both kinds is left to the ordinary call path, which reports it once.
+            int reported = diags.Items.Count;
+            bool isStatic = TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, callArgs: callNode.C, callTypeArgs: callee.D, reportMixed: true);
+            if (diags.Items.Count > reported)
+            {
+                diags.Items.Truncate(reported);
+                return -1;
+            }
+            if (isStatic)
             {
                 if (stDeclId >= 0)
                 {

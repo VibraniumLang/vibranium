@@ -1102,17 +1102,16 @@ public static class SubsetCutChecker
         AstNode node = ast.Nodes[expression];
         if (node.Kind == AstKind.ExprIdent)
         {
-            if (IsValueName(node.A, node.TokIdx, in ast, in ta, in names, in context)) return false;
             int source = ta.Tokens[node.TokIdx].SourceId;
             for (int u = 0; u < ast.Usings.Count; u++)
             {
                 UsingEntry entry = ast.Usings[u];
                 if (entry.Kind == UsingKinds.Alias && entry.AliasOrNsId == node.A && (entry.ScopeLevel == 0 || entry.SourceId == source))
-                    return IsNativeType(entry.TargetNode, in ast, in names);
+                    return IsNativeType(entry.TargetNode, in ast, in names) && !IsValueName(node.A, node.TokIdx, in ast, in ta, in names, in context);
             }
             for (int t = 0; t < ast.Types.Count; t++)
                 if (ast.Types[t].NameId == node.A) return false;
-            return NativeName(names.Text(node.A));
+            return NativeName(names.Text(node.A)) && !IsValueName(node.A, node.TokIdx, in ast, in ta, in names, in context);
         }
         if (node.Kind != AstKind.ExprMember || !NativeName(names.Text(node.B))) return false;
         AstNode prefix = ast.Nodes[node.A];
@@ -1221,8 +1220,10 @@ public static class SubsetCutChecker
         int outer = FindExpressionType(node.A, in ast, in ta, in names, in context);
         if (outer < 0)
         {
+            // A chain read from a value is a value all the way.
             AstNode receiver = ast.Nodes[node.A];
-            bool value = receiver.Kind == AstKind.ExprCall || receiver.Kind == AstKind.ExprIndex ||
+            while (receiver.Kind == AstKind.ExprMember) receiver = ast.Nodes[receiver.A];
+            bool value = receiver.Kind == AstKind.ExprCall || receiver.Kind == AstKind.ExprIndex || receiver.Kind == AstKind.ExprThis ||
                 (receiver.Kind == AstKind.ExprIdent && IsValueName(receiver.A, receiver.TokIdx, in ast, in ta, in names, in context));
             return value ? -2 : -1;
         }
