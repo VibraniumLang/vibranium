@@ -897,26 +897,6 @@ public static class DeclBinder
         ref TypeTable types,
         ref DiagnosticBag diags)
     {
-        // Reset HasConstVal on non-enum const fields and explicit enum initializers so target-type truncation
-        // and checked overflow rules always run (Parser.TryEvalSimpleIntExpr had no target type or cast info).
-        for (int t = 0; t < ast.Types.Count; t++)
-        {
-            TypeDecl td = ast.Types[t];
-            for (int f = 0; f < td.FieldCount; f++)
-            {
-                int idx = td.FieldStart + f;
-                FieldDecl fd = ast.Fields[idx];
-                if ((fd.Flags & DeclFlags.IsConst) != 0 && fd.InitExpr >= 0)
-                {
-                    ast.Fields[idx] = new FieldDecl(fd.NameId, fd.TypeNode, fd.InitExpr, fd.Flags, 0, 0, fd.TokIdx);
-                }
-                else if (td.Kind == TypeDeclKinds.Enum && fd.InitExpr < 0)
-                {
-                    ast.Fields[idx] = new FieldDecl(fd.NameId, fd.TypeNode, fd.InitExpr, fd.Flags, 0, 0, fd.TokIdx);
-                }
-            }
-        }
-
         var strChunks = new Vec<int>(32);
         for (int ci = 0; ci < bctx.ConstStrChunks.Count; ci++) strChunks.Push(bctx.ConstStrChunks[ci]);
 
@@ -1225,54 +1205,29 @@ public static class DeclBinder
         return false;
     }
 
-    public static bool TryEvalConstExpr(
+    public static bool TryEvalConstInteger(
         in AstArena ast,
         in TokenArena ta,
         in Interner names,
         in BinderCtx bctx,
         int currentOwnerDeclId,
         int exprId,
+        out int typeId,
+        out int enumDeclId,
         out long val)
     {
+        typeId = TypeIds.Error;
+        enumDeclId = -1;
         val = 0;
-        if (exprId < 0) return false;
-        AstNode n = ast.Nodes[exprId];
-        switch (n.Kind)
-        {
-            case AstKind.ExprIntLit:
-            {
-                Token lit = ta.Tokens[n.A];
-                if ((lit.AuxId & 4) != 0) return false;
-                val = lit.IntVal;
-                return true;
-            }
-            case AstKind.ExprCharLit:
-                val = n.A & 0xFFFFL;
-                return true;
-            case AstKind.ExprBoolLit:
-                val = n.A != 0 ? 1L : 0L;
-                return true;
-            case AstKind.ExprIdent:
-            case AstKind.ExprDefault:
-            case AstKind.ExprMember:
-            case AstKind.ExprUnary:
-            case AstKind.ExprBinary:
-            case AstKind.ExprCast:
-            case AstKind.ExprCond:
-                break;
-            default:
-                return false;
-        }
         var dummyDiags = new DiagnosticBag(0);
         var scratchStrChunks = new Vec<int>();
         bool dummyHadDiag = false;
         ConstEvalVal ev = EvalConstOutsideLocals(exprId, currentOwnerDeclId, emitDiags: false, in ast, in ta, in names, in bctx, ref scratchStrChunks, ref dummyDiags, ref dummyHadDiag, primaryParamsFirstInOwner: false);
-        if (ev.Kind == 1 || ev.Kind == 2)
-        {
-            val = ev.IntVal;
-            return true;
-        }
-        return false;
+        if (ev.Kind != 1) return false;
+        typeId = ev.TypeId;
+        enumDeclId = ev.EnumDeclId;
+        val = ev.IntVal;
+        return true;
     }
 
     private static bool TryResolveConstTargetType(
@@ -2068,7 +2023,7 @@ public static class DeclBinder
 
             case AstKind.ExprMember:
             {
-                if (n.D != 0) return ConstEvalVal.Invalid();
+                if (n.D != 0 || AstArena.HasParenthesizedReceiver(in ast, n.A)) return ConstEvalVal.Invalid();
                 int callerUnit = currentOwnerDeclId >= 0 ? ast.Types[currentOwnerDeclId].UnitKind : UnitKinds.App;
                 int callerNs = currentOwnerDeclId >= 0 ? ast.Types[currentOwnerDeclId].NsId : -1;
                 int srcId = tok.SourceId;

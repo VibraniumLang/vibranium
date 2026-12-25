@@ -221,6 +221,64 @@ public sealed class Round12SelfFalseRejectTests
             public static class R { public static void Go() { if (global::N.C.V == 7) WriteLine(1); } }
         }
         """, "1\n")]
+    [InlineData("""
+        var a = -(2147483648);
+        var b = a - 1;
+        WriteLine(b);
+        WriteLine(O.F(-(2147483648)));
+        WriteLine(O.F(-2147483648));
+        WriteLine(O.F(-(0x80000000)));
+        WriteLine(C.K);
+        public static class O
+        {
+            public static string F(int x) => "int";
+            public static string F(long x) => "long";
+        }
+        public static class C { public const long K = -(2147483648) - 1; }
+        """, "-2147483649\nlong\nint\nlong\n-2147483649\n")]
+    [InlineData("""
+        int k = 1;
+        var t = new T();
+        WriteLine(O.F((1 << 31) >> 31));
+        WriteLine(O.F(k switch { 1 => (1 << 31) >> 31, _ => 0 }));
+        WriteLine(t[(1 << 31) >> 31]);
+        switch (k) { case (int)(System.Int64.MaxValue >> 62): WriteLine("one"); break; default: WriteLine("other"); break; }
+        public static class O
+        {
+            public static long F(byte x) => x + 1000;
+            public static long F(long x) => x;
+        }
+        public struct T
+        {
+            public int Pad;
+            public readonly long this[byte i] => i + 1000;
+            public readonly long this[long i] => i;
+        }
+        """, "-1\n-1\n-1\none\n")]
+    // `field` is an ordinary name in an indexer and a constructor, and behind `this.` or `@`
+    [InlineData("""
+        var s = new S(5);
+        WriteLine(s[10]);
+        WriteLine(s.P);
+        public struct S
+        {
+            private int field;
+            public S(int v) { field = v; }
+            public readonly int this[int i] { get { return field + i; } }
+            public readonly int P { get { return this.field + @field; } }
+        }
+        """, "15\n10\n")]
+    [InlineData("""
+        E e = E.C;
+        e -= E.B;
+        int i = 0;
+        (i)++;
+        (i) += 2;
+        WriteLine((int)e);
+        WriteLine((i));
+        public enum E { A, B, C }
+        """, "1\n3\n")]
+    [InlineData("var c = new C(new Color());\nWriteLine(c.Get());\npublic sealed class Color { public static int M(int x) => 1; public int M(long y) => 2; }\npublic sealed class C(Color Color) { public int Get() => (Color).M(1); }\n", "2\n")]
     public Task Accept(string source, string expected) => Round12RuleWitness.AcceptAsync(source, expected);
 
     // `new` on a member that hides nothing is warning CS0109, which C# does not promote.
@@ -248,6 +306,9 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("Outer.R.Go();\nnamespace N { public static class C { public const int V = 7; } }\nnamespace Outer\n{\n    namespace N { public static class C { public static int V => 1; } }\n    public static class R { public static void Go() { if (global::N.C.V == 7) WriteLine(1); } }\n}\n", "VIB000")]
     [InlineData("var h = Some(new Holder(new Box()));\nh.Value[0] = 1;\npublic sealed class Box { public int V = 6; }\npublic struct Holder(Box b) { public Box B = b; public ref int this[int i] => ref B.V; }\n", "VIB004")]
     [InlineData("var h = Some(new Holder(new Box()));\nF(ref h.Value[0]);\nstatic void F(ref int x) => x = 1;\npublic sealed class Box { public int V = 6; }\npublic struct Holder(Box b) { public Box B = b; public ref int this[int i] => ref B.V; }\n", "VIB004")]
+    [InlineData("var s = new S(5);\ns.P = 7;\nWriteLine(s.P);\nWriteLine(s.Raw());\npublic struct S\n{\n    private int field;\n    public S(int v) { field = v; }\n    public int P { get { return field; } set { field = value; } }\n    public readonly int Raw() => field;\n}\n", "VIB000")]
+    [InlineData("var s = new S();\ns.P = 3;\nWriteLine(s.P);\npublic struct S\n{\n    public int P { get { return field; } set { field = value * 2; } }\n}\n", "VIB000")]
+    [InlineData("var s = new S(5);\nWriteLine(s.P);\nWriteLine(s.Raw());\npublic struct S\n{\n    private int field;\n    public S(int v) { field = v; }\n    public readonly int P => field;\n    public readonly int Raw() => field;\n}\n", "VIB000")]
     public Task Reject(string source, string id) => Round12RuleWitness.RejectAsync(source, id, exact: true);
 
     [Theory]
@@ -262,6 +323,7 @@ public sealed class Round12SelfFalseRejectTests
     [InlineData("WriteLine(1);\nenum E : Enumerator { A }\n", "CS0246")]
     [InlineData("int C = 2;\nWriteLine(global::C);\nWriteLine(C);\nstatic class C { }\n", "CS0119")]
     [InlineData("WriteLine(1);\nsealed class C { public new C() { } }\n", "CS0106")]
+    [InlineData("(C).M();\nstatic class C { public static void M() { } }\n", "CS0119")]
     public Task RejectInvalidCSharp(string source, string csId) => Round12RuleWitness.RejectCSharpAsync(source, csId);
 
     // vib-self alone: forms whose Roslyn ID these tests need not pin.

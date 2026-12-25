@@ -9,6 +9,7 @@ public struct ParserCtx
     public int CurrentNsId;
     public int CurrentOwnerDeclId;
     public int InSwitchWhenGuard;
+    public int InPropertyAccessor;
     public int ForceConditionalAccess;
     public int ReportedSubsetCuts;
     public IntMap<int> ExpressionStarts;
@@ -35,6 +36,7 @@ public struct ParserCtx
         CurrentNsId = -1;
         CurrentOwnerDeclId = -1;
         InSwitchWhenGuard = 0;
+        InPropertyAccessor = 0;
         ForceConditionalAccess = 0;
         ReportedSubsetCuts = 0;
         ExpressionStarts = new IntMap<int>(128);
@@ -411,7 +413,15 @@ public static class Parser
         int nameId = ExpectIdent(ref ctx, in ta, ref names, ref diags, message, out token);
         if (nameId >= 0 && Bytes.Eq(names.Text(nameId), "_"u8))
             SubsetCuts.Report(11, token, ref diags);
+        ReportFieldKeyword(in ctx, token, in names, ref diags);
         return nameId;
+    }
+
+    private static void ReportFieldKeyword(in ParserCtx ctx, Token token, in Interner names, ref DiagnosticBag diags)
+    {
+        // Lexer: an identifier token's IntVal is 1 when it was written `@field`.
+        if (ctx.InPropertyAccessor != 0 && token.Kind == TokKind.Ident && token.IntVal == 0 && Bytes.Eq(names.Text(token.AuxId), "field"u8))
+            diags.ReportTok(VibCodes.Unsupported, token, "The 'field' keyword of a property accessor is not supported; declare a field, and name one that is called 'field' as '@field' or 'this.field'."u8);
     }
 
     private static int ExpectIdent(
@@ -2719,7 +2729,6 @@ public static class Parser
         Expect(ref ctx, in ta, TokKind.LBrace, ref diags, "Expected '{' for enum body."u8);
         int fStart = ast.Fields.Count;
         int fCount = 0;
-        long nextVal = 0;
         int intTypeNode = ast.AddNode(AstKind.TypePrim, declTokIdx, (int)TokKind.KwInt, 0, 0, 0);
 
         while (PeekKind(in ctx, in ta, 0) != TokKind.RBrace && PeekKind(in ctx, in ta, 0) != TokKind.Eof)
@@ -2734,17 +2743,11 @@ public static class Parser
             int rawMName = ExpectDeclaredIdent(ref ctx, in ta, ref names, ref diags, "Expected enum member name."u8, out _);
             int mName = rawMName >= 0 ? rawMName : names.Intern("_ErrEnum"u8);
             int initExpr = -1;
-            long val = nextVal;
             if (Match(ref ctx, in ta, TokKind.Eq))
             {
                 initExpr = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
-                if (TryEvalSimpleIntExpr(in ast, in ta, initExpr, out long explicitVal))
-                {
-                    val = explicitVal;
-                }
             }
-            nextVal = val + 1;
-            ast.Fields.Push(new FieldDecl(mName, intTypeNode, initExpr, DeclFlags.Public | DeclFlags.Static | DeclFlags.IsConst, val, 1, mTokIdx));
+            ast.Fields.Push(new FieldDecl(mName, intTypeNode, initExpr, DeclFlags.Public | DeclFlags.Static | DeclFlags.IsConst, 0, 0, mTokIdx));
             fCount += 1;
             if (!Match(ref ctx, in ta, TokKind.Comma)) break;
         }
@@ -2755,48 +2758,6 @@ public static class Parser
         updated.FieldStart = fStart;
         updated.FieldCount = fCount;
         ast.Types[declId] = updated;
-    }
-
-    public static bool TryEvalSimpleIntExpr(in AstArena ast, in TokenArena ta, int exprId, out long result)
-    {
-        if (exprId < 0) { result = 0; return false; }
-        AstNode n = ast.Nodes[exprId];
-        if (n.Kind == AstKind.ExprIntLit)
-        {
-            result = ta.Tokens[n.A].IntVal;
-            return true;
-        }
-        if (n.Kind == AstKind.ExprCharLit)
-        {
-            result = n.A;
-            return true;
-        }
-        if (n.Kind == AstKind.ExprUnary && n.C == 0 && TryEvalSimpleIntExpr(in ast, in ta, n.B, out long inner))
-        {
-            TokKind op = (TokKind)n.A;
-            if (op == TokKind.Minus) { result = -inner; return true; }
-            if (op == TokKind.Plus || op == TokKind.KwUnchecked) { result = inner; return true; }
-            if (op == TokKind.Tilde) { result = ~inner; return true; }
-        }
-        if (n.Kind == AstKind.ExprBinary &&
-            TryEvalSimpleIntExpr(in ast, in ta, n.B, out long l) &&
-            TryEvalSimpleIntExpr(in ast, in ta, n.C, out long r))
-        {
-            TokKind op = (TokKind)n.A;
-            if (op == TokKind.LtLt) { result = l << (int)r; return true; }
-            if (op == TokKind.GtGt) { result = l >> (int)r; return true; }
-            if (op == TokKind.GtGtGt) { result = l >>> (int)r; return true; }
-            if (op == TokKind.Pipe) { result = l | r; return true; }
-            if (op == TokKind.Amp) { result = l & r; return true; }
-            if (op == TokKind.Caret) { result = l ^ r; return true; }
-            if (op == TokKind.Plus) { result = l + r; return true; }
-            if (op == TokKind.Minus) { result = l - r; return true; }
-            if (op == TokKind.Star) { result = l * r; return true; }
-            if (op == TokKind.Slash && r != 0 && !(l == long.MinValue && r == -1)) { result = l / r; return true; }
-            if (op == TokKind.Percent && r != 0 && !(l == long.MinValue && r == -1)) { result = l % r; return true; }
-        }
-        result = 0;
-        return false;
     }
 
     private static void ParseTypeMember(
@@ -2865,9 +2826,7 @@ public static class Parser
                 int fNameId = rawFNameId >= 0 ? rawFNameId : names.Intern("_ErrConst"u8);
                 Expect(ref ctx, in ta, TokKind.Eq, ref diags, "Expected '=' in const declaration."u8);
                 int cInit = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
-                long cVal = 0;
-                int hasCVal = TryEvalSimpleIntExpr(in ast, in ta, cInit, out cVal) ? 1 : 0;
-                localFields.Push(new FieldDecl(fNameId, cType, cInit, mFlags, cVal, hasCVal, fTokIdx));
+                localFields.Push(new FieldDecl(fNameId, cType, cInit, mFlags, 0, 0, fTokIdx));
                 if (!Match(ref ctx, in ta, TokKind.Comma)) break;
             }
             Expect(ref ctx, in ta, TokKind.Semi, ref diags, "Expected ';' after const declaration."u8);
@@ -3091,11 +3050,15 @@ public static class Parser
         ref Vec<FuncDecl> localFuncs)
     {
         int ltStart = ast.PushExtraSpan(retLifetimes.AsReadOnlySpan());
+        // C# 14 reads `field` as a keyword in the bodies of a property, not of an indexer.
+        int inProperty = (mFlags & DeclFlags.IsIndexer) == 0 ? 1 : 0;
 
         if (Match(ref ctx, in ta, TokKind.FatArrow))
         {
             int exprTok = ctx.Pos;
+            ctx.InPropertyAccessor = inProperty;
             int expr = ParseExpressionAllowingRef(ref ctx, in ta, ref names, ref ast, ref diags);
+            ctx.InPropertyAccessor = 0;
             Expect(ref ctx, in ta, TokKind.Semi, ref diags, "Expected ';' after expression-bodied property."u8);
             int isRefRet = (mFlags & DeclFlags.ReturnsByRef) != 0 ? 1 : 0;
             if (isRefRet != 0 && ast.Nodes[expr].Kind == AstKind.ExprUnary && ast.Nodes[expr].A == (int)TokKind.KwRef)
@@ -3160,7 +3123,9 @@ public static class Parser
                 continue;
             }
 
+            ctx.InPropertyAccessor = inProperty;
             int accBody = ParseMethodBody(ref ctx, in ta, ref names, ref ast, ref diags);
+            ctx.InPropertyAccessor = 0;
             if (isGet)
             {
                 int pStart = ast.Params.Count;
@@ -4442,6 +4407,7 @@ public static class Parser
                 HasConditionalCollection(in ast, in ta, nodeCount) &&
                 ExpressionEndsAtColon(ref ctx, in ta, ref names, trueStart, 1))
             {
+                for (int id = nodeCount; id < ast.Nodes.Count; id++) ast.Parenthesized.Remove(id);
                 ast.Nodes.Truncate(nodeCount);
                 ast.Extra.Truncate(extraCount);
                 ast.TypeRefs.Truncate(typeRefCount);
@@ -4885,6 +4851,7 @@ public static class Parser
             Advance(ref ctx, in ta);
             int bindId = -1;
             int rawVarPatId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected identifier after 'var' in pattern."u8, out Token designation);
+            ReportFieldKeyword(in ctx, designation, in names, ref diags);
             if (rawVarPatId >= 0 && Bytes.Eq(names.Text(rawVarPatId), "_"u8) && designation.Length != 1)
                 SubsetCuts.Report(11, designation, ref diags);
             if (rawVarPatId >= 0 && (!Bytes.Eq(names.Text(rawVarPatId), "_"u8) || designation.Length != 1))
@@ -4949,6 +4916,7 @@ public static class Parser
                 {
                     int declType = ParseTypeSyntax(ref ctx, in ta, ref names, ref ast, ref diags, allowNullableSuffix: hasNullQ);
                     Token bTok = Advance(ref ctx, in ta);
+                    ReportFieldKeyword(in ctx, bTok, in names, ref diags);
                     int bTokId = TokenIdentId(bTok, ref names);
                     if (bTokId >= 0 && Bytes.Eq(names.Text(bTokId), "_"u8) && bTok.Length != 1)
                         SubsetCuts.Report(11, bTok, ref diags);
@@ -5094,6 +5062,7 @@ public static class Parser
             !IsPatternCombinatorToken(Peek(in ctx, in ta, 0), in names))
         {
             Token trailingVar = Advance(ref ctx, in ta);
+            ReportFieldKeyword(in ctx, trailingVar, in names, ref diags);
             int tvId = TokenIdentId(trailingVar, ref names);
             if (tvId >= 0 && !Bytes.Eq(names.Text(tvId), "_"u8)) bindNameId = tvId;
         }
@@ -5453,6 +5422,7 @@ public static class Parser
                 {
                     Advance(ref ctx, in ta);
                     int vNameId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected identifier after 'out var'."u8, out Token designation);
+                    ReportFieldKeyword(in ctx, designation, in names, ref diags);
                     if (vNameId >= 0 && Bytes.Eq(names.Text(vNameId), "_"u8) && designation.Length != 1)
                         SubsetCuts.Report(11, designation, ref diags);
                     if (vNameId >= 0 && Bytes.Eq(names.Text(vNameId), "_"u8) && designation.Length == 1)
@@ -5468,6 +5438,7 @@ public static class Parser
                 {
                     int outType = ParseTypeSyntax(ref ctx, in ta, ref names, ref ast, ref diags);
                     int outVarId = ExpectIdent(ref ctx, in ta, ref names, ref diags, "Expected variable name in out declaration."u8, out Token designation);
+                    ReportFieldKeyword(in ctx, designation, in names, ref diags);
                     if (outVarId >= 0 && Bytes.Eq(names.Text(outVarId), "_"u8) && designation.Length != 1)
                         SubsetCuts.Report(11, designation, ref diags);
                     if (outVarId >= 0 && Bytes.Eq(names.Text(outVarId), "_"u8) && designation.Length == 1)
@@ -5507,6 +5478,22 @@ public static class Parser
         if (afterType >= ctx.EndPos || !IsIdentLike(ta.Tokens[afterType].Kind)) return false;
         TokKind follow = afterType + 1 < ctx.EndPos ? ta.Tokens[afterType + 1].Kind : TokKind.Eof;
         return follow == TokKind.Comma || follow == TokKind.RParen;
+    }
+
+    // The tree drops parentheses, but C# reads `-(2147483648)`, `(x++);` and `(C).M()` differently without them.
+    private static int MarkParenthesized(ref AstArena ast, in TokenArena ta, int inner, int tokIdx)
+    {
+        AstNode n = ast.Nodes[inner];
+        if (n.Kind == AstKind.ExprIntLit)
+        {
+            // Only the bare literal right after `-` is int.MinValue or long.MinValue (C# §12.9.3); in
+            // parentheses it keeps its uint or ulong type, which the `+` carries.
+            ulong value = (ulong)ta.Tokens[n.A].IntVal;
+            if (value == 2147483648UL || value == 9223372036854775808UL)
+                inner = ast.AddNode(AstKind.ExprUnary, tokIdx, (int)TokKind.Plus, inner, 0, 0);
+        }
+        ast.Parenthesized.Set(inner, 1);
+        return inner;
     }
 
     private static int ParsePrimary(
@@ -5701,13 +5688,18 @@ public static class Parser
                 int inner = ParseExpression(ref ctx, in ta, ref names, ref ast, ref diags);
                 Expect(ref ctx, in ta, TokKind.RParen, ref diags, "Expected ')'."u8);
                 ctx.InSwitchWhenGuard = prevWhen;
-                if (inner >= 0) ctx.ExpressionStarts.Set(inner, tokIdx);
+                if (inner >= 0)
+                {
+                    inner = MarkParenthesized(ref ast, in ta, inner, tokIdx);
+                    ctx.ExpressionStarts.Set(inner, tokIdx);
+                }
                 return inner;
             }
 
             case TokKind.Ident:
             {
                 Advance(ref ctx, in ta);
+                ReportFieldKeyword(in ctx, t, in names, ref diags);
                 ReadOnlySpan<byte> idText = names.Text(t.AuxId);
                 if (Bytes.Eq(idText, "from"u8) && IsIdentLike(PeekKind(in ctx, in ta, 0)) && PeekKind(in ctx, in ta, 1) == TokKind.KwIn)
                 {
