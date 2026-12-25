@@ -250,42 +250,42 @@ public sealed class Round12SwitchGuardBorrowTests
 
     public static IEnumerable<object[]> ReviewWitnesses()
     {
-        yield return ["f13-review-cursor-fallback-expr", "", """
+        yield return ["f13-cursor-fallback-expr", "", """
             Option<Box> o = Some(new Box(9));
             var m = o.AsMut();
             int k = 1;
             WriteLine(m switch { Some<Box>(var b) => b.V, NoneType when k > 0 => 2, _ => 3 });
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-reverse-expr", "", """
+        yield return ["f13-cursor-reverse-expr", "", """
             Option<Box> o = Some(new Box(9));
             var m = o.AsMut();
             int k = 1;
             WriteLine(m switch { NoneType when k > 0 => 2, Some<Box>(var b) => b.V, _ => 3 });
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-discard-guard-expr", "", """
+        yield return ["f13-cursor-discard-guard-expr", "", """
             Option<Box> o = Some(new Box(7));
             var m = o.AsMut();
             int k = 1;
             WriteLine(m switch { Some<Box>(var b) => b.V, _ when k > 0 => 0, _ => -1 });
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-fallback-stmt", "", """
+        yield return ["f13-cursor-fallback-stmt", "", """
             Option<Box> o = Some(new Box(9));
             var m = o.AsMut();
             int k = 1;
             switch (m) { case Some<Box>(var b): WriteLine(b.V); break; case NoneType when k > 0: WriteLine(2); break; default: WriteLine(3); break; }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-reverse-stmt", "", """
+        yield return ["f13-cursor-reverse-stmt", "", """
             Option<Box> o = Some(new Box(9));
             var m = o.AsMut();
             int k = 1;
             switch (m) { case NoneType when k > 0: WriteLine(2); break; case Some<Box>(var b): WriteLine(b.V); break; default: WriteLine(3); break; }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-discard-guard-stmt", "", """
+        yield return ["f13-cursor-discard-guard-stmt", "", """
             Option<Box> o = Some(new Box(7));
             var m = o.AsMut();
             int k = 1;
@@ -297,94 +297,94 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-not-none-expr", "", """
+        yield return ["f13-cursor-not-none-expr", "", """
             Option<Box> o=Some(new Box(9)); var m=o.AsMut(); int k=1;
             WriteLine(m switch { not NoneType when k>0 => 8, _=>0 });
             public sealed class Box(int v) { public int V=v; }
             """];
-        yield return ["f13-review-cursor-not-none-stmt", "", """
+        yield return ["f13-cursor-not-none-stmt", "", """
             Option<Box> o=Some(new Box(9)); var m=o.AsMut(); int k=1;
             switch (m) { case not NoneType when k > 0: WriteLine(8); break; default: WriteLine(0); break; }
             public sealed class Box(int v) { public int V=v; }
             """];
-        yield return ["f13-review-cursor-or-expr", "", """
+        yield return ["f13-cursor-or-expr", "", """
             Option<Box> o=Some(new Box(9)); var m=o.AsMut(); int k=1;
             WriteLine(m switch { Some<Box> or NoneType when k>0 => 8, _=>0 });
             public sealed class Box(int v) { public int V=v; }
             """];
-        yield return ["f13-review-cursor-or-stmt", "", """
+        yield return ["f13-cursor-or-stmt", "", """
             Option<Box> o=Some(new Box(9)); var m=o.AsMut(); int k=1;
             switch (m) { case Some<Box> or NoneType when k > 0: WriteLine(8); break; default: WriteLine(0); break; }
             public sealed class Box(int v) { public int V=v; }
             """];
-        yield return ["f13-review-cursor-not-some-expr", "", """
+        yield return ["f13-cursor-not-some-expr", "", """
             Option<Box> o = None;
             var m = o.AsMut();
             int k = 1;
             WriteLine(m switch { not Some<Box> when k > 0 => 1, _ => 0 });
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-cursor-not-some-stmt", "", """
+        yield return ["f13-cursor-not-some-stmt", "", """
             Option<Box> o = None;
             var m = o.AsMut();
             int k = 1;
             switch (m) { case not Some<Box> when k > 0: WriteLine(1); break; default: WriteLine(0); break; }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-a-touch-expr", "VIB003", """
+        yield return ["f13-rvalue-a-touch-expr", "VIB003", """
             Option<Box> o = Some(new Box(9));
             WriteLine(o.AsMut() switch { Some<Box>(var n) when Touch(ref o) => n.V, _ => 0 });
             static bool Touch(ref Option<Box> x) => false;
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-b-reset-expr", "VIB003", """
+        yield return ["f13-rvalue-b-reset-expr", "VIB003", """
             Option<Box> o = Some(new Box(9));
             WriteLine(o.AsMut() switch { Some<Box>(var n) when Reset(ref o) => n.V, _ => 0 });
             static bool Reset(ref Option<Box> x) { x = None; return false; }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-c-assign-expr", "VIB003", """
+        yield return ["f13-rvalue-c-assign-expr", "VIB003", """
             Option<Box> o = Some(new Box(9));
             WriteLine(o.AsMut() switch { Some<Box>(var n) when (o = None) is NoneType => n.V, _ => 0 });
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-d-touch-stmt", "VIB003", """
+        yield return ["f13-rvalue-d-touch-stmt", "VIB003", """
             Option<Box> o = Some(new Box(9));
             switch (o.AsMut()) { case Some<Box>(var n) when Touch(ref o): WriteLine(n.V); break; default: WriteLine(0); break; }
             static bool Touch(ref Option<Box> x) => false;
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-d-reset-stmt", "VIB003", """
+        yield return ["f13-rvalue-d-reset-stmt", "VIB003", """
             Option<Box> o = Some(new Box(9));
             switch (o.AsMut()) { case Some<Box>(var n) when Reset(ref o): WriteLine(n.V); break; default: WriteLine(0); break; }
             static bool Reset(ref Option<Box> x) { x = None; return false; }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-e-payload-write-guard-fail", "", """
+        yield return ["f13-rvalue-e-payload-write-guard-fail", "", """
             Option<Box> o = Some(new Box(9));
             WriteLine(o.AsMut() switch { Some<Box>(var n) when (n.V = 5) < 0 => n.V, _ => 0 });
             WriteLine(o.Unwrap().V);
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-rvalue-cursor-rvalue-guard", "", """
+        yield return ["f13-rvalue-cursor-rvalue-guard", "", """
             Option<Box> o = Some(new Box(9));
             int k = 1;
             WriteLine(o.AsMut() switch { Some<Box>(var n) when k > 0 => n.V, _ => 0 });
             public sealed class Box(int v) { public int V=v; }
             """];
-        yield return ["f13-review-rvalue-cursor-rvalue-guard-stmt", "", """
+        yield return ["f13-rvalue-cursor-rvalue-guard-stmt", "", """
             Option<Box> o = Some(new Box(9)); int k = 1;
             switch(o.AsMut()) { case Some<Box>(var n) when k > 0: WriteLine(n.V); break; default: WriteLine(0); break; }
             public sealed class Box(int v) { public int V=v; }
             """];
-        yield return ["f13-review-slot-vec-index-expr", "VIB003", """
+        yield return ["f13-slot-vec-index-expr", "VIB003", """
             Vec<int> v1 = [4];
             Vec<int> v2 = [7];
             ref Vec<int> x = ref v1;
             WriteLine(x[0] switch { 4 when (x = ref v2).Count == 0 => 1, 7 => 2, 4 => 9, _ => 3 });
             WriteLine(x[0]);
             """];
-        yield return ["f13-review-slot-vec-index-stmt", "VIB003", """
+        yield return ["f13-slot-vec-index-stmt", "VIB003", """
             Vec<int> v1 = [4];
             Vec<int> v2 = [7];
             ref Vec<int> x = ref v1;
@@ -397,7 +397,7 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             WriteLine(x[0]);
             """];
-        yield return ["f13-review-slot-readonly-call-expr", "VIB003", """
+        yield return ["f13-slot-readonly-call-expr", "VIB003", """
             int a = 4;
             int b = 7;
             ref int x = ref a;
@@ -405,7 +405,7 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine(x);
             static ref readonly int AtRo(in int r) => ref r;
             """];
-        yield return ["f13-review-slot-readonly-call-stmt", "VIB003", """
+        yield return ["f13-slot-readonly-call-stmt", "VIB003", """
             int a = 4;
             int b = 7;
             ref int x = ref a;
@@ -419,7 +419,7 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine(x);
             static ref readonly int AtRo(in int r) => ref r;
             """];
-        yield return ["f13-review-slot-refassign-index-expr", "VIB003", """
+        yield return ["f13-slot-refassign-index-expr", "VIB003", """
             Vec<int> v0 = [0];
             Vec<int> v1 = [4];
             Vec<int> v2 = [7];
@@ -427,7 +427,7 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine((x = ref v1)[0] switch { 4 when (x = ref v2).Count == 0 => 1, 7 => 2, 4 => 9, _ => 3 });
             WriteLine(x[0]);
             """];
-        yield return ["f13-review-slot-refassign-index-stmt", "VIB003", """
+        yield return ["f13-slot-refassign-index-stmt", "VIB003", """
             Vec<int> v0 = [0];
             Vec<int> v1 = [4];
             Vec<int> v2 = [7];
@@ -435,7 +435,7 @@ public sealed class Round12SwitchGuardBorrowTests
             switch ((x = ref v1)[0]) { case 4 when (x = ref v2).Count == 0: WriteLine(1); break; case 7: WriteLine(2); break; case 4: WriteLine(9); break; default: WriteLine(3); break; }
             WriteLine(x[0]);
             """];
-        yield return ["f13-review-slot-mutable-call-expr", "VIB003", """
+        yield return ["f13-slot-mutable-call-expr", "VIB003", """
             int a = 4;
             int b = 7;
             ref int x = ref a;
@@ -443,7 +443,7 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine(x);
             static ref int At(ref int r) => ref r;
             """];
-        yield return ["f13-review-slot-mutable-call-stmt", "VIB003", """
+        yield return ["f13-slot-mutable-call-stmt", "VIB003", """
             int a = 4;
             int b = 7;
             ref int x = ref a;
@@ -457,7 +457,7 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine(x);
             static ref int At(ref int r) => ref r;
             """];
-        yield return ["f13-review-slot-ref-property-expr", "VIB003", """
+        yield return ["f13-slot-ref-property-expr", "VIB003", """
             Holder h1 = new Holder(4);
             Holder h2 = new Holder(7);
             ref Holder x = ref h1;
@@ -465,36 +465,36 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine(x.V);
             public sealed class Holder(int v) { public int V = v; public ref readonly int RefV => ref V; }
             """];
-        yield return ["f13-review-slot-unwrapmut-expr", "VIB003", """
+        yield return ["f13-slot-unwrapmut-expr", "VIB003", """
             Option<int> o1 = Some(4);
             Option<int> o2 = Some(7);
             ref Option<int> x = ref o1;
             WriteLine(x.UnwrapMut() switch { 4 when (x = ref o2).IsEmpty => 1, 7 => 2, 4 => 9, _ => 3 });
             WriteLine(x.Unwrap());
             """];
-        yield return ["f13-review-slot-index-value-stmt", "", """
+        yield return ["f13-slot-index-value-stmt", "", """
             Span<int> s = [4,7]; int a=0; int b=1; ref int i=ref a;
             switch(s[i]) { case 4 when (i=ref b)==0: WriteLine(0); break; case 4: WriteLine(i+4); break; default: WriteLine(-1); break; }
             """];
-        yield return ["f13-review-chain-readonly-expr", "", """
+        yield return ["f13-chain-readonly-expr", "", """
             int a = 4, b = 7;
             ref readonly int x = ref a;
             ref readonly int y = ref x;
             WriteLine(y switch { 4 when (x = ref b) == 0 => 1, 4 => 2, _ => 3 });
             """];
-        yield return ["f13-review-chain-mutable-expr", "VIB003", """
+        yield return ["f13-chain-mutable-expr", "VIB003", """
             int a = 4, b = 7;
             ref int x = ref a;
             ref int y = ref x;
             WriteLine(y switch { 4 when (x = ref b) == 0 => 1, 4 => 2, _ => 3 });
             """];
-        yield return ["f13-review-chain-write-referent-expr", "VIB003", """
+        yield return ["f13-chain-write-referent-expr", "VIB003", """
             int a = 4;
             ref readonly int x = ref a;
             ref readonly int y = ref x;
             WriteLine(y switch { 4 when (a = 9) == 0 => 1, 4 => 2, _ => 3 });
             """];
-        yield return ["f13-review-opus-b15-optmut-guard-nobind-last-arm", "", """
+        yield return ["f13-b15-optmut-guard-nobind-last-arm", "", """
             Option<Box> o = Some(new Box(1));
             var m = o.AsMut();
             int k = 1;
@@ -505,7 +505,7 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-opus-b15c-optmut-guard-nobind-none-first-default", "", """
+        yield return ["f13-b15c-optmut-guard-nobind-none-first-default", "", """
             Option<Box> o = Some(new Box(1));
             var m = o.AsMut();
             int k = 1;
@@ -517,14 +517,14 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-opus-b15e-optmut-guard-nobind-not-none", "", """
+        yield return ["f13-b15e-optmut-guard-nobind-not-none", "", """
             Option<Box> o = Some(new Box(1));
             var m = o.AsMut();
             int k = 1;
             WriteLine(m switch { not NoneType when k > 0 => 1, _ => 0 });
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-opus-b15j-optmut-none-guarded-some-unguarded-some", "", """
+        yield return ["f13-b15j-optmut-none-guarded-some-unguarded-some", "", """
             Option<Box> o = Some(new Box(1));
             var m = o.AsMut();
             int k = 1;
@@ -536,7 +536,7 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             public sealed class Box(int v) { public int V = v; }
             """];
-        yield return ["f13-review-opus-e08-copy-payload-binding-guard-inc", "", """
+        yield return ["f13-e08-copy-payload-binding-guard-inc", "", """
             Option<int> o = Some(4);
             switch (o)
             {
@@ -547,12 +547,12 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             static bool Inc(ref int x) { x = 5; return false; }
             """];
-        yield return ["f13-review-opus-e11-result-copy-payload-binding-guard-inc", "", """
+        yield return ["f13-e11-result-copy-payload-binding-guard-inc", "", """
             Result<int, int> r = Ok(4);
             WriteLine(r switch { Ok<int>(var n) when Inc(ref n) => 1, Ok<int>(4) => 2, _ => 3 });
             static bool Inc(ref int x) { x = 5; return false; }
             """];
-        yield return ["f13-review-opus-f01-refvec-elem-repoint-stmt", "VIB003", """
+        yield return ["f13-f01-refvec-elem-repoint-stmt", "VIB003", """
             Vec<int> v1 = [4];
             Vec<int> v2 = [7];
             ref Vec<int> x = ref v1;
@@ -564,7 +564,7 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             WriteLine(x[0]);
             """];
-        yield return ["f13-review-opus-f03-refstruct-vecfield-elem-repoint", "VIB003", """
+        yield return ["f13-f03-refstruct-vecfield-elem-repoint", "VIB003", """
             S a = new S([4]);
             S b = new S([7]);
             ref S x = ref a;
@@ -587,19 +587,19 @@ public sealed class Round12SwitchGuardBorrowTests
             WriteLine(o.IsEmpty);
             static int Change(ref Option<int> r) { r = None; return 1; }
             """];
-        yield return ["f13-review-copy-n26-option-is", "", """
+        yield return ["f13-copy-n26-option-is", "", """
             Option<int> p = Some(4);
             if (p is Some<int>(var y) && Set(ref p) && y == 4) WriteLine("copy"); else WriteLine("alias");
             WriteLine(p.IsSome);
             static bool Set(ref Option<int> q) { q = None; return true; }
             """];
-        yield return ["f13-review-copy-n26-result-is", "", """
+        yield return ["f13-copy-n26-result-is", "", """
             Result<int, int> p = Ok(4);
             if (p is Ok<int>(var y) && Set(ref p) && y == 4) WriteLine("copy"); else WriteLine("alias");
             WriteLine(p is Err<int>(9));
             static bool Set(ref Result<int, int> q) { q = Err(9); return true; }
             """];
-        yield return ["f13-review-copy-result-err-guard-stmt", "", """
+        yield return ["f13-copy-result-err-guard-stmt", "", """
             Result<int, int> r = Err(4);
             switch (r)
             {
@@ -609,7 +609,7 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             static bool Inc(ref int n) { n = 5; return false; }
             """];
-        yield return ["f13-review-copy-struct-field-value-result", "", """
+        yield return ["f13-copy-struct-field-value-result", "", """
             Holder h = new Holder(Ok(new P(4)));
             switch (h.R)
             {
@@ -620,13 +620,13 @@ public sealed class Round12SwitchGuardBorrowTests
             public struct P(int v) { public int V = v; }
             public struct Holder(Result<P, int> r) { public Result<P, int> R = r; }
             """];
-        yield return ["f13-review-copy-indexed-option-expr", "", """
+        yield return ["f13-copy-indexed-option-expr", "", """
             Span<Option<int>> s = [Some(4)];
             WriteLine(s[0] switch { Some<int>(var n) => Replace(ref s[0]) + n, _ => 0 });
             WriteLine(s[0].IsEmpty);
             static int Replace(ref Option<int> q) { q = None; return 1; }
             """];
-        yield return ["f13-review-shared-payload-fieldwrite-stmt", "VIB004", """
+        yield return ["f13-shared-payload-fieldwrite-stmt", "VIB004", """
             Option<Nd> o = Some(new Nd(4));
             switch (o)
             {
@@ -636,12 +636,12 @@ public sealed class Round12SwitchGuardBorrowTests
             }
             public sealed class Nd(int v) { public int V = v; }
             """];
-        yield return ["f13-review-shared-payload-fieldwrite-expr", "VIB004", """
+        yield return ["f13-shared-payload-fieldwrite-expr", "VIB004", """
             Option<Nd> o = Some(new Nd(4));
             WriteLine(o switch { Some<Nd>(var d) when (d.V = 14) < 0 => 1, Some<Nd>(var d) when d.V == 14 => 2, _ => 3 });
             public sealed class Nd(int v) { public int V = v; }
             """];
-        yield return ["f13-review-shared-payload-vec-elemwrite-stmt", "VIB004", """
+        yield return ["f13-shared-payload-vec-elemwrite-stmt", "VIB004", """
             Vec<int> init = [4];
             Option<Vec<int>> o = Some(init);
             switch (o)
@@ -651,12 +651,12 @@ public sealed class Round12SwitchGuardBorrowTests
                 default: WriteLine(3); break;
             }
             """];
-        yield return ["f13-review-shared-payload-vec-elemwrite-expr", "VIB004", """
+        yield return ["f13-shared-payload-vec-elemwrite-expr", "VIB004", """
             Vec<int> init = [4];
             Option<Vec<int>> o = Some(init);
             WriteLine(o switch { Some<Vec<int>>(var v) when (v[0] = 14) < 0 => 1, Some<Vec<int>>(var v) when v[0] == 14 => 2, _ => 3 });
             """];
-        yield return ["f13-review-opus-f07-refvec-elem-repoint-ref-local-alias", "VIB003", """
+        yield return ["f13-f07-refvec-elem-repoint-ref-local-alias", "VIB003", """
             Vec<int> v1 = [4];
             Vec<int> v2 = [7];
             ref Vec<int> x = ref v1;

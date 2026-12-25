@@ -21,7 +21,7 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 ## Compile errors
 
 - **Errors come in stages.** `vib-stage2` stops after a stage that fails, so more errors can appear once you fix the first ones.
-- **Where `vib-stage2` points.** For an error on a member access or a call, it points at the `.` or `(` after the expression, where `vib` points at the start of the expression. Its "Use of moved value." does not name the variable.
+- **Where `vib-stage2` points.** For an error on a member access or a call, it points at the `.` or `(` after the expression, where `vib` points at the start of the expression. Its "Use of moved value." does not name the variable, and its messages for an unknown name or call do not name it. Its messages for `ToString()` and `Math.Max` do not say what to write instead.
 
 ## Missing from the library
 
@@ -63,7 +63,6 @@ This page lists what can surprise you when you use v0.2, and what to do about it
 | Moving the payload that an unguarded arm of a `switch` on a call result binds, when a later arm tests or binds the result again and §3.4 of the specification therefore makes the binding a borrow (`Make() switch { Some<Vec<int>>(var v) => Take(v), NoneType => 0, var x => x.IsSome ? 1 : 2 }`) | `VIB005` | accepted |
 | In a generic method, re-pointing `ro` to something reached through `r` and then writing to `r`, after `ref Pair r = ref Choose<T>(ref p, in ro);` with `[return: LifetimeOf("s", "r")]` on the generic `Choose` | accepted | `VIB003` |
 | A user-defined `operator +=` on a field of a call result with a conditional right side (`Make().A += c ? 1 : 2`) | `VIB005` | accepted |
-| Calling a `[Mut]` method on a `readonly` field of class type | `VIB004` | accepted; the change is made, as in .NET |
 | A `switch` expression over a value read through the `ref` indexer of a struct payload (`h.Value[0] switch { ... }`). Read it into a local first | `VIB004` | accepted |
 | `await` as the name of a local, parameter or member outside async code, which C# allows. `vib-stage2` keeps `await` reserved, so choose another name | accepted | `VIB000` |
 

@@ -416,7 +416,7 @@ public sealed class Round12Stage0GenericMirTests
         WriteLine(H.G(3)); static class H { public static T G<T>(T a) where T : unmanaged { static T Id(T v) => v; return Id(a); } }
         """;
 
-    // Authored (q40b, REVIEW-PLAN F-1): the local function CALLS a generic helper with the enclosing T. An uninstantiated
+    // Authored (q40b): the local function CALLS a generic helper with the enclosing T. An uninstantiated
     // copy lowered with T open would reference the open callee H.Sz<T>(T) (a "Missing MIR function signature").
     private const string Q40B = """
         WriteLine(H.G(3));
@@ -427,7 +427,7 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
-    // Authored (q40b_nested, REVIEW-PLAN F-1): a non-generic static local function nested in a generic local function of a
+    // Authored (q40b_nested): a non-generic static local function nested in a generic local function of a
     // non-generic scope, calling a generic helper with the outer local function's U.
     private const string Q40B_NESTED = """
         WriteLine(Run(3));
@@ -450,13 +450,13 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
-    // Authored (REVIEW-PLAN F-5 a): a local function nested in a local function of a generic type member: the key chain is two deep.
+    // Authored: a local function nested in a local function of a generic type member: the key chain is two deep.
     private const string NESTED_IN_GENERIC_TYPE = """
         WriteLine(new C<int>().Run()); WriteLine(new C<long>().Run());
         class C<T> where T : unmanaged { public int Run() { static int A() { static int B() => 4; return B() + 1; } return A(); } }
         """;
 
-    // Authored (REVIEW-PLAN F-5 a): the same inside a generic method, with T in the signatures and a generic callee.
+    // Authored: the same inside a generic method, with T in the signatures and a generic callee.
     private const string NESTED_IN_GENERIC_METHOD = """
         WriteLine(H.Run(3)); WriteLine(H.Run(3L));
         static class H
@@ -470,7 +470,7 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
-    // Authored (REVIEW-PLAN F-5 b): a generic local function that uses the owner's T: its map is the owner's plus its own U.
+    // Authored: a generic local function that uses the owner's T: its map is the owner's plus its own U.
     private const string GENERIC_LOCAL_USES_OWNER_T = """
         WriteLine(new G<int>().Run(5)); WriteLine(new G<long>().Run(5L));
         struct G<T> where T : unmanaged
@@ -481,7 +481,7 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
-    // Authored (REVIEW-PLAN F-5 c): a recursive local function in a generic method: the repeated key must end the instantiation.
+    // Authored: a recursive local function in a generic method: the repeated key must end the instantiation.
     private const string RECURSIVE_LOCAL = """
         WriteLine(H.Run(3)); WriteLine(H.Run(3L));
         static class H
@@ -494,7 +494,7 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
-    // Authored (REVIEW-PLAN F-5 d): a local function inside a generic constructor: the parent is .ctor.
+    // Authored: a local function inside a generic constructor: the parent is .ctor.
     private const string CTOR_LOCAL = """
         var a = new Box<int>(3); WriteLine(a.V);
         var b = new Box<long>(3L); WriteLine(b.V);
@@ -505,7 +505,7 @@ public sealed class Round12Stage0GenericMirTests
         }
         """;
 
-    // Authored (REVIEW-PLAN F-5 d): local functions inside the accessors of a property and an indexer of a generic struct: the parents are get_Score / get_Item.
+    // Authored: local functions inside the accessors of a property and an indexer of a generic struct: the parents are get_Score / get_Item.
     private const string ACCESSOR_LOCAL = """
         var a = new Box<int>(5); WriteLine(a.Score); WriteLine(a[2]);
         var b = new Box<long>(5L); WriteLine(b.Score); WriteLine(b[2]);
