@@ -84,6 +84,21 @@ public sealed class Round12SelfCtorScopeCallTests
                 }
             }
             """, "27\n18\n"];
+        yield return ["extension-method-on-a-value-named-like-its-type", """
+            WriteLine(new F().R());
+            WriteLine(new P().R());
+            WriteLine(H.Local() + H.Param(Status.Idle) * 10);
+            public enum Status { Idle, Done }
+            public static class Ext { public static int Code(this Status s) => (int)s + 1; }
+            public class F { Status Status = Status.Done; public int R() => Status.Code(); }
+            public class P { public Status Status => Status.Done; public int R() => Status.Code(); }
+            public static class H
+            {
+                static Status Start() => Status.Done;
+                public static int Local() { Status Status = Start(); return Status.Code(); }
+                public static int Param(Status Status) => Status.Code();
+            }
+            """, "2\n2\n12\n"];
     }
 
     [Theory]
@@ -168,6 +183,18 @@ public sealed class Round12SelfCtorScopeCallTests
                 {
                     static int M<F>() => F/*at*/();
                     public static int Run() => M<int>();
+                }
+            }
+            """, "CS0119", new[] { NoBareCall }];
+        yield return ["enclosing-method-type-parameter-hides-a-method", """
+            WriteLine(C.M<int>());
+            static class C
+            {
+                static int T() => 1;
+                public static int M<T>()
+                {
+                    static int L() => T/*at*/();
+                    return L();
                 }
             }
             """, "CS0119", new[] { NoBareCall }];

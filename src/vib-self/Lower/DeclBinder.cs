@@ -6646,7 +6646,7 @@ public static class DeclBinder
     }
 
     // In `Name.X`, a field, property or primary parameter called Name is a value and not the type Name,
-    // unless it is declared with that type (C#'s Color Color rule). A method called Name is never the type.
+    // unless it is declared with that type (C#'s Color Color rule).
     public static bool ValueHidesTypeName(int nameId, int ownerDeclId, in AstArena ast, in Interner names)
     {
         int d = FindDeclaringOwner(nameId, ownerDeclId, in ast, in names);

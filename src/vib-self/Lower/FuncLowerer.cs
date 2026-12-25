@@ -808,6 +808,13 @@ public static class FuncLowerer
         for (int i = 0; i < bindings.Count; i++)
         {
             SourceLexicalBinding binding = bindings[i];
+            // An enclosing method's type parameters are names of this body too, and never values or calls.
+            if (i == 0 || bindings[i - 1].FunctionId != binding.FunctionId)
+            {
+                FuncDecl enclosing = ast.Funcs[binding.FunctionId];
+                for (int t = 0; t < enclosing.TypeParamCount; t++)
+                    constants.EnclosingBindings.Push(new VarBinding(ast.Extra[enclosing.TypeParamStart + t], -2, 0, 0, TypeIds.Void, 0));
+            }
             if (binding.Kind == 1 && binding.NodeId >= 0) continue;
             if (!SourceLexicalScopeChecker.IsConstant(in binding, in ast))
             {
@@ -7552,7 +7559,7 @@ public static class FuncLowerer
             }
             case AstKind.ExprMember:
             {
-                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDeclId, out int staticTid, memberHintNameId: n.B, isMethodCallHint: false))
+                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int staticDeclId, out int staticTid, memberHintNameId: n.B))
                 {
                     ReadOnlySpan<byte> stTargetName = GetStaticTargetEffectiveLeafName(n.A, in fctx, in ast, in ta, in names, in bctx, out _);
                     if (staticDeclId < 0 &&
@@ -7865,7 +7872,7 @@ public static class FuncLowerer
 
         if (callee.Kind == AstKind.ExprMember)
         {
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDecl, out int stTid, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDecl, out int stTid, memberHintNameId: callee.B))
             {
                 if (stDecl >= 0)
                 {
@@ -8744,52 +8751,20 @@ public static class FuncLowerer
         return ""u8;
     }
 
-    private static bool TypeHasInstanceMemberNamed(
-        int varTypeId,
-        int declId,
-        int memberNameId,
-        bool isMethodCall,
-        ref FuncLowerCtx fctx,
-        in AstArena ast,
-        in Interner names,
-        in BinderCtx bctx,
-        in TypeTable types)
+    // In `Color.X`, where a value `Color` has the type `Color`, only a static member or nested type X
+    // means the type. Anything else, an extension method included, is called on the value.
+    private static bool NamesStaticMember(int nameId, int declId, in AstArena ast, in Interner names)
     {
-        if (declId < 0 || memberNameId < 0) return false;
-        TypeDecl td = ast.Types[declId];
-        if (td.Kind == TypeDeclKinds.Enum) return false;
-        if (isMethodCall)
+        if (DeclBinder.FindOwnerMember(nameId, declId, 0, 0, in ast, in names).Kind != DeclBinder.MemberNone)
+            return !DeclBinder.HasInstanceMember(nameId, declId, in ast, in names);
+        for (int t = 0; t < ast.Types.Count; t++)
         {
-            for (int m = 0; m < td.FuncCount; m++)
-            {
-                int fId = td.FuncStart + m;
-                FuncDecl fd = ast.Funcs[fId];
-                if ((fd.Flags & DeclFlags.IsCtor) == 0 && (fd.Flags & DeclFlags.Static) == 0 &&
-                    fd.NameId == memberNameId && IsAccessibleFuncFromCaller(fId, ref fctx, in ast, in bctx))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (varTypeId >= 0 && FindInstanceFieldIndex(varTypeId, memberNameId, in types) >= 0) return true;
-        int propGet = FindMethodInType(declId, MakePropGetterLookup(memberNameId, in ast, in names), 0, isStatic: false, in ast);
-        if (propGet >= 0 && IsAccessibleFuncFromCaller(propGet, ref fctx, in ast, in bctx)) return true;
-        var setBuf = new StringBuf(32);
-        setBuf.Append("set_"u8);
-        setBuf.Append(names.Text(memberNameId));
-        int setId = FindInternedText(setBuf.AsUtf8(), in names);
-        if (setId >= 0)
-        {
-            int propSet = FindMethodInType(declId, setId, 1, isStatic: false, in ast);
-            if (propSet >= 0 && IsAccessibleFuncFromCaller(propSet, ref fctx, in ast, in bctx)) return true;
+            if (ast.Types[t].OwnerDeclId == declId && ast.Types[t].NameId == nameId) return true;
         }
         return false;
     }
 
-    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1, false);
-
-    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId, int memberHintNameId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, memberHintNameId, false);
+    private static bool TryResolveStaticTypeTarget(int exprId, ref FuncLowerCtx fctx, in AstArena ast, in TokenArena ta, in Interner names, ref BinderCtx bctx, ref TypeTable types, ref DiagnosticBag diags, out int declId, out int concreteTypeId) => TryResolveStaticTypeTarget(exprId, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out declId, out concreteTypeId, -1);
 
     private static bool TryResolveStaticTypeTarget(
         int exprId,
@@ -8802,8 +8777,7 @@ public static class FuncLowerer
         ref DiagnosticBag diags,
         out int declId,
         out int concreteTypeId,
-        int memberHintNameId,
-        bool isMethodCallHint)
+        int memberHintNameId)
     {
         declId = -1;
         concreteTypeId = -1;
@@ -8815,7 +8789,7 @@ public static class FuncLowerer
         {
             // 1. Nested type on a resolved outer type (`Outer.Inner<...>`)
             int diagSave = diags.Items.Count;
-            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int parentDeclId, out _, memberHintNameId: n.B, isMethodCallHint: false) && parentDeclId >= 0)
+            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int parentDeclId, out _, memberHintNameId: n.B) && parentDeclId >= 0)
             {
                 for (int ci = 0; ci < ast.Types.Count; ci++)
                 {
@@ -8937,8 +8911,7 @@ public static class FuncLowerer
             if ((svti.Kind == TypeKinds.Enum || svti.Kind == TypeKinds.Struct || svti.Kind == TypeKinds.Class) && svti.C == 0)
             {
                 int candDecl = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (candDecl >= 0 && candDecl == svti.A &&
-                    !TypeHasInstanceMemberNamed(shadowVarTid, candDecl, memberHintNameId, isMethodCallHint, ref fctx, in ast, in names, in bctx, in types))
+                if (candDecl >= 0 && candDecl == svti.A && NamesStaticMember(memberHintNameId, candDecl, in ast, in names))
                 {
                     declId = candDecl;
                     concreteTypeId = shadowVarTid;
@@ -8966,7 +8939,7 @@ public static class FuncLowerer
             if (memberHintNameId >= 0 && DeclBinder.FindOwnerMember(n.A, selected, 0, 0, in ast, in names).Kind == DeclBinder.MemberProperty)
             {
                 int namesake = DeclBinder.LookupUnqualifiedTypeDecl(n.A, 0, callerUnit, curNs, curOwner, uStart, uCount, in ast, in names, in bctx);
-                if (namesake >= 0 && DeclBinder.HasInstanceMember(memberHintNameId, namesake, in ast, in names)) return false;
+                if (namesake >= 0 && !NamesStaticMember(memberHintNameId, namesake, in ast, in names)) return false;
             }
         }
 
@@ -10194,7 +10167,7 @@ public static class FuncLowerer
 
             case AstKind.ExprMember:
             {
-                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stPlDecl, out int stPlTid, memberHintNameId: n.B, isMethodCallHint: false) && stPlDecl >= 0)
+                if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stPlDecl, out int stPlTid, memberHintNameId: n.B) && stPlDecl >= 0)
                 {
                     int sPropGet = FindMethodInType(stPlDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                     if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx) &&
@@ -10630,7 +10603,7 @@ public static class FuncLowerer
         }
         if (n.Kind == AstKind.ExprMember)
         {
-            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stLpDecl, out _, memberHintNameId: n.B, isMethodCallHint: false) && stLpDecl >= 0)
+            if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stLpDecl, out _, memberHintNameId: n.B) && stLpDecl >= 0)
             {
                 int sPropGet = FindMethodInType(stLpDecl, MakePropGetterLookup(n.B, in ast, in names), 0, isStatic: true, in ast);
                 if (sPropGet >= 0 && IsAccessibleFuncFromCaller(sPropGet, ref fctx, in ast, in bctx) &&
@@ -10804,7 +10777,7 @@ public static class FuncLowerer
                 }
             }
 
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B))
             {
                 if (stDeclId >= 0)
                 {
@@ -12053,7 +12026,7 @@ public static class FuncLowerer
         }
 
         // Static member (`Prelude.None`, `Array.MaxLength`, `Enum.Member`, `PathText.MaxLength`, numeric/float MinValue/MaxValue/NaN/..., etc.)
-        if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: n.B, isMethodCallHint: false))
+        if (TryResolveStaticTypeTarget(n.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: n.B))
         {
             if (stDeclId >= 0)
             {
@@ -12439,7 +12412,7 @@ public static class FuncLowerer
         if (callee.Kind == AstKind.ExprMember)
         {
             // Ban manual `.Dispose()` (`VIB006`), `.Deconstruct(...)` (`VIB000`/`VIB006`), `.TryGetValue(...)`, and direct `.GetEnumerator()` / `.MoveNext()` (`VIB000`)
-            if (callee.B == bctx.IdDispose && argCount == 0 && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (callee.B == bctx.IdDispose && argCount == 0 && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B))
             {
                 int rt = InferExprType(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
                 if (types.IsLinear(rt, in ast))
@@ -12464,14 +12437,14 @@ public static class FuncLowerer
                     return mir.AddOperand(new MirOperand(MirOpKinds.BoolConst, -1, 0, TypeIds.Bool, tokIdx));
                 }
             }
-            if (Bytes.Eq(names.Text(callee.B), "GetEnumerator"u8) && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (Bytes.Eq(names.Text(callee.B), "GetEnumerator"u8) && !TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out _, out _, memberHintNameId: callee.B))
             {
                 diags.ReportTok(VibCodes.Unsupported, tok, "Direct '.GetEnumerator()' calls are banned in Vibranium; iterate with 'foreach'."u8);
                 return mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             }
 
             // Static calls (`UserType.*`, `Prelude.*`, `Io.*`, `Stdio.*`, `Console.*`, `StringUtf8Extensions.*`, `Utf8SpanExtensions.*`, `int/long.TryParse`, `MemoryExtensions.*`)
-            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B, isMethodCallHint: true))
+            if (TryResolveStaticTypeTarget(callee.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int stTid, memberHintNameId: callee.B))
             {
                 if (stDeclId >= 0)
                 {
@@ -17058,7 +17031,7 @@ public static class FuncLowerer
                 if (FindInstanceFieldIndex(fctx.OwnerTypeId, lhs.B, in types) >= 0) return false;
             }
 
-            if (TryResolveStaticTypeTarget(lhs.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int resolvedStaticTypeId, memberHintNameId: lhs.B, isMethodCallHint: false) && stDeclId >= 0)
+            if (TryResolveStaticTypeTarget(lhs.A, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags, out int stDeclId, out int resolvedStaticTypeId, memberHintNameId: lhs.B) && stDeclId >= 0)
             {
                 var getBuf = new StringBuf(32);
                 getBuf.Append("get_"u8);
