@@ -33,7 +33,7 @@ internal static class Round12LimitProfiles
         ["row4-switch-statement-1000"] = new(SwitchStatement, SwitchStatementCensus, "1\n"),
         ["row4-switch-expression-1000"] = new(SwitchExpression, SwitchExpressionCensus, "1\n"),
         ["row5-statements-10000"] = new(() => Statements("x += 1;"), root => StatementsCensus(root, operators: false), "10000\n"),
-        ["row5-operator-statements-10000"] = new(() => Statements("x += (x ^ 5) * 3 + 1;"), root => StatementsCensus(root, operators: true), OperatorStatementsOutput()),
+        ["row5-operator-statements-10000"] = new(() => Statements("x += (x ^ 5) * 4 + 1;"), root => StatementsCensus(root, operators: true), OperatorStatementsOutput()),
         ["row6-locals-10000"] = new(Locals, LocalsCensus, "1\n"),
         ["row7-repoints-2-owners"] = new(TwoOwnerRepoints, root => RepointCensus(root, statements: 2004, locals: 3, owners: 2), "1000\n"),
         ["row7-repoints-90-owners"] = new(ManyOwnerRepoints, root => RepointCensus(root, statements: 2092, locals: 91, owners: 90), "1000\n"),
@@ -256,8 +256,14 @@ internal static class Round12LimitProfiles
 
     private static string OperatorStatementsOutput()
     {
+        // Every statement must change x to a new value, or a dropped one would go unnoticed.
         int x = 1;
-        for (int i = 0; i < 9999; i++) x = unchecked(x + ((x ^ 5) * 3 + 1));
+        var seen = new HashSet<int> { x };
+        for (int i = 0; i < 9999; i++)
+        {
+            x = unchecked(x + ((x ^ 5) * 4 + 1));
+            Assert.True(seen.Add(x));
+        }
         return $"{x}\n";
     }
 
