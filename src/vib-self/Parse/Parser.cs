@@ -4846,7 +4846,7 @@ public static class Parser
                 return ast.AddNode(AstKind.PatUnion, tokIdx, noneTypeNode, -1, 0, -1);
             }
             int uVarKind = ClassifyUnionVariantName(w);
-            if (uVarKind != 0)
+            if (uVarKind != 0 && PeekKind(in ctx, in ta, 1) != TokKind.Dot)
             {
                 return ParseUnionVariantPattern(ref ctx, in ta, ref names, ref ast, ref diags, tokIdx, uVarKind, inIsExpr);
             }
