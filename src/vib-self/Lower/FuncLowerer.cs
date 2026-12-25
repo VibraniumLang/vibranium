@@ -1506,6 +1506,8 @@ public static class FuncLowerer
 
     // Ends the current scope on one edge out of it: a condition's false or repeating edge, or a failed pattern or
     // `when` test. Each pass gives such variables a fresh instance (C# scope), so none may outlive the edge.
+    // Make the edge block before its target: the checks walk the blocks in order until nothing changes, so an edge
+    // to an earlier block costs every one of them another pass, and a chain of them a pass each.
     private static void LeaveScopeOnEdge(int edgeBlk, int targetBlk, int tokIdx, ref FuncLowerCtx fctx, ref MirModuleArena mir)
     {
         fctx.CurBlock = edgeBlk;
@@ -1707,13 +1709,13 @@ public static class FuncLowerer
             {
                 int condBlk = fctx.NewBlock();
                 int bodyBlk = fctx.NewBlock();
+                int falseBlk = fctx.NewBlock();
                 int exitBlk = fctx.NewBlock();
 
                 fctx.Terminate(new MirTerm(MirTermKind.Goto, condBlk, 0, 0, 0, 0, 0, tokIdx));
 
                 fctx.CurBlock = condBlk;
                 PushScope(ref fctx);
-                int falseBlk = fctx.NewBlock();
                 LowerCondBranch(n.A, bodyBlk, falseBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
                 LeaveScopeOnEdge(falseBlk, exitBlk, tokIdx, ref fctx, ref mir);
 
@@ -1737,6 +1739,8 @@ public static class FuncLowerer
             {
                 int bodyBlk = fctx.NewBlock();
                 int condBlk = fctx.NewBlock();
+                int againBlk = fctx.NewBlock();
+                int doneBlk = fctx.NewBlock();
                 int exitBlk = fctx.NewBlock();
 
                 fctx.Terminate(new MirTerm(MirTermKind.Goto, bodyBlk, 0, 0, 0, 0, 0, tokIdx));
@@ -1755,8 +1759,6 @@ public static class FuncLowerer
 
                 fctx.CurBlock = condBlk;
                 PushScope(ref fctx);
-                int againBlk = fctx.NewBlock();
-                int doneBlk = fctx.NewBlock();
                 LowerCondBranch(n.B, againBlk, doneBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
                 LeaveScopeOnEdge(againBlk, bodyBlk, tokIdx, ref fctx, ref mir);
                 LeaveScopeOnEdge(doneBlk, exitBlk, tokIdx, ref fctx, ref mir);
@@ -1788,6 +1790,7 @@ public static class FuncLowerer
                 int condBlk = fctx.NewBlock();
                 int bodyBlk = fctx.NewBlock();
                 int stepBlk = fctx.NewBlock();
+                int falseBlk = n.B >= 0 ? fctx.NewBlock() : -1;
                 int exitBlk = fctx.NewBlock();
 
                 fctx.Terminate(new MirTerm(MirTermKind.Goto, condBlk, 0, 0, 0, 0, 0, tokIdx));
@@ -1797,7 +1800,6 @@ public static class FuncLowerer
                 int condScopeDepth = fctx.ScopeDepth;
                 if (n.B >= 0)
                 {
-                    int falseBlk = fctx.NewBlock();
                     LowerCondBranch(n.B, bodyBlk, falseBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, hoistOutVarsToParentScope: false);
                     LeaveScopeOnEdge(falseBlk, exitBlk, tokIdx, ref fctx, ref mir);
                 }
@@ -5896,6 +5898,7 @@ public static class FuncLowerer
                 // initializes the hidden binding for a retested payload.
                 sourceTargets.Push(retestEntry >= 0 ? retestEntry : labelStartBlk);
 
+                int missBlk = fctx.NewBlock();
                 int nextLblBlk = fctx.NewBlock();
                 int bodyBlk = fctx.NewBlock();
                 sourceBodies.Push(bodyBlk);
@@ -5910,7 +5913,6 @@ public static class FuncLowerer
                 bool restorePayload = false;
                 int rebuildPl = -1;
                 int failLblBlk = nextLblBlk;
-                int missBlk = fctx.NewBlock();
                 if (useWholeUnionFallback)
                 {
                     restorePayload = WholeUnionArmRestoresPayload(sti, isFirstVariant, armPayloadLid, payloadType, isBorrowed, lbl.A, in ast, in types);
@@ -20514,6 +20516,7 @@ public static class FuncLowerer
 
             int armBlk = fctx.NewBlock();
             sourceBodies.Push(armBlk);
+            int missBlk = fctx.NewBlock();
             int nextBlk = fctx.NewBlock();
             PushScope(ref fctx);
             int patTrueBlk = arm.C >= 0 ? fctx.NewBlock() : armBlk;
@@ -20525,7 +20528,6 @@ public static class FuncLowerer
             fctx.SourceConstantPatternNaN = sourceNaN;
             int savedInputToken = fctx.SourcePatternInputToken;
             fctx.SourcePatternInputToken = ast.Nodes[n.A].TokIdx;
-            int missBlk = fctx.NewBlock();
             LowerNonUnionPatternBranch(sPl, sType, arm.A, arm.TokIdx, patTrueBlk, missBlk, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             fctx.SourcePatternInputToken = savedInputToken;
             fctx.SourceConstantPatternPlace = savedConstantPlace;
@@ -21069,8 +21071,8 @@ public static class FuncLowerer
 
             int armBlk = fctx.NewBlock();
             sourceBodies.Push(armBlk);
-            int nextBlk = fctx.NewBlock();
             int missBlk = fctx.NewBlock();
+            int nextBlk = fctx.NewBlock();
             PushScope(ref fctx);
 
             if (useWholeUnionFallback)
