@@ -534,6 +534,13 @@ public static class DeclBinder
 
         EvaluateConstFields(ref ast, in ta, in names, ref bctx, ref types, ref diags);
         BindReturnLifetimeArguments(ref ast, in ta, ref names, in bctx, ref diags);
+        for (int i = 0; i < ast.EnumBaseTypes.Count; i++)
+        {
+            int baseNode = ast.EnumBaseTypes[i];
+            int baseType = ResolveTypeNode(baseNode, emptyTpNames.AsReadOnlySpan(), emptyTpVals.AsReadOnlySpan(), in ast, in ta, in names, ref bctx, ref types, ref diags);
+            if (baseType != TypeIds.I32 && baseType != TypeIds.Error)
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[ast.Nodes[baseNode].TokIdx], "Enum must use default 'int' underlying type in Vibranium."u8);
+        }
 
         DrainConcreteTypeQueue(in ast, in ta, in names, ref bctx, ref types, ref mir, ref diags);
 
@@ -2370,6 +2377,15 @@ public static class DeclBinder
 
                 ConstEvalVal src = EvalConstNode(n.B, currentOwnerDeclId, uncheckedDepth, emitDiags, in ast, in ta, in names, in bctx, ref strChunks, ref diags, ref hadDiag, localBindings, localLimitTokIdx, primaryParamsFirstInOwner, ref bindingValues);
                 if (src.Kind == 0) return ConstEvalVal.Invalid();
+                if (src.Kind == 6)
+                {
+                    if (dstEnum >= 0) return ConstEvalVal.MakeEnum(dstEnum, 0L);
+                    if (dstPrim >= TypeIds.I8 && dstPrim <= TypeIds.NUInt) return ConstEvalVal.MakeInt(dstPrim, 0L);
+                    if (dstPrim == TypeIds.F32) return ConstEvalVal.MakeF32(0.0f);
+                    if (dstPrim == TypeIds.F64) return ConstEvalVal.MakeF64(0.0);
+                    if (dstPrim == TypeIds.Bool) return ConstEvalVal.MakeBool(false);
+                    return ConstEvalVal.Invalid();
+                }
 
                 if (dstEnum >= 0 || (dstPrim >= TypeIds.I8 && dstPrim <= TypeIds.NUInt))
                 {
@@ -2439,7 +2455,6 @@ public static class DeclBinder
                             : LongToSingleBits(src.IntVal);
                         return ConstEvalVal.MakeF32Bits(bits);
                     }
-                    if (src.Kind == 6) return ConstEvalVal.MakeF32(0.0f);
                     return ConstEvalVal.Invalid();
                 }
 

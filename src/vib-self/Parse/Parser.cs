@@ -959,7 +959,7 @@ public static class Parser
     {
         int p = ctx.Pos;
         while (p < ctx.EndPos && ta.Tokens[p].Kind == TokKind.LBracket) p = SkipBracketBalanced(in ta, p, ctx.EndPos);
-        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || IsFileModifier(ta.Tokens[p], in names)))
+        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || ta.Tokens[p].Kind == TokKind.KwNew || IsFileModifier(ta.Tokens[p], in names)))
         {
             if (ta.Tokens[p].Kind == kind) return p;
             p += 1;
@@ -1748,6 +1748,13 @@ public static class Parser
 
     private static int ParseModifiers(ref ParserCtx ctx, in TokenArena ta, ref DiagnosticBag diags)
     {
+        int newNotAllowed = -2;
+        return ParseModifiers(ref ctx, in ta, ref diags, ref newNotAllowed);
+    }
+
+    // `newToken` is -2 where `new` is not a modifier, and otherwise -1 until a `new` has been read.
+    private static int ParseModifiers(ref ParserCtx ctx, in TokenArena ta, ref DiagnosticBag diags, ref int newToken)
+    {
         int flags = 0;
         while (true)
         {
@@ -1782,6 +1789,12 @@ public static class Parser
                 case TokKind.KwVirtual:
                 case TokKind.KwOverride:
                     diags.ReportTok(VibCodes.Unsupported, t, "Virtual, abstract, and override modifiers are banned in Vibranium."u8);
+                    Advance(ref ctx, in ta);
+                    break;
+                case TokKind.KwNew:
+                    if (newToken == -2) return flags;
+                    if (newToken >= 0) diags.ReportTok(VibCodes.Unsupported, t, "Duplicate modifier (CS1004)."u8);
+                    newToken = ctx.Pos;
                     Advance(ref ctx, in ta);
                     break;
                 default:
@@ -1824,7 +1837,7 @@ public static class Parser
                 }
             }
         }
-        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || IsFileModifier(ta.Tokens[p], in names)))
+        while (p < ctx.EndPos && (IsModifierKeyword(ta.Tokens[p].Kind) || ta.Tokens[p].Kind == TokKind.KwNew || IsFileModifier(ta.Tokens[p], in names)))
         {
             if (ta.Tokens[p].Kind == kind) return p;
             p += 1;
@@ -1883,6 +1896,31 @@ public static class Parser
         }
     }
 
+    // The members a class or struct inherits are those of `object`. A field, constant or property hides one of the
+    // same name; a method only one with its signature, and every other signature has an `object` parameter.
+    private static bool HidesObjectMember(in Vec<FieldDecl> fields, int fieldsBefore, in Vec<FuncDecl> funcs, int funcsBefore, in Interner names)
+    {
+        if (funcs.Count > funcsBefore)
+        {
+            FuncDecl fd = funcs[funcsBefore];
+            ReadOnlySpan<byte> name = names.Text(fd.NameId);
+            if ((fd.Flags & (DeclFlags.IsPropGet | DeclFlags.IsPropSet)) != 0)
+                return name.Length > 4 && IsObjectMemberName(name.Slice(4));
+            if ((fd.Flags & (DeclFlags.IsCtor | DeclFlags.IsIndexer | DeclFlags.IsOpAddAssign)) != 0 ||
+                fd.ParamCount != 0 || fd.TypeParamCount != 0) return false;
+            return Bytes.Eq(name, "GetHashCode"u8) || Bytes.Eq(name, "ToString"u8) || Bytes.Eq(name, "GetType"u8);
+        }
+        for (int i = fieldsBefore; i < fields.Count; i++)
+        {
+            if (!IsObjectMemberName(names.Text(fields[i].NameId))) return false;
+        }
+        return fields.Count > fieldsBefore;
+    }
+
+    private static bool IsObjectMemberName(ReadOnlySpan<byte> name) =>
+        Bytes.Eq(name, "ToString"u8) || Bytes.Eq(name, "GetHashCode"u8) || Bytes.Eq(name, "Equals"u8) ||
+        Bytes.Eq(name, "GetType"u8) || Bytes.Eq(name, "ReferenceEquals"u8);
+
     // C# modifier validity for the member just parsed from `start` (CS0106,
     // CS0238, CS0504, CS8657). `sealed` is only valid with `override`, which
     // Vibranium bans, and `readonly` on a function member only in a struct.
@@ -1890,6 +1928,9 @@ public static class Parser
         in Vec<FuncDecl> localFuncs, int funcsBefore, in ParserCtx ctx, in TokenArena ta, in Interner names, in AstArena ast, ref DiagnosticBag diags)
     {
         bool classOwner = ast.Types[ownerDeclId].Kind == TypeDeclKinds.Class;
+        int newTok = FindDeclarationModifier(start, TokKind.KwNew, in ctx, in ta, in names);
+        if (newTok >= 0 && !HidesObjectMember(in localFields, fieldsBefore, in localFuncs, funcsBefore, in names))
+            diags.ReportTok(VibCodes.Unsupported, ta.Tokens[newTok], "C# warning CS0109 is not permitted in Vibranium: the member hides no inherited member, so 'new' is not required."u8);
         if (localFuncs.Count > funcsBefore)
         {
             FuncDecl fd = localFuncs[funcsBefore];
@@ -2664,10 +2705,18 @@ public static class Parser
     {
         if (Match(ref ctx, in ta, TokKind.Colon))
         {
-            Token ut = Advance(ref ctx, in ta);
-            if (ut.Kind != TokKind.KwInt)
+            Token ut = Peek(in ctx, in ta, 0);
+            if (ut.Kind == TokKind.Ident || ut.Kind == TokKind.KwGlobal)
             {
-                diags.ReportTok(VibCodes.Unsupported, ut, "Enum must use default 'int' underlying type in Vibranium."u8);
+                // `Int32` and `System.Int32` name `int`, so the binder decides once names are known.
+                int baseNode = ParseTypeSyntax(ref ctx, in ta, ref names, ref ast, ref diags);
+                ast.EnumBaseTypes.Push(baseNode);
+            }
+            else
+            {
+                Advance(ref ctx, in ta);
+                if (ut.Kind != TokKind.KwInt)
+                    diags.ReportTok(VibCodes.Unsupported, ut, "Enum must use default 'int' underlying type in Vibranium."u8);
             }
         }
         int declId = ast.Types.Count;
@@ -2789,7 +2838,8 @@ public static class Parser
         int attrStart = ast.FrameworkAttributeUses.Count;
         ParseAttributes(ref ctx, in ta, ref names, ref ast, ref diags, AttrMethod, ref mFlags, ref nativeSymLit, ref retLifetimes);
         int attrEnd = ast.FrameworkAttributeUses.Count;
-        mFlags |= ParseModifiers(ref ctx, in ta, ref diags);
+        int newToken = -1;
+        mFlags |= ParseModifiers(ref ctx, in ta, ref diags, ref newToken);
         TypeDecl owner = ast.Types[ownerDeclId];
         if (partialToken >= 0 && !((mFlags & DeclFlags.HasNativeAttr) != 0 && IsTrustedSysType(in ctx, ownerNameId, owner.OwnerDeclId, in names)))
         {

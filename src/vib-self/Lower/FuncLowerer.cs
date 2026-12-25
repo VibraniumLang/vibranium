@@ -2330,6 +2330,12 @@ public static class FuncLowerer
                 int dstT = TryResolveConstTargetType(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types);
                 if (dstT <= 0 || !types.IsInteger(dstT)) return false;
                 int effDst = UnderlyingIntOrSelf(dstT, in types);
+                if (IsTargetTypedDefault(n.B, in ast))
+                {
+                    constTypeId = dstT;
+                    val = 0;
+                    return true;
+                }
                 if (TryEvalTypedIntConstExpr(n.B, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out int nativeSourceType, out long subV))
                 {
                     if ((effDst == TypeIds.NInt || effDst == TypeIds.NUInt) &&
@@ -3200,6 +3206,12 @@ public static class FuncLowerer
             {
                 int dstT = TryResolveConstTargetType(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types);
                 if (!types.IsFloat(dstT)) return false;
+                if (IsTargetTypedDefault(n.B, in ast))
+                {
+                    floatTypeId = dstT;
+                    val = 0.0;
+                    return true;
+                }
                 if (dstT == TypeIds.F32)
                 {
                     if (!TryEvalConstToSingle(n.B, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out float f32, allowEnumSource: true))
@@ -3706,6 +3718,11 @@ public static class FuncLowerer
             case AstKind.ExprCast:
                 if (TryResolveConstTargetType(n.A, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types) == TypeIds.Bool)
                 {
+                    if (IsTargetTypedDefault(n.B, in ast))
+                    {
+                        val = false;
+                        return true;
+                    }
                     return TryEvalBoolConstExpr(n.B, ownerDeclId, in fctx, in ast, in ta, in names, in bctx, in types, out val);
                 }
                 return false;
@@ -6361,7 +6378,8 @@ public static class FuncLowerer
             {
                 CheckNoPatternDeclarations(pat.A, in ast, in ta, in names, ref diags);
                 AstNode innerNot = ast.Nodes[pat.A];
-                if (innerNot.Kind == AstKind.PatWildcard || (innerNot.Kind == AstKind.PatDecl && innerNot.C == 0))
+                if (innerNot.Kind == AstKind.PatWildcard ||
+                    (innerNot.Kind == AstKind.PatDecl && innerNot.C == 0 && (innerNot.A < 0 || scrutType != TypeIds.Str)))
                 {
                     diags.ReportTok(VibCodes.Unsupported, ta.Tokens[pat.TokIdx], "An expression can never match a negated irrefutable pattern (CS8518)."u8);
                 }
@@ -6591,6 +6609,9 @@ public static class FuncLowerer
         }
     }
 
+    private static bool IsTargetTypedDefault(int exprId, in AstArena ast) =>
+        ast.Nodes[exprId].Kind == AstKind.ExprDefault && ast.Nodes[exprId].A < 0;
+
     private static void CheckSourcePatternConstant(int exprId, int tokIdx, ref FuncLowerCtx fctx,
         in AstArena ast, in TokenArena ta, in Interner names, in BinderCtx bctx, in TypeTable types, ref DiagnosticBag diags)
     {
@@ -6765,7 +6786,7 @@ public static class FuncLowerer
             failBlk = tmpBlk;
         }
         AstNode pat = ast.Nodes[patNodeId];
-        if (invertTopNot && (pat.Kind == AstKind.PatWildcard || (pat.Kind == AstKind.PatDecl && pat.C == 0)))
+        if (invertTopNot && (pat.Kind == AstKind.PatWildcard || (pat.Kind == AstKind.PatDecl && pat.C == 0 && pat.A < 0)))
         {
             diags.ReportTok(VibCodes.Unsupported, ta.Tokens[outerNotTokIdx], "An expression can never match a negated irrefutable pattern (CS8518)."u8);
         }
@@ -6789,6 +6810,11 @@ public static class FuncLowerer
             }
             int sOp = LowerExprAsOperand(scrutExprId, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int sType = mir.Operands[sOp].TypeId;
+            // `not T` can match a `string`, which C# lets be null.
+            if (invertTopNot && pat.Kind == AstKind.PatDecl && pat.C == 0 && pat.A >= 0 && sType != TypeIds.Str)
+            {
+                diags.ReportTok(VibCodes.Unsupported, ta.Tokens[outerNotTokIdx], "An expression can never match a negated irrefutable pattern (CS8518)."u8);
+            }
             int sTmp = fctx.NewTemp(sType, tokIdx, ref mir);
             int sPl = mir.AddPlaceLocal(sTmp, sType);
             fctx.Emit(new MirInst(MirOp.AssignUse, sPl, -1, 0, sType, sOp, 0, 0, 0, tokIdx));
@@ -7698,6 +7724,10 @@ public static class FuncLowerer
                     return (types.IsInteger(lt) && types.IntBitWidth(lt) < 32) ? TypeIds.I32 : lt;
                 }
                 int rt = InferExprType(n.C, ref fctx, in ast, in ta, in names, ref bctx, ref types, ref diags);
+                if (lt == TypeIds.Bool && rt == TypeIds.Bool && (bk == TokKind.Amp || bk == TokKind.Pipe || bk == TokKind.Caret))
+                {
+                    return TypeIds.Bool;
+                }
                 if (bk == TokKind.Plus && lt == TypeIds.Str && rt == TypeIds.Str)
                 {
                     return TypeIds.Str;
@@ -16288,6 +16318,34 @@ public static class FuncLowerer
         return false;
     }
 
+    // C# lets a method change the Vec that a call or `new` returns by value. A temporary owns it and drops it.
+    private static int LowerVecMutReceiver(int recvExprId, bool isTwoPhase, int tokIdx, ref FuncLowerCtx fctx,
+        in AstArena ast, in TokenArena ta, ref Interner names, ref BinderCtx bctx, ref TypeTable types, ref MirModuleArena mir,
+        ref DiagnosticBag diags)
+    {
+        AstNode n = ast.Nodes[recvExprId];
+        if (n.Kind == AstKind.ExprCall)
+        {
+            int refLid = TryLowerRefReturningCall(recvExprId, in n, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags, out int elemType);
+            if (refLid >= 0)
+            {
+                var deref = new Vec<MirProj>(1);
+                deref.Push(new MirProj(MirProjKinds.Deref, 0, elemType, -1, 0));
+                return mir.AddPlace(refLid, deref.AsReadOnlySpan(), elemType);
+            }
+        }
+        else if (n.Kind != AstKind.ExprNew)
+        {
+            return LowerPlace(recvExprId, isMut: true, isTwoPhase, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        }
+        int op = LowerExprAsOperand(recvExprId, -1, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+        int type = mir.Operands[op].TypeId;
+        int tmp = fctx.NewTemp(type, tokIdx, ref mir);
+        int place = mir.AddPlaceLocal(tmp, type);
+        fctx.Emit(new MirInst(MirOp.AssignUse, place, -1, 0, type, op, 0, 0, 0, tokIdx));
+        return place;
+    }
+
     private static bool TryLowerVecIntrinsicCall(
         int recvExprId,
         int vecTypeId,
@@ -16311,7 +16369,7 @@ public static class FuncLowerer
         {
             AstNode cArg0 = ast.Nodes[ast.Extra[argStart]];
             if (CallArgBits.Mode(in cArg0) != PassMode.ByValue || !CheckSingleNamedArg(in cArg0, "item"u8, in names)) return false;
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int itemOp = LowerExprAsOperand(cArg0.B, elemTypeId, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
@@ -16322,7 +16380,7 @@ public static class FuncLowerer
         }
         if (Bytes.Eq(names.Text(mNameId), "Pop"u8) && argCount == 0)
         {
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             int optT = types.MakeOption(elemTypeId);
             int dstTmp = fctx.NewTemp(optT, tokIdx, ref mir);
             int dstPl = mir.AddPlaceLocal(dstTmp, optT);
@@ -16332,7 +16390,7 @@ public static class FuncLowerer
         }
         if (Bytes.Eq(names.Text(mNameId), "Clear"u8) && argCount == 0)
         {
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: false, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: false, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             fctx.Emit(new MirInst(MirOp.Intrinsic, -1, -1, 0, TypeIds.Void, (int)MirIntrinsic.VecClear, 0, 0, mir.PushPlace(vPl), tokIdx));
             resultOp = mir.AddOperand(new MirOperand(MirOpKinds.IntConst, -1, 0, TypeIds.Void, tokIdx));
             return true;
@@ -16346,7 +16404,7 @@ public static class FuncLowerer
             {
                 return false;
             }
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int nOp = LowerExprAsOperand(cArg0.B, TypeIds.I32, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             var ops = new Vec<int>(1);
@@ -16360,7 +16418,7 @@ public static class FuncLowerer
         {
             AstNode cArg0 = ast.Nodes[ast.Extra[argStart]];
             if (CallArgBits.Mode(in cArg0) != PassMode.ByValue || !CheckSingleNamedArg(in cArg0, "items"u8, in names)) return false;
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int roSpanT = types.MakeSpan(elemTypeId, isReadOnly: true);
             int spOp = LowerExprAsOperand(cArg0.B, roSpanT, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
@@ -16376,7 +16434,7 @@ public static class FuncLowerer
             AstNode raw1 = ast.Nodes[ast.Extra[argStart + 1]];
             if (CallArgBits.Mode(in raw0) != PassMode.ByValue || CallArgBits.Mode(in raw1) != PassMode.ByValue) return false;
             if (!TryMapTwoNamedArgs(in raw0, in raw1, "length"u8, "fill"u8, in names, out int lenIdx, out _)) return false;
-            int vPl = LowerPlace(recvExprId, isMut: true, isTwoPhase: true, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
+            int vPl = LowerVecMutReceiver(recvExprId, isTwoPhase: true, tokIdx, ref fctx, in ast, in ta, ref names, ref bctx, ref types, ref mir, ref diags);
             vPl = ReserveReceiverPlace(vPl, vecTypeId, isMut: true, isTwoPhase: true, tokIdx, ref fctx, ref mir);
             int lenOp;
             int fillOp;

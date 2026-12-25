@@ -123,7 +123,8 @@ public static class SourceLexicalScopeChecker
         {
             SourceLexicalExpression use = scopes.Expressions[i];
             AstNode n = ast.Nodes[use.NodeId];
-            if (n.Kind == AstKind.ExprIdent)
+            // D != 0 marks `global::Name` and keyword type names, which never name a local.
+            if (n.Kind == AstKind.ExprIdent && n.D == 0)
             {
                 int found = FindBinding(n.A, use.Scope, in scopes);
                 if (found >= 0)

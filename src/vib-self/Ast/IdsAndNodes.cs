@@ -836,6 +836,7 @@ public struct AstArena
     public Vec<int> FrameworkAttributeArgCounts;
     public Vec<int> AttributeLocations;
     public Vec<int> DeclaredNamespaces;
+    public Vec<int> EnumBaseTypes; // enum base type nodes written as names; the binder requires each to be `int`
     public Vec<int> TopStmts;
     public IntMap<int> NestedTypes; // arity-0 nested types by NestedTypeKey, filled by the parser
     public IntMap<int> TopTypes; // arity-0 top-level app types by NestedTypeKey(namespace, name), filled by the parser
@@ -862,6 +863,7 @@ public struct AstArena
         FrameworkAttributeArgCounts = new Vec<int>(32);
         AttributeLocations = new Vec<int>(32);
         DeclaredNamespaces = new Vec<int>(32);
+        EnumBaseTypes = new Vec<int>();
         TopStmts = new Vec<int>();
         TopLocalFuncs = new Vec<int>();
         NestedTypes = new IntMap<int>(0);
